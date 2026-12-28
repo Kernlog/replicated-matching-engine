@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "consensus/raft_log.hpp"
@@ -52,7 +53,11 @@ class Raft {
   void persisted(Index index);
   // Replaces the applied prefix of the log with the state machine image taken at applied().
   // The caller persists the returned snapshot.
-  const Snapshot& compact(std::vector<std::byte> data);
+  const Snapshot& compact(std::vector<std::byte> data) {
+    return compact(applied_, std::move(data));
+  }
+  // The same at an earlier index, for a state machine that trails applied().
+  const Snapshot& compact(Index index, std::vector<std::byte> data);
 
   [[nodiscard]] NodeId id() const noexcept { return config_.id; }
   [[nodiscard]] Role role() const noexcept { return role_; }

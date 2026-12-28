@@ -73,6 +73,8 @@ class Node {
 
   // Runs on the core thread after each entry is applied; set before start.
   void on_entry(EntryHandler handler) { on_entry_ = std::move(handler); }
+  // Runs on the storage thread before each group commit reaches the disk; set before start.
+  void before_sync(std::function<void()> hook) { before_sync_ = std::move(hook); }
 
   void start();
   // Stops the core first, then the network, then drains the storage thread.
@@ -110,6 +112,7 @@ class Node {
   NodeConfig config_;
   OutcomeHandler on_outcome_;
   EntryHandler on_entry_;
+  std::function<void()> before_sync_;
   io::DiskStorage storage_;
   io::Durable recovered_;
   engine::Replica replica_;

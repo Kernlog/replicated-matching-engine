@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -13,6 +14,7 @@
 #include "codec/client_record.hpp"
 #include "testing/command_stream.hpp"
 #include "tests/node/cluster.hpp"
+#include "tests/node/scripted_leader.hpp"
 
 namespace rme::node {
 namespace {
@@ -140,6 +142,74 @@ TEST(Node, CompactsTheLogAndKeepsAgreeing) {
   for (std::uint32_t id = 1; id <= 3; ++id) {
     EXPECT_GE(cluster.node(id).status().snapshot_index, 64U) << id;
   }
+}
+
+// Under steady load the next write is queued before the last one syncs, so the core always holds
+// something. Here the disk never syncs a batch until later entries are already waiting behind it.
+TEST(Node, CompactsWhileWritesAreAlwaysInFlight) {
+  constexpr std::uint64_t kEntries = 64;
+  const io::TempDir dir;
+  ScriptedLeader leader;
+  NodeConfig config = leader.follower(dir.path());
+  config.snapshot_every = 8;
+  std::atomic<bool> load_over{false};
+  Node node(config);
+  node.before_sync([&] {
+    // The Ready being synced may not be published yet, so only the second one after it is certain
+    // to be behind it in the queue.
+    const std::uint64_t taken = node.status().commit;
+    while (!load_over.load() && node.status().commit < taken + 2) {
+      std::this_thread::yield();
+    }
+  });
+  node.start();
+  leader.connect(node);
+  for (std::uint64_t index = 1; index <= kEntries; ++index) {
+    EXPECT_TRUE(LocalCluster::eventually([&] {
+      leader.append(index, index);
+      return node.status().commit == index;
+    }));
+  }
+  EXPECT_TRUE(LocalCluster::eventually([&] { return node.status().snapshot_index >= kEntries / 2; },
+                                       std::chrono::seconds(2)));
+  load_over.store(true);
+  EXPECT_TRUE(LocalCluster::eventually([&] { return node.status().applied == kEntries; }));
+  node.stop();
+  const io::Durable durable = io::DiskStorage(dir.path()).take_recovered();
+  const consensus::Snapshot snapshot = durable.snapshot.value_or(consensus::Snapshot{});
+  EXPECT_EQ(snapshot.index.value() + durable.log.size(), kEntries);
+  EXPECT_EQ(snapshot.term, ScriptedLeader::kTerm);
+  const std::optional<engine::Replica> image = engine::Replica::restore(snapshot.data);
+  EXPECT_EQ(image ? image->applied_index() : 0, snapshot.index.value());
+}
+
+// Raft's log jumps to an installed snapshot at once, the replica only after it is durable. In
+// between the replica is behind the log's snapshot point and there is nothing to compact.
+TEST(Node, DoesNotCompactWhileAnInstalledSnapshotIsHeld) {
+  constexpr std::uint64_t kInstalled = 100;
+  const io::TempDir dir;
+  ScriptedLeader leader;
+  std::atomic<bool> disk_runs{false};
+  NodeConfig config = leader.follower(dir.path());
+  config.snapshot_every = 8;
+  Node node(config);
+  node.before_sync([&disk_runs] { disk_runs.wait(false); });
+  node.start();
+  leader.connect(node);
+  engine::Replica replica;
+  std::vector<engine::Outcome> outcomes;
+  replica.apply(kInstalled, {}, outcomes);
+  EXPECT_TRUE(LocalCluster::eventually([&] {
+    leader.send(ScriptedLeader::kLeader,
+                consensus::InstallSnapshot{consensus::Snapshot{
+                    consensus::Index(kInstalled), ScriptedLeader::kTerm, replica.snapshot()}});
+    return node.status().commit == kInstalled;
+  }));
+  EXPECT_EQ(node.status().applied, 0U);
+  EXPECT_EQ(node.status().snapshot_index, kInstalled);
+  disk_runs.store(true);
+  disk_runs.notify_all();
+  EXPECT_TRUE(LocalCluster::eventually([&] { return node.status().applied == kInstalled; }));
 }
 
 // A follower that misses more than a snapshot interval restarts from its own snapshot and WAL,
