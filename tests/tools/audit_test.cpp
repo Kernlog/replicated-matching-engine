@@ -38,6 +38,7 @@ constexpr std::uint64_t kEntries = 400;
 constexpr std::uint64_t kClean = 0;
 constexpr std::uint64_t kViolated = 1;
 constexpr std::uint64_t kUnaudited = 2;
+constexpr const char* kAllowGaps = " --allow-gaps";
 
 struct Report {
   std::uint64_t exit = 0;
@@ -117,7 +118,7 @@ class AuditTest : public ::testing::Test {
   [[nodiscard]] static Snapshot image(const std::vector<Entry>& log, std::uint64_t at) {
     Replica replica;
     run(log, at, replica);
-    return {.index = Index(at), .term = Term(1), .data = replica.snapshot()};
+    return {.index = Index(at), .term = log.at(at - 1).term, .data = replica.snapshot()};
   }
 
   static void append(io::DiskStorage& storage, const std::vector<Entry>& log, std::uint64_t from,
@@ -209,6 +210,35 @@ class AuditTest : public ::testing::Test {
         return log;
       }
     }
+  }
+
+  [[nodiscard]] static std::vector<Entry> with_term(std::vector<Entry> log, std::uint64_t from,
+                                                    std::uint64_t to, std::uint64_t term) {
+    for (std::uint64_t index = from; index <= to; ++index) {
+      log.at(index - 1).term = Term(term);
+    }
+    return log;
+  }
+
+  // The log a deposed leader kept from index 251 on, where the others committed term 2.
+  [[nodiscard]] std::vector<Entry> with_stale_tail() const {
+    std::vector<Entry> log = log_;
+    for (std::size_t i = 250; i < log.size(); ++i) {
+      log[i].data.clear();
+    }
+    return log;
+  }
+
+  // Replaces a node's snapshot file as a crash before the WAL mark leaves it.
+  void replace_snapshot(int id, std::uint64_t at) const {
+    const io::TempDir other;
+    {
+      io::DiskStorage storage(other.path(), {.segment_bytes = 4096});
+      storage.save_snapshot(image(log_, at));
+      storage.sync();
+    }
+    std::filesystem::copy_file(other.path() / "snapshot", node(id) / "snapshot",
+                               std::filesystem::copy_options::overwrite_existing);
   }
 
   [[nodiscard]] static std::vector<std::byte> registration(std::uint64_t nonce) {
@@ -341,7 +371,7 @@ TEST_F(AuditTest, CompactingRunCatchesALostAckFromSessionTablesAlone) {
   }
   write_all(installed_);
   write_history();
-  const Report report = audit(100);
+  const Report report = audit(100, kAllowGaps);
   EXPECT_EQ(report.exit, kViolated);
   EXPECT_THAT(report.text, HasSubstr("at index 299 is contradicted by the snapshot of node 1"));
 }
@@ -381,7 +411,7 @@ TEST_F(AuditTest, CompactingRunCatchesADivergedBookWithoutTheEarlyLog) {
   write(2, installed_);
   write(3, installed_, log_, with_other_book(290));
   write_history();
-  const Report report = audit(100);
+  const Report report = audit(100, kAllowGaps);
   EXPECT_EQ(report.exit, kViolated);
   EXPECT_THAT(report.text, HasSubstr("node 1 and node 3 disagree on the book"));
 }
@@ -400,7 +430,7 @@ TEST_F(AuditTest, CompactingRunCatchesDifferentCommittedEntries) {
 TEST_F(AuditTest, AcksKnownOnlyFromSessionTablesAreReportedAsSuch) {
   write_all(installed_);
   write_history();
-  const Report report = audit(100);
+  const Report report = audit(100, kAllowGaps);
   EXPECT_EQ(report.exit, kClean) << report.text;
   EXPECT_THAT(report.text, HasSubstr("committed log: replayed 1..0 of 1..300"));
   EXPECT_THAT(report.text, HasSubstr("proven=no"));
@@ -411,7 +441,7 @@ TEST_F(AuditTest, AcksKnownOnlyFromSessionTablesAreReportedAsSuch) {
 TEST_F(AuditTest, ReleasedSegmentsLeaveOnlyTheSessionTables) {
   write_all({.compacted_at = {100, 200, 300}, .segment_bytes = 4096});
   write_history();
-  const Report report = audit(100);
+  const Report report = audit(100, kAllowGaps);
   EXPECT_EQ(report.exit, kClean) << report.text;
   EXPECT_THAT(report.text, HasSubstr("committed log: replayed 1..0 of 1..300"));
   EXPECT_THAT(report.text, HasSubstr("acked=398 seq_only=296"));
@@ -429,7 +459,7 @@ TEST_F(AuditTest, AWipedDiskRestoresTheFullCheckButHoldsNothing) {
   ack_at(100).digest ^= 1U;
   write_history();
   EXPECT_EQ(audit(100, wiped).exit, kViolated);
-  EXPECT_EQ(audit(100).exit, kClean) << "seq_only acks do not vouch for events";
+  EXPECT_EQ(audit(100, kAllowGaps).exit, kClean) << "seq_only acks do not vouch for events";
 }
 
 TEST_F(AuditTest, CompactingRunThatNeverCompactedIsRefused) {
@@ -457,6 +487,154 @@ TEST_F(AuditTest, UnreadableInputIsAMessageAndNotACrash) {
   EXPECT_EQ(missing.exit, kUnaudited);
   EXPECT_THAT(missing.text, HasSubstr("no wal directory"));
   EXPECT_FALSE(std::filesystem::exists(node(2))) << "the audit must not create what it reads";
+}
+
+// Node 3 took another entry for the same index and term, which Raft rules out; the later entries
+// match again, and no ack or book shows the difference.
+TEST_F(AuditTest, FullLogRunCatchesDifferentEntriesOfOneTerm) {
+  std::vector<Entry> other = log_;
+  other.at(199).type = EntryType::kNoop;
+  write(1, whole_);
+  write(2, whole_);
+  write(3, whole_, other, other);
+  write_history();
+  const Report report = audit(0);
+  EXPECT_EQ(report.exit, kViolated) << report.text;
+  EXPECT_THAT(report.text, HasSubstr("node 1 and node 3 hold different logs though both have term "
+                                     "1 at index 200"));
+}
+
+TEST_F(AuditTest, FullLogRunCatchesLogsThatRejoinAfterDifferentTerms) {
+  write(1, whole_);
+  write(2, whole_);
+  const std::vector<Entry> other = with_term(log_, 200, 210, 2);
+  write(3, whole_, other, other);
+  write_history();
+  const Report report = audit(0);
+  EXPECT_EQ(report.exit, kViolated) << report.text;
+  EXPECT_THAT(report.text, HasSubstr("both have term 1 at index 211"));
+}
+
+TEST_F(AuditTest, FullLogRunAcceptsATailThatLost) {
+  const std::vector<Entry> stale = with_stale_tail();
+  log_ = with_term(log_, 251, kEntries, 2);
+  write(1, whole_);
+  write(2, whole_);
+  write(3, {.last = 300, .compacted_at = {}}, stale, stale);
+  write_history();
+  const Report report = audit(0);
+  EXPECT_EQ(report.exit, kClean) << report.text;
+}
+
+// The logs differ where node 3's snapshot begins, and share a term above it.
+TEST_F(AuditTest, CompactingRunCatchesLogsThatRejoinAboveASnapshot) {
+  write(1, {.compacted_at = {100}});
+  write(2, {.compacted_at = {100}});
+  const std::vector<Entry> other = with_term(log_, 300, 300, 2);
+  write(3, {.installed_at = 300, .compacted_at = {}}, other, other);
+  write_history();
+  const Report report = audit(100, kAllowGaps);
+  EXPECT_EQ(report.exit, kViolated) << report.text;
+  EXPECT_THAT(report.text, HasSubstr("node 1 and node 3 hold different logs though both have term "
+                                     "1 at index 301"));
+}
+
+TEST_F(AuditTest, CompactingRunAcceptsAStaleTailThatWasOverwritten) {
+  const std::vector<Entry> stale = with_stale_tail();
+  log_ = with_term(log_, 251, kEntries, 2);
+  write(1, compacted_);
+  write(2, compacted_);
+  std::filesystem::create_directories(node(3));
+  {
+    io::DiskStorage storage(node(3), {.segment_bytes = whole_.segment_bytes});
+    append(storage, stale, 0, 350);
+    append(storage, log_, 250, 320);
+    storage.save_snapshot(image(log_, 300));
+    storage.sync();
+    append(storage, log_, 320, kEntries);
+  }
+  write_history();
+  const Report report = audit(100);
+  EXPECT_EQ(report.exit, kClean) << report.text;
+  EXPECT_THAT(report.text, HasSubstr("node 3: snapshot_at=300 snapshots=1 installed=0 proven=yes"));
+}
+
+TEST_F(AuditTest, CompactingRunAcceptsASnapshotInstalledOverAStaleTail) {
+  const std::vector<Entry> stale = with_stale_tail();
+  log_ = with_term(log_, 251, kEntries, 2);
+  write(1, compacted_);
+  write(2, compacted_);
+  std::filesystem::create_directories(node(3));
+  {
+    io::DiskStorage storage(node(3), {.segment_bytes = whole_.segment_bytes});
+    append(storage, stale, 0, 350);
+    storage.save_snapshot(image(log_, 300));
+    storage.sync();
+    append(storage, log_, 300, kEntries);
+  }
+  write_history();
+  const Report report = audit(100);
+  EXPECT_EQ(report.exit, kClean) << report.text;
+  EXPECT_THAT(report.text, HasSubstr("node 3: snapshot_at=300 snapshots=1 installed=1 proven=yes"));
+}
+
+TEST_F(AuditTest, CompactingRunAcceptsASnapshotWhoseMarkWasLost) {
+  write(1, compacted_);
+  write(2, {.compacted_at = {100}});
+  replace_snapshot(2, 300);
+  // Died while installing, with a log that ends before the snapshot.
+  write(3, {.last = 200, .compacted_at = {100}});
+  replace_snapshot(3, 300);
+  write_history();
+  const Report report = audit(100);
+  EXPECT_EQ(report.exit, kClean) << report.text;
+  EXPECT_THAT(report.text, HasSubstr("node 2: snapshot_at=300 snapshots=2 installed=0 proven=yes"));
+  EXPECT_THAT(report.text, HasSubstr("node 3: snapshot_at=300 snapshots=2 installed=1 proven=yes"));
+}
+
+TEST_F(AuditTest, CompactingRunCatchesASnapshotOfAnotherTerm) {
+  write(1, compacted_);
+  write(2, compacted_);
+  const std::vector<Entry> other = with_term(log_, 300, kEntries, 2);
+  write(3, {.installed_at = 300, .compacted_at = {}}, other, other);
+  write_history();
+  const Report report = audit(100);
+  EXPECT_EQ(report.exit, kViolated) << report.text;
+  EXPECT_THAT(report.text,
+              HasSubstr("node 1 and node 3 have snapshots of different logs at index 300"));
+  EXPECT_THAT(report.text, HasSubstr("node 3 has a snapshot of another log at index 300"));
+}
+
+// A replay of the committed log shows the commands ran, though no session table does any more.
+TEST_F(AuditTest, CompactingRunAcceptsAcksOfExpiredSessions) {
+  const std::uint64_t last = kEntries + engine::ReplicaConfig{}.session_ttl_entries + 1;
+  for (std::uint64_t index = kEntries + 1; index <= last; ++index) {
+    log_.push_back({Term(1), Index(index), EntryType::kNoop, {}});
+  }
+  write(1, {.last = last, .compacted_at = {last}, .segment_bytes = std::uint64_t{64} << 20U});
+  std::filesystem::copy(node(1), node(2), std::filesystem::copy_options::recursive);
+  std::filesystem::copy(node(1), node(3), std::filesystem::copy_options::recursive);
+  write_history();
+  const Report report = audit(100);
+  EXPECT_EQ(report.exit, kClean) << report.text;
+  EXPECT_THAT(report.text, HasSubstr("acked=398 seq_only=0"));
+}
+
+TEST_F(AuditTest, CompactingRunWithAHoleInTheCommittedLogIsRefused) {
+  write_all(installed_);
+  write_history();
+  const Report report = audit(100);
+  EXPECT_EQ(report.exit, kUnaudited) << report.text;
+  EXPECT_THAT(report.text, HasSubstr("no disk holds entry 1, below a snapshot at 300"));
+}
+
+TEST_F(AuditTest, WipeOfACompactedDiskWithoutAnInstallIsRefused) {
+  write_all(compacted_);
+  write(4, {.last = 310, .compacted_at = {300}});
+  write_history();
+  const Report report = audit(100, " --wiped " + node(4).string());
+  EXPECT_EQ(report.exit, kUnaudited) << report.text;
+  EXPECT_THAT(report.text, HasSubstr("no node installed a snapshot"));
 }
 
 }  // namespace
