@@ -54,11 +54,19 @@ void submit_commands(LocalCluster& cluster, std::uint32_t leader, std::uint64_t 
   }
 }
 
+// A node records an outcome before it publishes the index it applied, so until a status covers what
+// was recorded, equal indexes may only mean that every status is equally old.
 bool converged(LocalCluster& cluster, std::uint32_t size) {
   const NodeStatus first = cluster.node(1).status();
   for (std::uint32_t id = 2; id <= size; ++id) {
     const NodeStatus status = cluster.node(id).status();
     if (status.applied != first.applied || status.replica_hash != first.replica_hash) {
+      return false;
+    }
+  }
+  for (std::uint32_t id = 1; id <= size; ++id) {
+    const std::vector<Recorded> recorded = cluster.outcomes(id);
+    if (!recorded.empty() && recorded.back().index > first.applied) {
       return false;
     }
   }
