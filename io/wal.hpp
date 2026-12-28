@@ -48,7 +48,9 @@ struct WalStats {
 // prefix it covers, and the rest too unless the log holds the mark's index at the mark's term.
 class Wal {
  public:
-  Wal(std::filesystem::path dir, WalOptions options = {});
+  // Entries at or below covered are held by a snapshot, so the log may be missing them.
+  Wal(std::filesystem::path dir, WalOptions options = {},
+      consensus::Index covered = consensus::Index(0));
 
   // The entries after the last snapshot mark, as the log held them when opened.
   [[nodiscard]] std::vector<consensus::Entry> take_entries() noexcept {
@@ -86,6 +88,7 @@ class Wal {
 
   std::filesystem::path dir_;
   WalOptions options_;
+  consensus::Index covered_;
   std::optional<log::File> current_;
   std::uint64_t sequence_ = 0;
   // Closed segments, oldest first, with the highest entry index each holds.

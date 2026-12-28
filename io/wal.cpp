@@ -100,7 +100,8 @@ std::filesystem::path segment_path(const std::filesystem::path& dir, std::uint64
   return dir / (name + std::string(kSuffix));
 }
 
-Wal::Wal(std::filesystem::path dir, WalOptions options) : dir_(std::move(dir)), options_(options) {
+Wal::Wal(std::filesystem::path dir, WalOptions options, consensus::Index covered)
+    : dir_(std::move(dir)), options_(options), covered_(covered) {
   headers_.reserve(kMaxStaged);
   iov_.reserve(3 * kMaxStaged);
   std::filesystem::create_directories(dir_);
@@ -146,7 +147,7 @@ void Wal::replay() {
   }
   drop_empty_segments(paths, ends);
   if (released_ && !entries_.empty() &&
-      entries_.front().index != mark_index_ + consensus::Index(1)) {
+      entries_.front().index > std::max(mark_index_, covered_) + consensus::Index(1)) {
     throw std::runtime_error("wal does not continue its snapshot mark at " +
                              std::to_string(mark_index_.value()));
   }
@@ -233,8 +234,10 @@ void Wal::apply(const RecordHeader& header, std::span<const std::byte> body) {
     const consensus::Index last = entries_.empty() ? mark_index_ : entries_.back().index;
     // Once early segments are released, a kept segment can open with records that follow entries
     // released with them; a later mark covers every such entry, so the gap starts the log over.
+    // Whatever a snapshot covers may be missing too.
     const bool gap = index > last + consensus::Index(1);
-    if (index <= mark_index_ || (gap && !released_)) {
+    const bool harmless = released_ || index <= covered_ + consensus::Index(1);
+    if (index <= mark_index_ || (gap && !harmless)) {
       throw std::runtime_error("wal entry " + std::to_string(index.value()) + " after " +
                                std::to_string(last.value()));
     }

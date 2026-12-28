@@ -79,8 +79,12 @@ std::optional<consensus::Snapshot> load_snapshot(const std::filesystem::path& pa
                              .data = {body.begin(), body.end()}};
 }
 
-// Applies a snapshot whose WAL mark did not survive: the snapshot replaces the entries it covers,
-// and the rest too unless the log holds its index at its term.
+consensus::Index index_of(const std::optional<consensus::Snapshot>& snapshot) noexcept {
+  return snapshot ? snapshot->index : consensus::Index(0);
+}
+
+// Applies a snapshot the log was never marked with: the snapshot replaces the entries it covers,
+// and the rest too unless they follow its index at its term.
 void cover(std::vector<consensus::Entry>& log, const consensus::Snapshot& snapshot) {
   const auto held = std::ranges::find_if(log, [&](const consensus::Entry& entry) {
     return entry.index == snapshot.index && entry.term == snapshot.term;
@@ -97,19 +101,31 @@ void cover(std::vector<consensus::Entry>& log, const consensus::Snapshot& snapsh
 DiskStorage::DiskStorage(const std::filesystem::path& dir, WalOptions wal)
     : hard_state_path_(dir / "hard_state"),
       snapshot_path_(dir / "snapshot"),
-      wal_(dir / "wal", wal) {
-  recovered_.state = load_hard_state(hard_state_path_);
-  recovered_.snapshot = load_snapshot(snapshot_path_);
+      recovered_{.state = load_hard_state(hard_state_path_),
+                 .log = {},
+                 .snapshot = load_snapshot(snapshot_path_)},
+      wal_(dir / "wal", wal, index_of(recovered_.snapshot)) {
   recovered_.log = wal_.take_entries();
-  const consensus::Index snapshot_index =
-      recovered_.snapshot ? recovered_.snapshot->index : consensus::Index(0);
-  if (snapshot_index < wal_.mark_index()) {
+  if (index_of(recovered_.snapshot) < wal_.mark_index()) {
     throw std::runtime_error("wal marks a snapshot newer than " + snapshot_path_.string());
   }
-  if (recovered_.snapshot && snapshot_index > wal_.mark_index()) {
-    cover(recovered_.log, *recovered_.snapshot);
+  if (recovered_.snapshot && recovered_.snapshot->index > wal_.mark_index()) {
+    adopt(*recovered_.snapshot);
   }
   state_ = recovered_.state;
+}
+
+// A crash between replacing the snapshot file and syncing its mark leaves a snapshot the WAL does
+// not know of. The mark goes in ahead of anything appended from here on, or those entries would be
+// read as following the old log. A log that already starts right after the snapshot was written by
+// a node that went on without the mark; marking it now would drop those entries.
+void DiskStorage::adopt(const consensus::Snapshot& snapshot) {
+  std::vector<consensus::Entry>& log = recovered_.log;
+  if (!log.empty() && log.front().index == snapshot.index + consensus::Index(1)) {
+    return;
+  }
+  cover(log, snapshot);
+  wal_.mark_snapshot(snapshot.index, snapshot.term);
 }
 
 void DiskStorage::save(const consensus::HardState& state) {
