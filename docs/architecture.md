@@ -104,8 +104,8 @@ SNAPSHOT_EVERY=1000 FAULTS=wipe SEED=7 chaos/run.sh && chaos/check.sh chaos/runs
 
 The first form keeps whole logs, which the audit replays from index 1. In the second the nodes
 compact and install snapshots, and the audit checks each snapshot against a replay of the entries
-still present in the WAL files. Acks it could only check against a snapshot's session table are
-counted as `seq_only`; `tools/audit.cpp` lists what each case does and does not check.
+still present in the WAL files. It refuses a run whose files no longer hold every entry below the
+newest snapshot, since the acks there could not all be checked.
 
 ## Layout
 

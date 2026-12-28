@@ -69,5 +69,5 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Found by: 11 chaos nightlies on faster hosted runners
 - Symptom: `terminate called ... holds a snapshot; the audit needs the whole log` for every run past 100,000 entries, so no run in which nodes compacted was ever audited
 - Root cause: the chaos cluster ran with the default snapshot interval while the audit could only replay a log from index 1
-- Fix: runs choose their interval: 0 keeps whole logs, 1,000 makes every node compact; the audit rebuilds the committed log from the WAL files, checks each snapshot against its replay and falls back to session tables where entries are gone
-- Regression: `AuditTest.*` seeds a lost ack, a double execution and a diverged book in both modes and expects each to be caught
+- Fix: runs choose their interval: 0 keeps whole logs, 1,000 lets nodes compact many times per run; the audit rebuilds the committed log from the WAL files, checks each snapshot against its replay, and refuses a run whose committed log has a hole or in which no node compacted
+- Regression: `AuditTest.*` seeds lost acks, double executions, diverged books and diverged logs; without snapshots the audit sees a double execution or diverged book only in what a leader acked, with them also in any node's snapshot

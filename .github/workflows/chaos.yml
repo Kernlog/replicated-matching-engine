@@ -33,8 +33,8 @@ jobs:
         shell: bash
         run: |
           status=0
-          # 0 keeps whole logs, so the audit replays each node from index 1. 1000 makes nodes
-          # compact and install snapshots many times per run on any runner.
+          # 0 keeps whole logs, so the audit replays each node from index 1. 1000 is small enough
+          # for nodes to compact on any runner, and to need a snapshot after losing a disk.
           for snapshot_every in 0 1000; do
             for faults in kill partition latency,pause wipe kill,partition,latency,pause,wipe; do
               for seed in 1 2; do
