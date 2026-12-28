@@ -18,8 +18,77 @@ _COMMON = {
     "visibility": ["PUBLIC"],
 }
 
+# For code that needs Linux or its standard library; elsewhere //... skips it and its dependents.
+LINUX_ONLY = select({
+    "DEFAULT": ["prelude//:none"],
+    "prelude//os:linux": [],
+})
+
+# For code that replaces operator new, as the sanitizers do themselves.
+NO_SANITIZERS = select({
+    "DEFAULT": [],
+    "//buck2:mode-asan": ["prelude//:none"],
+    "//buck2:mode-fuzz": ["prelude//:none"],
+    "//buck2:mode-tsan": ["prelude//:none"],
+})
+
 def rme_cxx_library(name, **kwargs):
     native.cxx_library(name = name, archive_allow_cache_upload = True, **(_COMMON | kwargs))
 
 def rme_cxx_binary(name, **kwargs):
     native.cxx_binary(name = name, **(_COMMON | kwargs))
+
+def _gtest_impl(ctx: AnalysisContext) -> list[Provider]:
+    binary = ctx.attrs.binary[RunInfo]
+    command = [binary]
+    if ctx.attrs.deterministic:
+        # Buck2 only uploads what build actions do, never local test runs, so the run is an action
+        # and the test prints its log. A failure fails the action, and failures are not cached.
+        log = ctx.actions.declare_output("test.log")
+        ctx.actions.run(
+            ["sh", "-c", '"$1" > "$2" 2>&1 || { cat "$2" >&2; exit 1; }', "--", binary, log.as_output()],
+            category = "gtest",
+            allow_cache_upload = True,
+        )
+        command = ["cat", log]
+    return [
+        ctx.attrs.binary[DefaultInfo],
+        binary,
+        ExternalRunnerTestInfo(
+            type = "gtest",
+            command = command,
+            labels = ctx.attrs.labels,
+            run_from_project_root = True,
+            supports_test_execution_caching = False,
+        ),
+    ]
+
+_gtest = rule(
+    impl = _gtest_impl,
+    attrs = {
+        "binary": attrs.dep(providers = [RunInfo]),
+        "deterministic": attrs.bool(),
+        "labels": attrs.list(attrs.string()),
+    },
+)
+
+def rme_cxx_tests(srcs, deps, deterministic, **kwargs):
+    """One gtest binary per source file, so an edit reruns only the files it can affect.
+
+    deterministic: the result depends on nothing but the binary, so a pass may come from the cache.
+    Tests that touch real sockets, disks, threads or clocks must run every time.
+    """
+    for src in srcs:
+        name = src.removesuffix(".cpp")
+        rme_cxx_binary(
+            name = name + "_bin",
+            srcs = [src],
+            deps = deps + ["//third_party:gtest_main"],
+            **kwargs
+        )
+        _gtest(
+            name = name,
+            binary = ":{}_bin".format(name),
+            deterministic = deterministic,
+            labels = ["deterministic" if deterministic else "real_io"],
+        )
