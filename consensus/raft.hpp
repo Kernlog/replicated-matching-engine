@@ -81,7 +81,11 @@ class Raft {
     std::uint32_t stalled_ticks = 0;
     // Index of the snapshot in flight, 0 for none; match stays below it until it is acknowledged.
     Index snapshot = Index(0);
+    // Ticks since it was sent in which the follower answered, and how many of those mean it is
+    // lost.
     std::uint32_t snapshot_ticks = 0;
+    std::uint32_t snapshot_wait = 0;
+    bool answered = false;
   };
 
   void check_quorum();
@@ -90,6 +94,7 @@ class Raft {
   void replicate(Progress& peer);
   void heartbeat(Progress& peer);
   void probe_from(Progress& peer, Index next);
+  [[nodiscard]] bool snapshot_lost(Progress& peer);
   std::size_t send_entries(Progress& peer);
   Progress& progress_of(NodeId id);
   void maybe_commit();
