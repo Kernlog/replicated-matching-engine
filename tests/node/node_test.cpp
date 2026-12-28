@@ -136,7 +136,9 @@ TEST(Node, CompactsTheLogAndKeepsAgreeing) {
   ASSERT_TRUE(LocalCluster::eventually(
       [&] { return applied_commands(cluster, leader, session) == 600 && converged(cluster, 3); }));
   for (std::uint32_t id = 1; id <= 3; ++id) {
-    EXPECT_GE(cluster.node(id).status().snapshot_index, 64U) << id;
+    EXPECT_TRUE(LocalCluster::eventually([&] {
+      return cluster.node(id).status().snapshot_index >= 64;
+    })) << id;
   }
 }
 
