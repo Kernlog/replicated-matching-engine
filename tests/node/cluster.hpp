@@ -156,6 +156,12 @@ class LocalCluster {
   }
 
  private:
+  // In memory, where a sync is free: a sync slower than an election timeout costs the leader its
+  // quorum, and these tests need one leader to stay. tests/io covers real disks.
+  struct MemoryDir : io::TempDir {
+    MemoryDir() : TempDir("/dev/shm") {}
+  };
+
   struct Sink {
     std::mutex mutex;
     std::vector<Recorded> recorded;
@@ -165,7 +171,7 @@ class LocalCluster {
   NodeConfig base_;
   std::vector<io::PeerAddress> members_;
   std::vector<std::uint16_t> client_ports_;
-  std::vector<io::TempDir> dirs_;
+  std::vector<MemoryDir> dirs_;
   std::vector<Sink> outcomes_;
   std::vector<std::unique_ptr<gateway::Gateway>> gateways_;
   std::vector<std::unique_ptr<Node>> nodes_;
