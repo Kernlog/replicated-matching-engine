@@ -46,9 +46,10 @@
 //     index and events are checked just for a session's last command; whether earlier ones ran at
 //     the acked index, with the acked events or more than once is NOT checked. The summary counts
 //     acks that rest on this as seq_only.
-// Books are compared wherever two nodes' states meet at one index of the same log. Replays share
-// this binary, so without snapshots a follower's live book is never seen: only the acks of
-// whichever node led show what a live book did.
+// Books are compared wherever two nodes' states meet at one index of the same log. Only a snapshot
+// shows the state a node really had; a replay runs this binary's engine and dedup. So without
+// snapshots a live node's diverged book or double execution shows only through the acks it sent as
+// leader, and one confined to a follower is NOT seen.
 // A duplicate's ack names the resend's index, so its own index is only bounded, never matched.
 namespace {
 
