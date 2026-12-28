@@ -1,0 +1,25 @@
+load("//buck2:cxx.bzl", "NO_SANITIZERS", "rme_cxx_tests")
+
+rme_cxx_tests(
+    srcs = glob(
+        ["*_test.cpp"],
+        exclude = ["alloc_test.cpp"],
+    ),
+    deterministic = True,
+    deps = [
+        "//codec:codec",
+        "//engine:replica",
+        "//testing:testing",
+    ],
+    headers = ["reference_book.hpp"],
+)
+
+rme_cxx_tests(
+    srcs = ["alloc_test.cpp"],
+    deterministic = True,
+    deps = [
+        "//engine:engine",
+        "//testing:testing",
+    ],
+    target_compatible_with = NO_SANITIZERS,
+)

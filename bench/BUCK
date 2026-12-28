@@ -1,0 +1,34 @@
+load("//buck2:cxx.bzl", "LINUX_ONLY", "NO_SANITIZERS", "rme_cxx_binary")
+
+rme_cxx_binary(
+    name = "engine_bench",
+    target_compatible_with = NO_SANITIZERS,
+    srcs = ["engine_bench.cpp"],
+    deps = [
+        "//codec:codec",
+        "//engine:engine",
+        "//log:log",
+        "//testing:testing",
+        "//third_party:benchmark",
+    ],
+)
+
+rme_cxx_binary(
+    name = "io_bench",
+    srcs = ["io_bench.cpp"],
+    deps = [
+        "//consensus:consensus",
+        "//io:io",
+        "//third_party:benchmark",
+    ],
+)
+
+rme_cxx_binary(
+    name = "queue_bench",
+    target_compatible_with = LINUX_ONLY,
+    srcs = ["queue_bench.cpp"],
+    deps = [
+        "//core:core",
+        "//third_party:benchmark",
+    ],
+)

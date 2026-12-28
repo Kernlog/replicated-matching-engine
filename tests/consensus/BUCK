@@ -1,0 +1,23 @@
+load("//buck2:cxx.bzl", "rme_cxx_library", "rme_cxx_tests")
+
+rme_cxx_library(
+    name = "cluster",
+    exported_headers = [
+        "cluster.hpp",
+        "memory_storage.hpp",
+    ],
+    exported_deps = [
+        "//consensus:consensus",
+        "//core:core",
+    ],
+)
+
+rme_cxx_tests(
+    srcs = glob(["*_test.cpp"]),
+    deterministic = True,
+    deps = [
+        ":cluster",
+        "//codec:codec",
+        "//testing:testing",
+    ],
+)

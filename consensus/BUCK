@@ -1,0 +1,8 @@
+load("//buck2:cxx.bzl", "rme_cxx_library")
+
+rme_cxx_library(
+    name = "consensus",
+    srcs = glob(["*.cpp"]),
+    exported_headers = glob(["*.hpp"]),
+    exported_deps = ["//core:core"],
+)

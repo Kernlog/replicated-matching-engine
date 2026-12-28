@@ -1,0 +1,35 @@
+[cells]
+root = .
+prelude = prelude
+toolchains = buck2/toolchains
+none = none
+
+[cell_aliases]
+config = prelude
+ovr_config = prelude
+fbcode = none
+fbsource = none
+fbcode_macros = none
+buck = none
+
+[external_cells]
+prelude = bundled
+
+[parser]
+target_platform_detector_spec = target:root//...->root//buck2:release
+
+[build]
+execution_platforms = root//buck2:exec
+
+[project]
+ignore = .git, build, notes, vcpkg, vcpkg_installed, .cache, .vcpkg-cache, chaos/runs
+
+[buck2]
+digest_algorithms = SHA256
+
+# tools/buck2 turns the cache on when something answers here. Override in .buckconfig.local.
+[buck2_re_client]
+engine_address = grpc://127.0.0.1:9092
+action_cache_address = grpc://127.0.0.1:9092
+cas_address = grpc://127.0.0.1:9092
+tls = false
