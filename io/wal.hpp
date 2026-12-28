@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <optional>
 #include <span>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -31,6 +32,10 @@ struct RecordHeader {
 
 static_assert(sizeof(RecordHeader) == 32);
 static_assert(std::has_unique_object_representations_v<RecordHeader>);
+
+// Stops the open of a directory that is not what a crash can leave behind. Going on would mean
+// dropping entries that may have been synced, which only a rebuild of the node makes safe.
+[[noreturn]] void refuse_damaged(const std::string& what);
 
 struct WalOptions {
   std::uint64_t segment_bytes = std::uint64_t{64} << 20U;
@@ -70,15 +75,9 @@ class Wal {
   [[nodiscard]] const std::filesystem::path& dir() const noexcept { return dir_; }
 
  private:
-  struct Replayed {
-    std::uint64_t end = 0;
-    bool torn = false;
-  };
-
   void replay();
-  void drop_empty_segments(std::vector<std::filesystem::path>& paths,
-                           const std::vector<std::uint64_t>& ends);
-  Replayed replay_segment(const std::filesystem::path& path, std::span<const std::byte> data);
+  // Returns where the intact records end.
+  std::uint64_t replay_segment(const std::filesystem::path& path, std::span<const std::byte> data);
   void apply(const RecordHeader& header, std::span<const std::byte> body);
   void stage(const RecordHeader& header, std::span<const std::byte> body);
   void flush();
@@ -102,6 +101,7 @@ class Wal {
   // The first segment was released, so replay starts partway through the history.
   bool released_ = false;
   std::uint64_t offset_ = 0;
+  std::uint64_t capacity_ = 0;
   std::uint64_t staged_bytes_ = 0;
   std::vector<RecordHeader> headers_;
   std::vector<iovec> iov_;

@@ -131,7 +131,8 @@ TEST(WalCrash, CrashPersistingAnySubsetOfSectors) {
   }
 }
 
-TEST(WalCrash, LostTailBeforeAPersistedNextSegmentDropsTheNextSegment) {
+// Only a roll that did not sync the full segment first could leave this.
+TEST(WalCrash, LostTailBeforeAPersistedNextSegmentIsRefused) {
   const TempDir dir;
   const WalOptions options{.segment_bytes = 4096};
   const std::vector<Entry> a = run(1, 1, 20);
@@ -146,12 +147,8 @@ TEST(WalCrash, LostTailBeforeAPersistedNextSegmentDropsTheNextSegment) {
   std::vector<std::byte> first = read_file(segment_path(dir.path(), 1));
   std::fill(first.begin() + 2048, first.end(), std::byte{0});
   write_bytes(segment_path(dir.path(), 1), first);
-  Wal wal(dir.path(), options);
-  const std::vector<Entry> entries = wal.take_entries();
-  EXPECT_GT(wal.truncated(), 0U);
-  EXPECT_FALSE(std::filesystem::exists(segment_path(dir.path(), 2)));
-  ASSERT_GE(entries.size(), a.size());
-  EXPECT_TRUE(std::equal(entries.begin(), entries.end(), run(1, 1, entries.size()).begin()));
+  EXPECT_THROW(Wal(dir.path(), options), std::runtime_error);
+  EXPECT_TRUE(std::filesystem::exists(segment_path(dir.path(), 3)));
 }
 
 TEST(WalCrash, FlippedBitInSyncedDataFailsStop) {
@@ -178,15 +175,15 @@ TEST(WalCrash, CrashAnywhereInARollKeepsWhatIsSyncedAfterwards) {
     Wal wal(dir.path(), options);
     wal.append(run(1, 1, held));
     wal.sync();
-    const std::vector<CrashPoint> points = crash_points(dir.path(), [&] {
+    const std::vector<Disk> points = crash_points(dir.path(), Disk::of(dir.path()), [&] {
       wal.append(run(1, held + 1, held + 20));
       wal.sync();
     });
     for (std::size_t i = 0; i < points.size(); ++i) {
-      for (const Image& image : {points[i].killed, lose_power(points[i], rng)}) {
+      for (const Disk& disk : {points[i], points[i].power_loss(rng)}) {
         SCOPED_TRACE("held " + std::to_string(held) + " write point " + std::to_string(i));
         const TempDir crashed;
-        write_image(crashed.path(), image);
+        disk.write_to(crashed.path());
         std::vector<Entry> expected;
         {
           Wal reopened(crashed.path(), options);
@@ -222,12 +219,12 @@ TEST(WalCrash, PowerLossDuringARollKeepsAWholePrefix) {
     Wal wal(dir.path(), options);
     wal.append(std::span(log).first(2));
     wal.sync();
-    for (const CrashPoint& point : crash_points(dir.path(), [&] {
+    for (const Disk& point : crash_points(dir.path(), Disk::of(dir.path()), [&] {
            wal.append(std::span(log).subspan(2));
            wal.sync();
          })) {
       const TempDir crashed;
-      write_image(crashed.path(), lose_power(point, rng));
+      point.power_loss(rng).write_to(crashed.path());
       std::unique_ptr<Wal> reopened;
       ASSERT_NO_THROW(reopened = std::make_unique<Wal>(crashed.path(), options));
       const std::vector<Entry> entries = reopened->take_entries();

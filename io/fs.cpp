@@ -50,6 +50,20 @@ void sync_dir(const std::filesystem::path& dir) {
   sync_file(file.fd());
 }
 
+void create_directories_durably(const std::filesystem::path& dir) {
+  std::vector<std::filesystem::path> missing;
+  std::filesystem::path at = dir;
+  for (; !std::filesystem::exists(at); at = at.parent_path()) {
+    missing.push_back(at);
+  }
+  // A kill may have come between creating this one and syncing its name.
+  sync_dir(at.parent_path());
+  for (; !missing.empty(); missing.pop_back()) {
+    std::filesystem::create_directory(missing.back());
+    sync_dir(missing.back().parent_path());
+  }
+}
+
 void preallocate(int fd, std::uint64_t bytes) {
 #if defined(__linux__)
   if (const int error = ::posix_fallocate(fd, 0, static_cast<off_t>(bytes)); error != 0) {

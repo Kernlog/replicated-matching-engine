@@ -1,9 +1,11 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -11,26 +13,48 @@
 
 namespace rme::io {
 
-// Every file under a directory by relative path, as a crash would leave it.
-using Image = std::map<std::string, std::vector<std::byte>>;
+// A directory tree as the kernel holds it, with what of it has reached the disk. A kill keeps all
+// of it and makes nothing durable; a power loss keeps what was synced and any part of the rest.
+class Disk {
+ public:
+  [[nodiscard]] static Disk empty();
+  // Everything under root, all of it durable.
+  [[nodiscard]] static Disk of(const std::filesystem::path& root);
 
-[[nodiscard]] Image read_image(const std::filesystem::path& dir);
-void write_image(const std::filesystem::path& dir, const Image& image);
+  void write_to(const std::filesystem::path& root) const;
 
-struct CrashPoint {
-  // What a killed process leaves: every write issued so far.
-  Image killed;
-  // What each file held when it was last synced. A power loss may leave any later sector out.
-  Image synced;
+  // Any subset of the unsynced sectors, file sizes and directory changes survives.
+  [[nodiscard]] Disk power_loss(Rng& rng) const;
+  // Nothing unsynced survives.
+  [[nodiscard]] Disk worst_power_loss() const;
+
+  [[nodiscard]] std::size_t segments() const;
+
+ private:
+  friend class Recorder;
+
+  using Bytes = std::shared_ptr<const std::vector<std::byte>>;
+  // Names are links to files, so a rename moves a file without syncing its content.
+  struct File {
+    Bytes now;
+    Bytes synced;
+  };
+  // A directory's children by name, each a file's id or kDirectory.
+  using Names = std::map<std::string, int>;
+  static constexpr int kDirectory = -1;
+
+  [[nodiscard]] Disk lose(Rng* rng) const;
+
+  std::map<int, File> files_;
+  // By directory: every state of its names since it was last synced, the durable one first.
+  std::map<std::string, std::vector<Names>> names_;
 };
 
-// Runs the action and returns the directory's state before and after each write, preallocation,
-// sync and removal the action issues, by interposing those libc calls in the test binary.
-[[nodiscard]] std::vector<CrashPoint> crash_points(const std::filesystem::path& dir,
-                                                   const std::function<void()>& action);
-
-// The point's image with a random subset of its unsynced WAL sectors never having reached disk.
-[[nodiscard]] Image lose_power(const CrashPoint& point, Rng& rng);
+// Runs the action on root, which must hold what start does, and returns the disk before it and
+// after each write, preallocation, sync, rename and removal it issues, by interposing those libc
+// calls in the test binary. Writes stop at page boundaries, as a kill can stop them.
+[[nodiscard]] std::vector<Disk> crash_points(const std::filesystem::path& root, const Disk& start,
+                                             const std::function<void()>& action);
 
 // Until it goes out of scope this thread's syncs do not reach the disk: these tests decide
 // themselves what a crash keeps, and thousands of real syncs would take minutes on a slow disk.
