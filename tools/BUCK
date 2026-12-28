@@ -1,6 +1,57 @@
 load("//buck2:cxx.bzl", "rme_cxx_binary")
 
 rme_cxx_binary(
+    name = "audit",
+    srcs = ["audit.cpp"],
+    deps = [
+        "//core:core",
+        "//engine:replica",
+        "//io:io",
+        "//third_party:cli11",
+    ],
+)
+
+rme_cxx_binary(
+    name = "chaos_client",
+    srcs = ["chaos_client.cpp"],
+    deps = [
+        "//core:core",
+        "//gateway:gateway",
+        "//testing:testing",
+        "//third_party:cli11",
+    ],
+)
+
+rme_cxx_binary(
+    name = "gen_log",
+    srcs = ["gen_log.cpp"],
+    deps = [
+        "//log:log",
+        "//testing:testing",
+    ],
+)
+
+rme_cxx_binary(
+    name = "loadgen",
+    srcs = ["loadgen.cpp"],
+    deps = [
+        "//gateway:gateway",
+        "//testing:testing",
+        "//third_party:cli11",
+        "//third_party:hdr_histogram",
+    ],
+)
+
+rme_cxx_binary(
+    name = "replay",
+    srcs = ["replay.cpp"],
+    deps = [
+        "//engine:engine",
+        "//log:log",
+    ],
+)
+
+rme_cxx_binary(
     name = "sim",
     srcs = ["sim.cpp"],
     deps = ["//sim:sim"],

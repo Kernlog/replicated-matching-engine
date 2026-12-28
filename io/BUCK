@@ -1,0 +1,15 @@
+load("//buck2:cxx.bzl", "LINUX_ONLY", "rme_cxx_library")
+
+rme_cxx_library(
+    name = "io",
+    srcs = glob(["*.cpp"]),
+    target_compatible_with = LINUX_ONLY,
+    exported_headers = glob(["*.hpp"]),
+    deps = ["//codec:crc32c"],
+    exported_deps = [
+        "//consensus:consensus",
+        "//core:core",
+        "//log:log",
+        "//third_party:asio",
+    ],
+)
