@@ -65,3 +65,23 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Fix: the core drops an ack the ring cannot take (the client's resend of that seq returns the cached result); the test cluster stops the gateway thread, then the node, and frees the gateway last
 - Regression: `Gateway.StoppedGatewayDropsAcksInsteadOfBlockingTheCore`
 
+## B-011: a crash between a snapshot and its WAL mark breaks the node's log
+- Found by: reading the storage path while making the chaos audit cover compacting nodes, then reproduced by killing `DiskStorage::sync` at every write
+- Symptom: the node restarts once and goes on; the next open either refuses with `wal entry 11 after 3`, or, when the old log reached past the snapshot at another term, silently drops the synced entries written since
+- Root cause: on open, a snapshot newer than the WAL's last mark was applied to the recovered log in memory only, so later entries were appended behind a log the snapshot had replaced
+- Fix: opening writes the missing mark before anything can be appended. A directory already written past the gap opens too, because everything missing sits below the snapshot; one whose old log overlaps the new entries cannot be told from a stale log and still loses them
+- Regression: `DiskStorageCrash.*` (a kill and power losses at every write of a snapshot's sync and of the open that repairs it), `UnmarkedSnapshot.*`
+
+## B-012: synced entries deleted after a crash during a segment roll
+- Found by: the crash-point tests for B-011
+- Symptom: entries that were written and synced after a restart are gone at the next open
+- Root cause: a crash right after a roll leaves an empty segment. If the first record written there after the restart is smaller than the one that caused the roll, it would have fit in the segment before, which replay takes as proof that that segment lost its tail, and it deletes the newer one
+- Fix: opening removes trailing segments without records and goes on in the last one that has some
+- Regression: `WalCrash.CrashAnywhereInARollKeepsWhatIsSyncedAfterwards`
+
+## B-013: a power loss during a segment roll leaves a log that does not open
+- Found by: the crash-point tests for B-011
+- Symptom: `wal entry 6 after 3` on open, though only unsynced entries were lost
+- Root cause: a full segment was synced only with the next batch sync, so records of the segment after it could reach the disk first
+- Fix: rolling syncs the full segment before creating the next one
+- Regression: `WalCrash.PowerLossDuringARollKeepsAWholePrefix`
