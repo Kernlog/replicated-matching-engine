@@ -50,6 +50,7 @@ class Network {
   void heal();
 
   [[nodiscard]] bool connected(consensus::NodeId a, consensus::NodeId b) const;
+  [[nodiscard]] bool partitioned() const noexcept { return !isolated_.empty(); }
   [[nodiscard]] const NetworkStats& stats() const noexcept { return stats_; }
 
  private:

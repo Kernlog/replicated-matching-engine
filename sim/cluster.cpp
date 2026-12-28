@@ -200,7 +200,7 @@ void Cluster::on_delivery(const consensus::Message& message) {
   trace_.add(message.body.index());
   const std::size_t i = message.to.value() - 1;
   if (up_[i]) {
-    nodes_[i].step(message);
+    step(i, message);
     process(i);
   }
 }
@@ -224,6 +224,7 @@ void Cluster::maybe_compact(std::size_t i) {
   consensus::compact(nodes_[i], disks_[i], machines_[i].snapshot());
   ++stats_.snapshots;
   if (disks_[i].crashed()) {
+    note(Situation::kCrashWhileSavingSnapshot);
     ++stats_.sync_crashes;
     crash(i, Crash::kClean);
   }
@@ -240,6 +241,9 @@ bool Cluster::can_wipe() const {
 
 void Cluster::wipe(std::size_t i) {
   ++stats_.wipes;
+  if (nodes_[i].role() == consensus::Role::kLeader) {
+    note(Situation::kLeaderWiped);
+  }
   disks_[i] = Disk(rng_.next());
   lost_[i] = true;
   crash(i, Crash::kClean);
@@ -264,6 +268,9 @@ void Cluster::process(std::size_t i) {
   observe(i);
   if (lost_[i] && !nodes_[i].recovering()) {
     lost_[i] = false;
+    if (network_.partitioned()) {
+      note(Situation::kRecoveredDuringPartition);
+    }
   }
   maybe_compact(i);
 }
@@ -274,6 +281,7 @@ void Cluster::observe(std::size_t i) {
   if (raft.role() == consensus::Role::kLeader) {
     if (roles_[i] != consensus::Role::kLeader) {
       checker_.on_leader(raft.id(), raft.term(), raft.log());
+      note_leader(i);
     }
     checker_.on_leader_commit(raft.term(), raft.commit(), raft.log());
   }
@@ -292,6 +300,7 @@ void Cluster::check_logs() {
 }
 
 void Cluster::crash(std::size_t i, Crash mode) {
+  note_crash(i);
   ++stats_.crashes;
   up_[i] = false;
   disks_[i].crash(mode);
@@ -319,6 +328,63 @@ void Cluster::restart(std::size_t i) {
 
 bool Cluster::roll(std::uint32_t one_in) {
   return one_in != 0 && rng_.chance(1, one_in);
+}
+
+void Cluster::note(Situation situation) noexcept {
+  ++stats_.reached.at(static_cast<std::size_t>(situation));
+}
+
+void Cluster::step(std::size_t i, const consensus::Message& message) {
+  consensus::Raft& node = nodes_[i];
+  const consensus::Index snapshot = node.log().snapshot_index();
+  const auto* append = std::get_if<consensus::AppendRequest>(&message.body);
+  const bool conflicts =
+      append != nullptr && std::ranges::any_of(append->entries, [&](const consensus::Entry& entry) {
+        return entry.index > snapshot && entry.index <= node.log().last_index() &&
+               !node.log().matches(entry.index, entry.term);
+      });
+  node.step(message);
+  if (conflicts && node.log().matches(append->entries.back().index, append->entries.back().term)) {
+    note(Situation::kConflictingEntriesReplaced);
+  }
+  if (node.log().snapshot_index() == snapshot) {
+    return;
+  }
+  if (node.recovering()) {
+    note(Situation::kSnapshotInstalledWhileRecovering);
+  }
+  for (std::size_t j = 0; j < nodes_.size(); ++j) {
+    const consensus::Role role = nodes_[j].role();
+    if (up_[j] && (role == consensus::Role::kCandidate || role == consensus::Role::kPreCandidate)) {
+      note(Situation::kSnapshotInstalledDuringElection);
+      return;
+    }
+  }
+}
+
+void Cluster::note_crash(std::size_t i) {
+  const consensus::Raft& raft = nodes_[i];
+  if (raft.role() == consensus::Role::kLeader && raft.log().last_index() > raft.commit()) {
+    note(Situation::kLeaderCrashedWithUncommittedEntries);
+  }
+  if (raft.recovering()) {
+    note(Situation::kCrashWhileRecovering);
+  }
+  const auto down = 1 + std::ranges::count(up_, false);
+  if (static_cast<std::size_t>(down) * 2 > nodes_.size()) {
+    note(Situation::kMajorityDown);
+  }
+}
+
+void Cluster::note_leader(std::size_t i) {
+  for (std::size_t j = 0; j < nodes_.size(); ++j) {
+    if (j != i && up_[j] && nodes_[j].role() == consensus::Role::kLeader) {
+      note(Situation::kTwoLeadersAtOnce);
+    }
+    if (j != i && lost_[j]) {
+      note(Situation::kLeaderElectedWhileANodeRecovers);
+    }
+  }
 }
 
 }  // namespace rme::sim
