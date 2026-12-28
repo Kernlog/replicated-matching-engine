@@ -1,0 +1,91 @@
+# Building
+
+Buck2 builds and tests the project; CMake stays as a second, independent build that CI requires.
+
+```sh
+tools/buck2 build //...                                   # everything this platform supports
+tools/buck2 test //tests/...                              # every test
+tools/buck2 test --target-platforms //buck2:tsan //tests/...   # or :asan, :fuzz
+tools/buck2 run //tools:sim -- --seeds 1..100
+```
+
+`release` is optimized without link-time optimization; `lto` adds it, for binaries that ship or are
+benchmarked.
+
+`tools/buck2` downloads a pinned Buck2, checked by hash. It needs clang 18, lld 18, zstd and
+python3 on Linux (`clang-18 lld-18 llvm-18 zstd`). On macOS `//...` covers the engine, consensus and
+the simulator, and skips what uses Linux system calls.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `buck2/toolchains/BUCK` | the compiler, and the flags of each mode |
+| `buck2/BUCK` | the modes (`release`, `lto`, `asan`, `tsan`, `fuzz`) and where actions run |
+| `buck2/cxx.bzl` | `rme_cxx_library`, `rme_cxx_binary`, `rme_cxx_tests`: our warnings and cache policy |
+| `third_party/BUCK` | the releases vcpkg's baseline uses, pinned by content, without its patches |
+| `*/BUCK` | targets; a header is visible only to targets that depend on the one that owns it |
+
+## The cache
+
+Buck2 keys each action by its command and the contents of its inputs, so any machine that ran the
+same action can supply the result. Any server that speaks the Remote Execution API works:
+
+```sh
+bazel-remote --dir ~/.cache/rme-build-cache --max_size 5 --grpc_address 127.0.0.1:9092
+```
+
+`.buckconfig` looks for it at `127.0.0.1:9092`; point `[buck2_re_client]` elsewhere in
+`.buckconfig.local`. What keeps it safe:
+
+- **A new toolchain gets new keys.** Commands name their tools but a key does not cover what those
+  tools are, so `tools/buck2` hashes the compiler, linker, archiver and the system headers into
+  every compile and link. Plain `buck2` passes no hash and gets no cache.
+- **The environment stays out.** Compilers read variables such as `CPATH`, which no key covers, so
+  `tools/buck2` starts its own daemon with a fixed environment.
+- **A missing cache costs nothing.** Buck2 waits forever for a server that does not answer, so
+  `tools/buck2` greets it first and builds without a cache if it stays silent. If the server dies
+  during a build, interrupt it and set `RME_CACHE=off`.
+- **Only `main` writes in CI.** Pull requests read what `main` built.
+- **Reproducibility is checked every night.** `tools/check_reproducible.sh` builds `//...` twice in
+  release mode, in two directories, and compares every target's output byte for byte.
+
+## Tests
+
+`rme_cxx_tests` makes one binary per file, so an edit reruns only the tests it can affect. Each
+group says whether it is `deterministic`:
+
+- `True`: the result depends only on the binary (engine, codec, consensus, simulator). The run is a
+  build action, so a pass may come from the cache; a failure is never cached.
+- `False`: it uses real sockets, disks, threads or clocks. It runs every time, and CI runs these one
+  at a time, since a starved disk or CPU makes their timeouts fire.
+
+Tests do not see your environment. To replay a seed, run the binary:
+`RME_SEED=7 tools/buck2 run //tests/engine:differential_test_bin`.
+
+A flaky test is a bug in the test or the code and is fixed, not retried.
+
+## Where build time goes
+
+Every pull request gets a comment comparing its build with its base: a clean build with an empty and
+a full cache, a build with nothing changed, and a change to a header everything includes. It shows
+the slowest actions and the longest chain of dependent ones, which more cores cannot shorten. The `build-profile` artifact has the raw material; open it in
+[Perfetto](https://ui.perfetto.dev):
+
+- `*.trace.json.gz`: the timeline of each build
+- `*.compile.trace.json`: a flame graph of each of the slowest compiles, by header and template
+
+The same locally, with a cache running:
+
+```sh
+tools/build_profile.sh /tmp/profile && python3 tools/build_report.py /tmp/profile
+```
+
+For one build, `tools/buck2 log what-ran` lists its commands and `tools/buck2 log critical-path` its
+critical path. Buck2's critical path includes time spent queueing for a core; the report's does not.
+
+## Falling back to CMake
+
+`cmake --preset release && cmake --build --preset release` needs none of the above. CI builds and
+tests with both, and checks that they agree on the book hash after replaying 10M commands. CMake's
+`release` is Buck2's `lto`.
