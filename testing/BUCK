@@ -1,0 +1,10 @@
+load("//buck2:cxx.bzl", "rme_cxx_library")
+
+rme_cxx_library(
+    name = "testing",
+    exported_headers = glob(["*.hpp"]),
+    exported_deps = [
+        "//core:core",
+        "//engine:types",
+    ],
+)
