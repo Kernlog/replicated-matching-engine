@@ -63,7 +63,8 @@ bool has_unwritten_sector(std::span<const std::byte> record, std::uint64_t offse
 }
 
 // A segment ends early only when the next record did not fit, so a next segment whose first
-// record would have fit means this one lost its tail.
+// record would have fit means this one lost its tail. Rolling syncs a segment before opening the
+// next, so only directories written before it did can be in this state.
 bool next_would_fit(const std::filesystem::path& next, std::uint64_t space) {
   const log::File file(next, O_RDONLY);
   RecordHeader header;
@@ -118,6 +119,7 @@ void Wal::replay() {
   }
   std::ranges::sort(paths);
   released_ = !paths.empty() && std::stoull(paths.front().stem().string()) > 1;
+  std::vector<std::uint64_t> ends;
   for (std::size_t i = 0; i < paths.size(); ++i) {
     if (i != 0) {
       closed_.push_back({.sequence = sequence_, .last_index = last_index_});
@@ -140,7 +142,9 @@ void Wal::replay() {
       paths.resize(i + 1);
     }
     offset_ = end;
+    ends.push_back(end);
   }
+  drop_empty_segments(paths, ends);
   if (released_ && !entries_.empty() &&
       entries_.front().index != mark_index_ + consensus::Index(1)) {
     throw std::runtime_error("wal does not continue its snapshot mark at " +
@@ -152,6 +156,26 @@ void Wal::replay() {
       preallocate(current_->fd(), options_.segment_bytes);
       sync_file(current_->fd());
     }
+  }
+}
+
+// A crash right after a roll leaves a segment without records. The next record may be smaller than
+// the one that caused the roll, and in a new segment it would look as if the one before it had lost
+// its tail, so the log goes on in the last segment that holds something.
+void Wal::drop_empty_segments(std::vector<std::filesystem::path>& paths,
+                              const std::vector<std::uint64_t>& ends) {
+  bool dropped = false;
+  while (paths.size() > 1 && offset_ == 0) {
+    std::filesystem::remove(paths.back());
+    paths.pop_back();
+    offset_ = ends[paths.size() - 1];
+    sequence_ = closed_.back().sequence;
+    last_index_ = closed_.back().last_index;
+    closed_.pop_back();
+    dropped = true;
+  }
+  if (dropped) {
+    sync_dir(dir_);
   }
 }
 
@@ -281,9 +305,15 @@ void Wal::flush() {
   iov_.clear();
 }
 
+// The full segment is synced before the next one exists, so a power loss can never keep records of
+// a later segment without those before them.
 void Wal::roll() {
   if (current_) {
-    unsynced_.push_back(std::move(*current_));
+    sync_data(current_->fd());
+#if defined(__linux__)
+    // A closed segment is only read again on restart, so its synced pages need not stay cached.
+    ::posix_fadvise(current_->fd(), 0, 0, POSIX_FADV_DONTNEED);
+#endif
     closed_.push_back({.sequence = sequence_, .last_index = last_index_});
     last_index_ = 0;
   }
@@ -298,14 +328,6 @@ void Wal::roll() {
 
 void Wal::sync() {
   flush();
-  for (const log::File& file : unsynced_) {
-    sync_data(file.fd());
-#if defined(__linux__)
-    // A closed segment is only read again on restart, so its synced pages need not stay cached.
-    ::posix_fadvise(file.fd(), 0, 0, POSIX_FADV_DONTNEED);
-#endif
-  }
-  unsynced_.clear();
   sync_data(current().fd());
   ++stats_.syncs;
   release();

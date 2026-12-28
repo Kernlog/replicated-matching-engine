@@ -74,6 +74,8 @@ class Wal {
   };
 
   void replay();
+  void drop_empty_segments(std::vector<std::filesystem::path>& paths,
+                           const std::vector<std::uint64_t>& ends);
   Replayed replay_segment(const std::filesystem::path& path, std::span<const std::byte> data);
   void apply(const RecordHeader& header, std::span<const std::byte> body);
   void stage(const RecordHeader& header, std::span<const std::byte> body);
@@ -86,7 +88,6 @@ class Wal {
   WalOptions options_;
   std::optional<log::File> current_;
   std::uint64_t sequence_ = 0;
-  std::vector<log::File> unsynced_;
   // Closed segments, oldest first, with the highest entry index each holds.
   struct Closed {
     std::uint64_t sequence = 0;

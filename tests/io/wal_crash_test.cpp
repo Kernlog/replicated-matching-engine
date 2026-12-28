@@ -6,12 +6,16 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "core/rng.hpp"
 #include "io/fs.hpp"
 #include "io/wal.hpp"
+#include "tests/io/crash_points.hpp"
 #include "tests/io/temp_dir.hpp"
 
 namespace rme::io {
@@ -161,6 +165,77 @@ TEST(WalCrash, FlippedBitInSyncedDataFailsStop) {
   bytes[700] ^= std::byte{0x04};
   write_bytes(segment_path(dir.path(), 1), bytes);
   EXPECT_THROW(Wal{dir.path()}, std::runtime_error);
+}
+
+// A crash right after a roll leaves an empty segment. A later, smaller record would have fit in the
+// segment before it, which replay reads as that segment having lost its tail.
+TEST(WalCrash, CrashAnywhereInARollKeepsWhatIsSyncedAfterwards) {
+  const SkipSyncs skip;
+  const WalOptions options{.segment_bytes = 1024};
+  Rng rng(11);
+  for (std::uint64_t held = 14; held <= 24; ++held) {
+    const TempDir dir;
+    Wal wal(dir.path(), options);
+    wal.append(run(1, 1, held));
+    wal.sync();
+    const std::vector<CrashPoint> points = crash_points(dir.path(), [&] {
+      wal.append(run(1, held + 1, held + 20));
+      wal.sync();
+    });
+    for (std::size_t i = 0; i < points.size(); ++i) {
+      for (const Image& image : {points[i].killed, lose_power(points[i], rng)}) {
+        SCOPED_TRACE("held " + std::to_string(held) + " write point " + std::to_string(i));
+        const TempDir crashed;
+        write_image(crashed.path(), image);
+        std::vector<Entry> expected;
+        {
+          Wal reopened(crashed.path(), options);
+          expected = reopened.take_entries();
+          ASSERT_GE(expected.size(), held);
+          ASSERT_EQ(expected, run(1, 1, expected.size()));
+          const Entry noop{Term(2), Index(expected.size() + 1), EntryType::kNoop, {}};
+          expected.push_back(noop);
+          reopened.append(std::vector{noop});
+          reopened.sync();
+        }
+        Wal reopened(crashed.path(), options);
+        ASSERT_EQ(reopened.take_entries(), expected);
+      }
+    }
+  }
+}
+
+// The next segment's first record can be too large for the space a lost tail left, so its size does
+// not show the loss. Records are whole sectors, or the lost one would be seen to be torn.
+TEST(WalCrash, PowerLossDuringARollKeepsAWholePrefix) {
+  const SkipSyncs skip;
+  const WalOptions options{.segment_bytes = 4096};
+  Rng rng(13);
+  for (int trial = 0; trial < 100; ++trial) {
+    SCOPED_TRACE(trial);
+    std::vector<Entry> log;
+    for (std::uint64_t i = 1; i <= 30; ++i) {
+      log.push_back(Entry{Term(1), Index(i), EntryType::kCommand,
+                          std::vector<std::byte>(rng.below(2) == 0 ? 480 : 2016, std::byte{1})});
+    }
+    const TempDir dir;
+    Wal wal(dir.path(), options);
+    wal.append(std::span(log).first(2));
+    wal.sync();
+    for (const CrashPoint& point : crash_points(dir.path(), [&] {
+           wal.append(std::span(log).subspan(2));
+           wal.sync();
+         })) {
+      const TempDir crashed;
+      write_image(crashed.path(), lose_power(point, rng));
+      std::unique_ptr<Wal> reopened;
+      ASSERT_NO_THROW(reopened = std::make_unique<Wal>(crashed.path(), options));
+      const std::vector<Entry> entries = reopened->take_entries();
+      ASSERT_GE(entries.size(), 2U);
+      ASSERT_LE(entries.size(), log.size());
+      ASSERT_TRUE(std::equal(entries.begin(), entries.end(), log.begin()));
+    }
+  }
 }
 
 }  // namespace
