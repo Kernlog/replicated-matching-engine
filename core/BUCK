@@ -1,0 +1,7 @@
+load("//buck2:cxx.bzl", "rme_cxx_library")
+
+rme_cxx_library(
+    name = "core",
+    srcs = ["assert.cpp"],
+    exported_headers = glob(["*.hpp"]),
+)
