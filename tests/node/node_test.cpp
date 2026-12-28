@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -13,6 +14,7 @@
 #include "codec/client_record.hpp"
 #include "testing/command_stream.hpp"
 #include "tests/node/cluster.hpp"
+#include "tests/node/scripted_leader.hpp"
 
 namespace rme::node {
 namespace {
@@ -180,6 +182,41 @@ TEST(Node, WipedFollowerRecoversAndClearsItsMarker) {
     return !cluster.node(follower).status().recovering &&
            !std::filesystem::exists(cluster.data_dir(follower) / "LOST_STATE");
   }));
+}
+
+// Recovery ends in memory before the entries and the vote that ended it are on disk. A crash in
+// between must come back as a node that still knows it lost state.
+TEST(Node, LostStateMarkerOutlivesTheWritesRecoveryDependsOn) {
+  const io::TempDir dir;
+  const std::filesystem::path marker = dir.path() / "LOST_STATE";
+  std::ofstream(marker).flush();
+  ScriptedLeader leader;
+  std::atomic<bool> disk_runs{false};
+  Node node(leader.follower(dir.path()));
+  node.before_sync([&disk_runs] { disk_runs.wait(false); });
+  node.start();
+  leader.connect(node);
+  EXPECT_TRUE(LocalCluster::eventually([&] {
+    leader.send(ScriptedLeader::kPeer, consensus::VoteResponse{.granted = false, .pre_vote = true});
+    return node.status().term == ScriptedLeader::kTerm.value();
+  }));
+  for (const std::uint64_t index : {1U, 2U}) {
+    EXPECT_TRUE(LocalCluster::eventually([&] {
+      leader.append(index, index);
+      return node.status().commit == index;
+    }));
+    EXPECT_TRUE(std::filesystem::exists(marker)) << "nothing is durable yet, commit " << index;
+    EXPECT_TRUE(node.status().recovering);
+  }
+  disk_runs.store(true);
+  disk_runs.notify_all();
+  EXPECT_TRUE(LocalCluster::eventually(
+      [&] { return !std::filesystem::exists(marker) && !node.status().recovering; }));
+  node.stop();
+  const io::Durable durable = io::DiskStorage(dir.path()).take_recovered();
+  EXPECT_EQ(durable.state.term, ScriptedLeader::kTerm);
+  EXPECT_EQ(durable.state.vote, ScriptedLeader::kLeader);
+  EXPECT_EQ(durable.log.size(), 2U);
 }
 
 // Feed seqs come from the replica, which snapshots carry, so a follower that restarts from its own

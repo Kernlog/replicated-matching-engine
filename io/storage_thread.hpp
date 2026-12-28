@@ -29,10 +29,11 @@ struct GroupCommitStats {
 
 // Owns the disk on its own thread. It drains every queued work, makes the whole batch durable with
 // one sync, then publishes the batch's last sequence number, so fsync cost is shared by everything
-// that arrived while the previous sync ran.
+// that arrived while the previous sync ran. before_sync runs on that thread ahead of each batch's
+// sync, so a test can hold the disk back.
 class StorageThread {
  public:
-  StorageThread(DiskStorage& storage, std::function<void()> on_synced = {},
+  StorageThread(DiskStorage& storage, std::function<void()> before_sync = {},
                 std::size_t capacity = 1024, std::optional<int> cpu = std::nullopt);
   StorageThread(const StorageThread&) = delete;
   StorageThread& operator=(const StorageThread&) = delete;
@@ -55,7 +56,7 @@ class StorageThread {
   void stage(const StorageWork& work, bool pending);
 
   DiskStorage& storage_;
-  std::function<void()> on_synced_;
+  std::function<void()> before_sync_;
   SpscQueue<StorageWork> queue_;
   alignas(kFalseSharingRange) std::atomic<std::uint64_t> synced_{0};
   GroupCommitStats stats_;
