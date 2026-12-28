@@ -1,0 +1,29 @@
+load("//buck2:cxx.bzl", "LINUX_ONLY", "rme_cxx_library")
+
+rme_cxx_library(
+    name = "publisher",
+    target_compatible_with = LINUX_ONLY,
+    srcs = [
+        "feed.cpp",
+        "publisher.cpp",
+    ],
+    exported_headers = [
+        "feed.hpp",
+        "publisher.hpp",
+    ],
+    exported_deps = [
+        "//codec:codec",
+        "//core:core",
+    ],
+)
+
+rme_cxx_library(
+    name = "subscriber",
+    srcs = ["subscriber.cpp"],
+    exported_headers = ["subscriber.hpp"],
+    exported_deps = [
+        ":publisher",
+        "//engine:replica",
+        "//gateway:gateway",
+    ],
+)
