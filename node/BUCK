@@ -1,0 +1,27 @@
+load("//buck2:cxx.bzl", "rme_cxx_binary", "rme_cxx_library")
+
+rme_cxx_library(
+    name = "node",
+    srcs = ["node.cpp"],
+    exported_headers = ["node.hpp"],
+    deps = ["//third_party:spdlog"],
+    exported_deps = [
+        "//consensus:consensus",
+        "//core:core",
+        "//engine:replica",
+        "//io:io",
+    ],
+)
+
+rme_cxx_binary(
+    name = "rme_node",
+    srcs = ["main.cpp"],
+    deps = [
+        ":node",
+        "//gateway:gateway",
+        "//io:io",
+        "//md:publisher",
+        "//third_party:cli11",
+        "//third_party:spdlog",
+    ],
+)

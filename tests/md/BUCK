@@ -1,0 +1,12 @@
+load("//buck2:cxx.bzl", "rme_cxx_tests")
+
+rme_cxx_tests(
+    srcs = glob(["*_test.cpp"]),
+    deterministic = False,
+    deps = [
+        "//md:publisher",
+        "//md:subscriber",
+        "//testing:testing",
+        "//tests/node:cluster",
+    ],
+)

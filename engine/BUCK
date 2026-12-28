@@ -1,0 +1,42 @@
+load("//buck2:cxx.bzl", "rme_cxx_library")
+
+rme_cxx_library(
+    name = "types",
+    exported_headers = [
+        "client_command.hpp",
+        "command.hpp",
+        "event.hpp",
+        "event_words.hpp",
+    ],
+    exported_deps = ["//core:core"],
+)
+
+rme_cxx_library(
+    name = "engine",
+    srcs = [
+        "order_book.cpp",
+        "snapshot.cpp",
+    ],
+    exported_headers = [
+        "book_hash.hpp",
+        "order_book.hpp",
+        "order_index.hpp",
+        "order_pool.hpp",
+        "price_ladder.hpp",
+        "snapshot.hpp",
+        "wire.hpp",
+    ],
+    exported_deps = [
+        ":types",
+        "//codec:crc32c",
+        "//core:core",
+    ],
+)
+
+rme_cxx_library(
+    name = "replica",
+    srcs = ["replica.cpp"],
+    exported_headers = ["replica.hpp"],
+    deps = ["//codec:codec"],
+    exported_deps = [":engine"],
+)
