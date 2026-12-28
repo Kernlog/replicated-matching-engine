@@ -82,7 +82,7 @@ time: with two of three nodes recovering, no leader can be elected, and recovery
 | engine | replay of 10M commands built with clang and gcc must produce the same book hash | `replay-gate` |
 | wire | libFuzzer over record, frame and Raft message decoders | `fuzz/` |
 | threads | TSan over the whole suite | `tsan` |
-| real IO | Docker chaos: kill, partition, latency, pause, disk wipe; WAL audit and Porcupine | `chaos/`, nightly |
+| real IO | Docker chaos: kill, partition, latency, pause, disk wipe, each with whole logs and with nodes compacting every 1,000 entries; state audit and Porcupine | `chaos/`, nightly |
 
 ## Replaying a failing seed
 
@@ -94,11 +94,18 @@ build/release/tools/sim --seeds 4242 --verbose   # one seed with its fault sched
 build/release/tools/sim --seeds 1..500            # the per-PR range
 ```
 
-A chaos run keeps its nemesis schedule, client history and every node's data directory:
+A chaos run keeps its nemesis schedule, client history, every node's data directory and a copy of
+each disk it wiped:
 
 ```sh
-FAULTS=kill,partition SEED=7 chaos/run.sh && chaos/check.sh chaos/runs/kill,partition-7
+FAULTS=kill,partition SEED=7 chaos/run.sh && chaos/check.sh chaos/runs/kill,partition-snap0-7
+SNAPSHOT_EVERY=1000 FAULTS=wipe SEED=7 chaos/run.sh && chaos/check.sh chaos/runs/wipe-snap1000-7
 ```
+
+The first form keeps whole logs, which the audit replays from index 1. In the second the nodes
+compact and install snapshots, and the audit checks each snapshot against a replay of the entries
+still present in the WAL files. Acks it could only check against a snapshot's session table are
+counted as `seq_only`; `tools/audit.cpp` lists what each case does and does not check.
 
 ## Layout
 

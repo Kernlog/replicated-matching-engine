@@ -65,3 +65,9 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Fix: the core drops an ack the ring cannot take (the client's resend of that seq returns the cached result); the test cluster stops the gateway thread, then the node, and frees the gateway last
 - Regression: `Gateway.StoppedGatewayDropsAcksInsteadOfBlockingTheCore`
 
+## B-010: the chaos audit aborted on any run fast enough to snapshot (checker bug)
+- Found by: 11 chaos nightlies on faster hosted runners
+- Symptom: `terminate called ... holds a snapshot; the audit needs the whole log` for every run past 100,000 entries, so no run in which nodes compacted was ever audited
+- Root cause: the chaos cluster ran with the default snapshot interval while the audit could only replay a log from index 1
+- Fix: runs choose their interval: 0 keeps whole logs, 1,000 makes every node compact; the audit rebuilds the committed log from the WAL files, checks each snapshot against its replay and falls back to session tables where entries are gone
+- Regression: `AuditTest.*` seeds a lost ack, a double execution and a diverged book in both modes and expects each to be caught
