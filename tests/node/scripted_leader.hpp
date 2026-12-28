@@ -53,7 +53,7 @@ class ScriptedLeader {
   }
 
  private:
-  io::Transport transport_{kLeader, "127.0.0.1", 0, [](consensus::Message&&) {}};
+  io::Transport transport_{kLeader, "127.0.0.1", 0, [](const consensus::Message&) {}};
 };
 
 }  // namespace rme::node
