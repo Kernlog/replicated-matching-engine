@@ -1,0 +1,22 @@
+load("//buck2:cxx.bzl", "rme_cxx_library")
+
+# engine needs only the checksum, and the records need engine's command types, so the checksum is
+# its own target; one codec target would be a cycle.
+rme_cxx_library(
+    name = "crc32c",
+    exported_headers = ["crc32c.hpp"],
+)
+
+rme_cxx_library(
+    name = "codec",
+    exported_headers = [
+        "batch.hpp",
+        "client_record.hpp",
+        "record.hpp",
+    ],
+    exported_deps = [
+        ":crc32c",
+        "//core:core",
+        "//engine:types",
+    ],
+)
