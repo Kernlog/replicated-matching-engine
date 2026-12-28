@@ -10,6 +10,13 @@
 
 namespace rme::consensus {
 
+namespace {
+
+// In election timeouts: long enough to transfer and sync a large image before sending it again.
+constexpr std::uint32_t kSnapshotResendTimeouts = 10;
+
+}  // namespace
+
 Raft::Raft(RaftConfig config, HardState state, std::vector<Entry> log,
            std::optional<Snapshot> snapshot)
     : config_(std::move(config)),
@@ -284,8 +291,17 @@ void Raft::replicate(Progress& peer) {
 }
 
 // Heartbeats carry the commit index from the last known match. A follower that makes no
-// progress for an election timeout is probed again, so lost appends cannot wedge it.
+// progress for an election timeout is probed again, so lost appends cannot wedge it. While a
+// snapshot is in flight they carry index 0, which every log matches: any later index would be
+// rejected by a follower that still lacks the prefix.
 void Raft::heartbeat(Progress& peer) {
+  if (peer.snapshot > Index(0)) {
+    peer.snapshot_ticks += config_.heartbeat_ticks;
+    if (peer.snapshot_ticks < kSnapshotResendTimeouts * config_.election_ticks) {
+      send(peer.id, AppendRequest{Index(0), Term(0), {}, commit_});
+      return;
+    }
+  }
   if (peer.probing) {
     peer.probe_sent = false;
     replicate(peer);
@@ -306,9 +322,11 @@ void Raft::probe_from(Progress& peer, Index next) {
   replicate(peer);
 }
 
-std::size_t Raft::send_entries(const Progress& peer) {
+std::size_t Raft::send_entries(Progress& peer) {
   if (peer.next <= log_.snapshot_index()) {
     RME_ASSERT(snapshot_.has_value());
+    peer.snapshot = log_.snapshot_index();
+    peer.snapshot_ticks = 0;
     send(peer.id, InstallSnapshot{*snapshot_});
     return 0;
   }
@@ -473,13 +491,18 @@ void Raft::on(const Message& message, const AppendResponse& response) {
       peer.stalled_ticks = 0;
     }
     peer.next = std::max(peer.next, peer.match + Index(1));
+    if (peer.match < peer.snapshot) {
+      return;
+    }
+    peer.snapshot = Index(0);
     peer.probing = false;
     maybe_commit();
     replicate(peer);
     return;
   }
-  if (response.conflict_index == Index(0)) {
-    // A rejection without a hint answers a stale-term request and says nothing about this log.
+  if (response.conflict_index == Index(0) || peer.snapshot > Index(0)) {
+    // A rejection without a hint answers a stale-term request and says nothing about this log; one
+    // that arrives while a snapshot is in flight answers a request sent before it.
     return;
   }
   Index hinted = response.conflict_index;

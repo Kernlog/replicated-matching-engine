@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -100,6 +103,164 @@ TEST(InstallSnapshotTest, FollowerBehindCompactionCatchesUp) {
   cluster.propose(leader, 3);
   cluster.tick_all();
   EXPECT_EQ(cluster.applied_digest(lagging), cluster.applied_digest(leader));
+}
+
+constexpr int kResendTicks = 100;
+
+// Leader 1 has compacted past everything follower 3 holds. Snapshots to 3 stay in flight until the
+// test lands or loses them; every other message between the two arrives at once. Node 2 votes and
+// acks only inside commit_and_compact, so CheckQuorum depends on node 3 alone.
+struct SnapshotTransfer {
+  Raft leader{config(1)};
+  Raft follower{config(3)};
+  std::vector<Message> in_flight;
+  int sent = 0;
+  bool drop_replies = false;
+
+  SnapshotTransfer() {
+    while (leader.role() != Role::kCandidate) {
+      leader.tick();
+    }
+    leader.step({NodeId(2), NodeId(1), leader.term(), VoteResponse{true, false}});
+    commit_and_compact();
+  }
+
+  static RaftConfig config(std::uint32_t id) {
+    return {.id = NodeId(id), .members = {NodeId(1), NodeId(2), NodeId(3)}, .pre_vote = false};
+  }
+
+  [[nodiscard]] Message reply(std::uint32_t from, AppendResponse response) const {
+    return {NodeId(from), leader.id(), leader.term(), response};
+  }
+
+  void commit_and_compact() {
+    leader.propose(std::array{std::byte{1}});
+    leader.ready();
+    const Index last = leader.log().last_index();
+    leader.persisted(last);
+    leader.step(reply(2, {true, last, Index(0), Term(0)}));
+    leader.ready();
+    leader.compact({std::byte{7}});
+  }
+
+  void exchange() {
+    while (leader.has_ready() || follower.has_ready()) {
+      for (const Message& message : leader.ready().messages) {
+        if (message.to != follower.id()) {
+          continue;
+        }
+        if (std::holds_alternative<InstallSnapshot>(message.body)) {
+          in_flight.push_back(message);
+          ++sent;
+        } else {
+          follower.step(message);
+        }
+      }
+      for (const Message& message : follower.ready().messages) {
+        if (message.to == leader.id() && !drop_replies) {
+          leader.step(message);
+        }
+      }
+    }
+  }
+
+  void run(int ticks) {
+    for (int i = 0; i < ticks; ++i) {
+      leader.tick();
+      follower.tick();
+      exchange();
+    }
+  }
+
+  void land() {
+    const std::vector<Message> landing = std::exchange(in_flight, {});
+    for (const Message& message : landing) {
+      follower.step(message);
+    }
+    exchange();
+  }
+
+  [[nodiscard]] bool caught_up() const {
+    return follower.log().last_index() == leader.log().last_index() &&
+           follower.commit() == leader.commit();
+  }
+};
+
+TEST(SnapshotTransferTest, OneSnapshotIsInFlightWhileHeartbeatsHoldBothRoles) {
+  SnapshotTransfer transfer;
+  transfer.run(kResendTicks);
+  EXPECT_EQ(transfer.sent, 1);
+  EXPECT_EQ(transfer.leader.role(), Role::kLeader);
+  EXPECT_EQ(transfer.follower.leader(), transfer.leader.id());
+  EXPECT_EQ(transfer.follower.term(), transfer.leader.term());
+  transfer.land();
+  transfer.run(1);
+  EXPECT_TRUE(transfer.caught_up());
+  transfer.run(2 * kResendTicks);
+  EXPECT_EQ(transfer.sent, 1);
+}
+
+TEST(SnapshotTransferTest, LateRepliesDoNotResendTheSnapshotInFlight) {
+  SnapshotTransfer transfer;
+  transfer.run(1);
+  transfer.leader.step(transfer.reply(3, {false, Index(0), Index(1), Term(0)}));
+  transfer.leader.step(transfer.reply(3, {true, Index(0), Index(0), Term(0)}));
+  transfer.exchange();
+  EXPECT_EQ(transfer.sent, 1);
+}
+
+TEST(SnapshotTransferTest, LostSnapshotIsResentOncePerInterval) {
+  SnapshotTransfer transfer;
+  transfer.run(3 * kResendTicks);
+  EXPECT_EQ(transfer.sent, 3);
+  transfer.in_flight.erase(transfer.in_flight.begin(), transfer.in_flight.end() - 1);
+  transfer.land();
+  transfer.run(1);
+  EXPECT_TRUE(transfer.caught_up());
+}
+
+TEST(SnapshotTransferTest, LostAckIsRecoveredByTheResend) {
+  SnapshotTransfer transfer;
+  transfer.run(1);
+  transfer.drop_replies = true;
+  transfer.land();
+  transfer.drop_replies = false;
+  transfer.run(kResendTicks);
+  EXPECT_EQ(transfer.sent, 2);
+  transfer.land();
+  transfer.leader.propose(std::array{std::byte{2}});
+  transfer.exchange();
+  EXPECT_EQ(transfer.follower.log().last_index(), transfer.leader.log().last_index());
+}
+
+TEST(SnapshotTransferTest, FollowerWipedMidTransferStillGetsTheSnapshot) {
+  SnapshotTransfer transfer;
+  transfer.run(1);
+  transfer.in_flight.clear();
+  RaftConfig config = SnapshotTransfer::config(3);
+  config.lost_state = true;
+  transfer.follower = Raft(config);
+  transfer.run(kResendTicks);
+  EXPECT_EQ(transfer.sent, 2);
+  transfer.land();
+  transfer.run(1);
+  EXPECT_TRUE(transfer.caught_up());
+  EXPECT_TRUE(transfer.follower.recovering());
+}
+
+TEST(SnapshotTransferTest, SnapshotTakenMidTransferFollowsTheFirst) {
+  SnapshotTransfer transfer;
+  transfer.run(1);
+  transfer.commit_and_compact();
+  transfer.run(1);
+  EXPECT_EQ(transfer.sent, 1);
+  transfer.land();
+  EXPECT_EQ(transfer.sent, 2);
+  EXPECT_LT(transfer.follower.commit(), transfer.leader.log().snapshot_index());
+  transfer.land();
+  transfer.run(1);
+  EXPECT_TRUE(transfer.caught_up());
+  EXPECT_EQ(transfer.sent, 2);
 }
 
 }  // namespace

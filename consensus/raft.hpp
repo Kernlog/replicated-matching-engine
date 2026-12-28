@@ -79,6 +79,9 @@ class Raft {
     bool probing = true;
     bool probe_sent = false;
     std::uint32_t stalled_ticks = 0;
+    // Index of the snapshot in flight, 0 for none; match stays below it until it is acknowledged.
+    Index snapshot = Index(0);
+    std::uint32_t snapshot_ticks = 0;
   };
 
   void check_quorum();
@@ -87,7 +90,7 @@ class Raft {
   void replicate(Progress& peer);
   void heartbeat(Progress& peer);
   void probe_from(Progress& peer, Index next);
-  std::size_t send_entries(const Progress& peer);
+  std::size_t send_entries(Progress& peer);
   Progress& progress_of(NodeId id);
   void maybe_commit();
   void reset_election_timer();
