@@ -1,0 +1,37 @@
+load(":platform.bzl", "exec_platform")
+
+# Actions name the compiler, not its contents, so the cache is only safe once the compiler's
+# identity is in every key. tools/buck2 passes it; without it the cache stays off.
+exec_platform(
+    name = "exec",
+    platform = "prelude//platforms:default",
+    remote_cache = read_config("rme", "remote_cache", "false") == "true" and
+                   read_config("rme", "toolchain_id", "") != "",
+    visibility = ["PUBLIC"],
+)
+
+# lto is for what ships or is benchmarked: it makes every link redo the optimizer's work, which
+# costs the tests more than all of their compiling.
+_MODES = ["release", "lto", "asan", "tsan", "fuzz"]
+
+constraint_setting(name = "mode")
+
+[
+    constraint_value(
+        name = "mode-" + mode,
+        constraint_setting = ":mode",
+        visibility = ["PUBLIC"],
+    )
+    for mode in _MODES
+]
+
+# --target-platforms //buck2:asan builds everything, third-party code included, with that mode.
+[
+    platform(
+        name = mode,
+        constraint_values = [":mode-" + mode],
+        visibility = ["PUBLIC"],
+        deps = ["prelude//platforms:default"],
+    )
+    for mode in _MODES
+]

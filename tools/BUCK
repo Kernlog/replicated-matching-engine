@@ -1,0 +1,7 @@
+load("//buck2:cxx.bzl", "rme_cxx_binary")
+
+rme_cxx_binary(
+    name = "sim",
+    srcs = ["sim.cpp"],
+    deps = ["//sim:sim"],
+)
