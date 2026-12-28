@@ -57,6 +57,62 @@ jobs:
           merge-multiple: true
       - run: grep -q book_hash replay-clang.txt && diff replay-clang.txt replay-gcc.txt && cat replay-clang.txt
 
+  buck2:
+    name: buck2 (${{ matrix.mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [release, asan, tsan]
+    env:
+      PLATFORM: //buck2:${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/buck2
+        with:
+          cache-key: build-cache-${{ matrix.mode }}
+      - run: tools/buck2 build --target-platforms "$PLATFORM" //...
+      - name: deterministic tests, cached
+        run: tools/buck2 test --target-platforms "$PLATFORM" //tests/... --include deterministic
+      # These wait on real clocks and disks, so they run one at a time instead of starving each other.
+      - name: real IO tests, never cached
+        run: tools/buck2 test -j 1 --target-platforms "$PLATFORM" //tests/... --include real_io
+      - if: matrix.mode == 'release'
+        name: replay 10M commands
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/replay.log"
+          run() { tools/buck2 run --target-platforms //buck2:lto "$@"; }
+          run //tools:gen_log -- 1 10000000 "$log"
+          { sha256sum "$log" | cut -d' ' -f1; run //tools:replay -- "$log"; } | tee replay-buck2.txt
+      - if: matrix.mode == 'release'
+        name: modes the tests do not use still build
+        run: |
+          tools/buck2 build --target-platforms //buck2:lto //node:rme_node //tools: //bench:
+          tools/buck2 build --target-platforms //buck2:fuzz //fuzz:
+      - if: matrix.mode == 'release'
+        uses: actions/upload-artifact@v7
+        with:
+          name: buck2-replay
+          path: replay-buck2.txt
+      # Only main saves, so a pull request reads what main built and can never change it.
+      - if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/build-cache
+          key: build-cache-${{ matrix.mode }}-${{ github.sha }}
+
+  buck2-parity:
+    needs: [build-test, buck2]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: "*replay*"
+          merge-multiple: true
+      - run: grep -q book_hash replay-buck2.txt && diff replay-clang.txt replay-buck2.txt && cat replay-buck2.txt
+
   sim:
     runs-on: ubuntu-24.04
     env:
