@@ -1,67 +1,100 @@
 #include <CLI/CLI.hpp>
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <exception>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <optional>
+#include <set>
+#include <span>
 #include <sstream>
+#include <stdexcept>
 #include <string>
-#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "core/hash.hpp"
 #include "engine/event_words.hpp"
 #include "engine/replica.hpp"
+#include "engine/wire.hpp"
 #include "io/disk_storage.hpp"
+#include "io/frame.hpp"
+#include "io/fs.hpp"
+#include "io/wal.hpp"
 
+// Audits the data directories a chaos run left against its client history. Two sources are used:
+//   - each node's state: its snapshot, if any, plus a replay of its log above it;
+//   - the committed log: the entries at or below any node's snapshot, rebuilt from the WAL records
+//     that compaction logically dropped but whose segment files are still on disk, and replayed
+//     from index 1 for as far as it has no hole.
+//
+// Checked for every acked command, in every run:
+//   - a majority of nodes hold it, and no node's snapshot contradicts its ack;
+//   - no replay executes it twice.
+// Checked for a command above a node's snapshot, so for all commands of a run without snapshots:
+//   - that node counts as holding it only at the acked index with the acked events.
+// Checked for a command at or below a node's snapshot:
+//   - inside the rebuilt committed log: the acked index and events, and that the snapshot equals
+//     the replayed state at its index (book, sessions and sequence count);
+//   - outside it: only that the snapshot's session table has reached the command's seq. The acked
+//     index and events are checked just for a session's last command; whether earlier ones ran at
+//     the acked index, with the acked events or more than once is NOT checked. The summary counts
+//     acks that rest on this as seq_only.
+// Books are compared wherever two nodes' states meet at one index of the same log. Replays share
+// this binary, so without snapshots a follower's live book is never seen: only the acks of
+// whichever node led show what a live book did.
+// A duplicate's ack names the resend's index, so its own index is only bounded, never matched.
 namespace {
+
+using rme::consensus::Entry;
+using rme::consensus::Index;
+using Key = std::pair<std::uint64_t, std::uint64_t>;
 
 struct Applied {
   std::uint64_t index = 0;
   std::uint64_t digest = 0;
 };
 
-struct Replayed {
-  std::vector<rme::consensus::Entry> log;
-  // (session, seq) to every index that executed it.
-  std::map<std::pair<std::uint64_t, std::uint64_t>, std::vector<Applied>> applied;
-  std::vector<std::uint64_t> hash_at;
+struct SessionState {
+  std::uint64_t last_seq = 0;
+  std::uint64_t last_index = 0;
+  std::uint64_t digest = 0;
 };
 
-std::uint64_t events_digest(const std::vector<rme::engine::Event>& events) {
-  rme::Hasher hasher;
-  for (const rme::engine::Event& event : events) {
-    for (const std::uint64_t word : rme::engine::to_words(event)) {
-      hasher.add(word);
-    }
-  }
-  return hasher.digest();
-}
+// Records of the entries a node has compacted away, by index; an installed snapshot leaves a hole.
+struct Compacted {
+  std::map<std::uint64_t, Entry> entries;
+  std::uint64_t through = 0;
+  std::uint64_t snapshots = 0;
+  std::uint64_t installs = 0;
+};
 
-Replayed replay(const std::string& dir) {
-  rme::io::DiskStorage storage(dir);
-  Replayed out;
-  rme::io::Durable durable = storage.take_recovered();
-  if (durable.snapshot) {
-    throw std::runtime_error(dir + " holds a snapshot; the audit needs the whole log");
-  }
-  out.log = std::move(durable.log);
-  rme::engine::Replica replica;
-  std::vector<rme::engine::Outcome> outcomes;
-  for (const rme::consensus::Entry& entry : out.log) {
-    outcomes.clear();
-    replica.apply(entry.index.value(), entry.data, outcomes);
-    for (const rme::engine::Outcome& outcome : outcomes) {
-      if (outcome.result == rme::engine::SessionResult::kApplied) {
-        out.applied[{outcome.client, outcome.seq}].push_back(
-            {entry.index.value(), events_digest(outcome.events)});
-      }
+struct Node {
+  std::string name;
+  std::optional<rme::consensus::Snapshot> snapshot;
+  std::vector<Entry> log;
+  Compacted compacted;
+  std::map<std::uint64_t, SessionState> sessions;
+  // (session, seq) to every index above the snapshot that executed it.
+  std::map<Key, std::vector<Applied>> applied;
+  std::map<std::uint64_t, std::uint64_t> hash_at;
+  bool snapshot_proven = false;
+
+  [[nodiscard]] std::uint64_t base() const { return snapshot ? snapshot->index.value() : 0; }
+  [[nodiscard]] std::uint64_t last() const { return base() + log.size(); }
+  [[nodiscard]] std::uint64_t term_at(std::uint64_t index) const {
+    if (index == base()) {
+      return snapshot ? snapshot->term.value() : 0;
     }
-    out.hash_at.push_back(entry.index.value() % 64 == 0 ? replica.hash() : 0);
+    return log[index - base() - 1].term.value();
   }
-  return out;
-}
+};
 
 class Violations {
  public:
@@ -76,114 +109,478 @@ class Violations {
   std::uint64_t count_ = 0;
 };
 
-void check_duplicates(const std::vector<Replayed>& nodes, Violations& violations) {
-  for (std::size_t n = 0; n < nodes.size(); ++n) {
-    for (const auto& [key, runs] : nodes[n].applied) {
-      if (runs.size() > 1) {
-        violations.add("node " + std::to_string(n + 1) + " executed session " +
-                       std::to_string(key.first) + " seq " + std::to_string(key.second) + " " +
-                       std::to_string(runs.size()) + " times");
+std::uint64_t events_digest(const std::vector<rme::engine::Event>& events) {
+  rme::Hasher hasher;
+  for (const rme::engine::Event& event : events) {
+    for (const std::uint64_t word : rme::engine::to_words(event)) {
+      hasher.add(word);
+    }
+  }
+  return hasher.digest();
+}
+
+std::uint64_t state_digest(const rme::engine::Replica& replica) {
+  rme::Hasher hasher(replica.hash());
+  hasher.add(replica.sequenced());
+  return hasher.digest();
+}
+
+void drop_after(std::map<std::uint64_t, Entry>& entries, std::uint64_t index) {
+  entries.erase(entries.upper_bound(index), entries.end());
+}
+
+// Everything at or below a mark is committed, so only entries above the previous mark can be stale.
+void mark(Compacted& out, Index index, rme::consensus::Term term) {
+  ++out.snapshots;
+  const auto held = out.entries.find(index.value());
+  if (held == out.entries.end() || held->second.term != term) {
+    ++out.installs;
+    drop_after(out.entries, out.through);
+  }
+  out.through = index.value();
+}
+
+void take_record(Compacted& out, const rme::io::RecordHeader& header,
+                 std::span<const std::byte> body) {
+  if (header.kind == rme::io::RecordKind::kSnapshot) {
+    mark(out, Index(header.index), rme::consensus::Term(header.term));
+    return;
+  }
+  const bool gap = !out.entries.empty() && header.index > out.entries.rbegin()->first + 1;
+  drop_after(out.entries, gap ? out.through : header.index - 1);
+  out.entries.insert_or_assign(header.index, Entry{.term = rme::consensus::Term(header.term),
+                                                   .index = Index(header.index),
+                                                   .type = header.entry_type,
+                                                   .data = {body.begin(), body.end()}});
+}
+
+// Reads the WAL files directly, because opening the storage skips what its snapshot covers. Run
+// after that open, which has verified every CRC and zeroed any torn tail.
+Compacted compacted_entries(const std::filesystem::path& wal,
+                            const std::optional<rme::consensus::Snapshot>& snapshot) {
+  std::set<std::filesystem::path> segments;
+  for (const auto& item : std::filesystem::directory_iterator(wal)) {
+    if (item.path().extension() == ".wal") {
+      segments.insert(item.path());
+    }
+  }
+  Compacted out;
+  for (const std::filesystem::path& segment : segments) {
+    const std::vector<std::byte> data = rme::io::read_file(segment);
+    std::span<const std::byte> rest(data);
+    while (rest.size() >= sizeof(rme::io::RecordHeader)) {
+      rme::io::RecordHeader header;
+      std::memcpy(&header, rest.data(), sizeof header);
+      if (header.index == 0) {
+        break;
       }
+      take_record(out, header, rest.subspan(sizeof header, header.length));
+      rest = rest.subspan(sizeof header + rme::io::padded(header.length));
+    }
+  }
+  // A crash can leave a snapshot whose mark never reached the WAL.
+  if (snapshot && snapshot->index.value() > out.through) {
+    mark(out, snapshot->index, snapshot->term);
+  }
+  drop_after(out.entries, out.through);
+  return out;
+}
+
+// The session table at the head of a replica snapshot, whose layout Replica::snapshot defines.
+std::map<std::uint64_t, SessionState> read_sessions(const rme::consensus::Snapshot& snapshot) {
+  constexpr std::uint32_t kReplicaVersion = 2;
+  rme::engine::wire::Reader in(snapshot.data, kReplicaVersion);
+  static_cast<void>(in.u64());
+  static_cast<void>(in.u64());
+  const std::uint64_t count = in.u64();
+  std::map<std::uint64_t, SessionState> sessions;
+  for (std::uint64_t i = 0; i < count && in.ok(); ++i) {
+    const std::uint64_t id = in.u64();
+    SessionState& session = sessions[id];
+    session.last_seq = in.u64();
+    session.last_index = in.u64();
+    const std::uint64_t words = in.u64() * std::tuple_size_v<rme::engine::EventWords>;
+    rme::Hasher hasher;
+    for (std::uint64_t w = 0; w < words && in.ok(); ++w) {
+      hasher.add(in.u64());
+    }
+    session.digest = hasher.digest();
+  }
+  if (!in.ok()) {
+    throw std::runtime_error("the snapshot's session table does not decode");
+  }
+  return sessions;
+}
+
+Node load(const std::string& name, const std::filesystem::path& dir) {
+  // Opening the storage would create a missing directory and audit it as an empty log.
+  if (!std::filesystem::is_directory(dir / "wal")) {
+    throw std::runtime_error("no wal directory");
+  }
+  // Nothing is appended here, and a tiny segment size keeps the open from growing the files.
+  rme::io::DiskStorage storage(dir, {.segment_bytes = 1});
+  rme::io::Durable durable = storage.take_recovered();
+  Node node{.name = name,
+            .snapshot = std::move(durable.snapshot),
+            .log = std::move(durable.log),
+            .compacted = {},
+            .sessions = {},
+            .applied = {},
+            .hash_at = {}};
+  if (node.snapshot) {
+    node.compacted = compacted_entries(dir / "wal", node.snapshot);
+    node.sessions = read_sessions(*node.snapshot);
+  }
+  if (!node.log.empty() && node.log.front().index.value() != node.base() + 1) {
+    throw std::runtime_error("the log does not continue its snapshot");
+  }
+  return node;
+}
+
+std::vector<Node> load_all(const std::string& kind, const std::vector<std::string>& dirs) {
+  std::vector<Node> nodes;
+  for (const std::string& dir : dirs) {
+    try {
+      nodes.push_back(load(kind + " " + std::to_string(nodes.size() + 1), dir));
+    } catch (const std::exception& error) {
+      throw std::runtime_error("cannot read " + dir + ": " + error.what());
+    }
+  }
+  return nodes;
+}
+
+rme::engine::Replica starting_state(const Node& node) {
+  if (!node.snapshot) {
+    return rme::engine::Replica();
+  }
+  std::optional<rme::engine::Replica> replica = rme::engine::Replica::restore(node.snapshot->data);
+  if (!replica || replica->applied_index() != node.base()) {
+    throw std::runtime_error(node.name + ": its snapshot does not restore to index " +
+                             std::to_string(node.base()));
+  }
+  return std::move(*replica);
+}
+
+void replay(Node& node, const std::set<std::uint64_t>& snapshot_indexes) {
+  rme::engine::Replica replica = starting_state(node);
+  if (node.snapshot) {
+    node.hash_at[node.base()] = state_digest(replica);
+  }
+  std::vector<rme::engine::Outcome> outcomes;
+  for (const Entry& entry : node.log) {
+    const std::uint64_t index = entry.index.value();
+    outcomes.clear();
+    replica.apply(index, entry.data, outcomes);
+    for (const rme::engine::Outcome& outcome : outcomes) {
+      if (outcome.result == rme::engine::SessionResult::kApplied) {
+        node.applied[{outcome.client, outcome.seq}].push_back(
+            {.index = index, .digest = events_digest(outcome.events)});
+      }
+    }
+    if (index % 64 == 0 || snapshot_indexes.contains(index)) {
+      node.hash_at[index] = state_digest(replica);
     }
   }
 }
 
-struct Counts {
-  std::uint64_t acked = 0;
-  std::uint64_t indeterminate = 0;
-};
-
-std::size_t holders(const std::vector<Replayed>& nodes, std::uint64_t session, std::uint64_t seq,
-                    std::uint64_t index, std::uint64_t digest) {
-  std::size_t count = 0;
-  for (const Replayed& node : nodes) {
-    const auto found = node.applied.find({session, seq});
-    count += found != node.applied.end() && (index == 0 || found->second.front().index == index) &&
-                     found->second.front().digest == digest
-                 ? 1U
-                 : 0U;
+// Joins what every node compacted into one log from index 1 up to the first hole.
+Node committed_log(const std::vector<Node>& nodes, Violations& violations) {
+  std::map<std::uint64_t, const Entry*> merged;
+  for (const Node& node : nodes) {
+    for (const auto& [index, entry] : node.compacted.entries) {
+      const auto [at, added] = merged.emplace(index, &entry);
+      if (!added && *at->second != entry) {
+        violations.add(node.name + " committed a different entry at index " +
+                       std::to_string(index));
+        break;
+      }
+    }
   }
-  return count;
+  Node committed;
+  committed.name = "committed log";
+  for (const auto& [index, entry] : merged) {
+    if (index != committed.log.size() + 1) {
+      break;
+    }
+    committed.log.push_back(*entry);
+  }
+  return committed;
 }
 
-Counts check_acks(const std::string& path, const std::vector<Replayed>& nodes,
-                  Violations& violations) {
-  Counts counts;
-  std::ifstream history(path);
-  std::string line;
-  while (std::getline(history, line)) {
-    std::istringstream fields(line);
-    std::uint64_t worker = 0;
-    std::uint64_t session = 0;
-    std::uint64_t seq = 0;
-    std::int64_t start = 0;
-    std::int64_t end = 0;
-    std::string outcome;
-    std::uint64_t index = 0;
-    std::uint64_t digest = 0;
-    fields >> worker >> session >> seq >> start >> end >> outcome >> index >> digest;
-    if (outcome != "ok" && outcome != "dup") {
-      ++counts.indeterminate;
+void check_duplicates(const Node& node, const Node& committed, Violations& violations) {
+  for (const auto& [key, runs] : node.applied) {
+    const auto below = committed.applied.find(key);
+    const bool ran_below =
+        below != committed.applied.end() && below->second.front().index <= node.base();
+    if (const std::size_t times = runs.size() + (ran_below ? 1U : 0U); times > 1) {
+      violations.add(node.name + " executed session " + std::to_string(key.first) + " seq " +
+                     std::to_string(key.second) + " " + std::to_string(times) + " times");
+    }
+  }
+}
+
+// Walks two nodes' states from the first index both have for as long as their logs agree.
+std::uint64_t compare_states(const Node& a, const Node& b, Violations& violations) {
+  const std::uint64_t start = std::max(a.base(), b.base());
+  const std::uint64_t common = std::min(a.last(), b.last());
+  if (common < start) {
+    return 0;
+  }
+  if (a.term_at(start) != b.term_at(start)) {
+    // Only a snapshot is known to be committed; a log may still end in entries that lost.
+    if (a.base() == b.base()) {
+      violations.add(a.name + " and " + b.name + " have snapshots of different logs at index " +
+                     std::to_string(start));
+    }
+    return 0;
+  }
+  std::uint64_t compared = 0;
+  for (std::uint64_t index = start; index <= common; ++index) {
+    if (index > start && a.log[index - a.base() - 1] != b.log[index - b.base() - 1]) {
+      break;
+    }
+    const auto hash_a = a.hash_at.find(index);
+    const auto hash_b = b.hash_at.find(index);
+    if (hash_a == a.hash_at.end() || hash_b == b.hash_at.end()) {
       continue;
     }
-    if (outcome == "dup") {
-      index = 0;
-    }
-    ++counts.acked;
-    if (const std::size_t held = holders(nodes, session, seq, index, digest);
-        held * 2 <= nodes.size()) {
-      violations.add("acked session " + std::to_string(session) + " seq " + std::to_string(seq) +
-                     " at index " + std::to_string(index) + " is in " + std::to_string(held) +
-                     " logs");
-    }
-  }
-  return counts;
-}
-
-std::uint64_t check_hashes(const std::vector<Replayed>& nodes, Violations& violations) {
-  std::uint64_t compared = 0;
-  for (std::size_t a = 0; a < nodes.size(); ++a) {
-    for (std::size_t b = a + 1; b < nodes.size(); ++b) {
-      const std::size_t common = std::min(nodes[a].log.size(), nodes[b].log.size());
-      for (std::size_t i = 0; i < common && nodes[a].log[i] == nodes[b].log[i]; ++i) {
-        ++compared;
-        if (nodes[a].hash_at[i] != nodes[b].hash_at[i]) {
-          violations.add("nodes " + std::to_string(a + 1) + " and " + std::to_string(b + 1) +
-                         " disagree on the book at index " + std::to_string(i + 1));
-          break;
-        }
-      }
+    ++compared;
+    if (hash_a->second != hash_b->second) {
+      violations.add(a.name + " and " + b.name + " disagree on the book or sessions at index " +
+                     std::to_string(index));
+      break;
     }
   }
   return compared;
 }
 
-}  // namespace
-
-// Checks the WALs a chaos run left against its client history: every acked command is in a
-// majority of logs at the acked index with the acked events, no command executed twice in any log,
-// and replicas agree on the book wherever their logs agree.
-int main(int argc, char** argv) {
-  CLI::App app{"Audit a chaos run"};
-  std::string history_path;
-  std::vector<std::string> dirs;
-  app.add_option("--history", history_path)->required();
-  app.add_option("--data", dirs, "Each node's data directory")->required();
-  CLI11_PARSE(app, argc, argv);
-
-  std::vector<Replayed> nodes;
-  nodes.reserve(dirs.size());
-  for (const std::string& dir : dirs) {
-    nodes.push_back(replay(dir));
+std::uint64_t check_states(std::vector<Node>& nodes, const Node& committed,
+                           Violations& violations) {
+  std::uint64_t compared = 0;
+  for (std::size_t a = 0; a < nodes.size(); ++a) {
+    Node& node = nodes[a];
+    for (std::size_t b = a + 1; b < nodes.size(); ++b) {
+      compared += compare_states(node, nodes[b], violations);
+    }
+    if (!node.snapshot || node.base() > committed.last()) {
+      continue;
+    }
+    if (node.term_at(node.base()) != committed.term_at(node.base())) {
+      violations.add(node.name + " has a snapshot of another log at index " +
+                     std::to_string(node.base()));
+      continue;
+    }
+    compared += compare_states(node, committed, violations);
+    node.snapshot_proven = node.hash_at.at(node.base()) == committed.hash_at.at(node.base());
   }
+  return compared;
+}
+
+struct Ack {
+  Key key;
+  std::uint64_t index = 0;
+  std::uint64_t digest = 0;
+  bool duplicate = false;
+};
+
+bool executed(const Node& node, const Ack& ack) {
+  const auto found = node.applied.find(ack.key);
+  if (found == node.applied.end()) {
+    return false;
+  }
+  const Applied& run = found->second.front();
+  return run.digest == ack.digest &&
+         (ack.duplicate ? run.index <= ack.index : run.index == ack.index);
+}
+
+enum class Holds : std::uint8_t { kNo, kSeqOnly, kExactly, kContradicts };
+
+// What the snapshot's session table alone says about a command that is not in the log above it.
+Holds in_snapshot(const Node& node, const Ack& ack) {
+  const bool covered = ack.index <= node.base();
+  const auto found = node.sessions.find(ack.key.first);
+  if (found == node.sessions.end()) {
+    const bool may_have_expired =
+        covered && node.base() - ack.index > rme::engine::ReplicaConfig{}.session_ttl_entries;
+    return covered && !may_have_expired ? Holds::kContradicts : Holds::kNo;
+  }
+  const SessionState& session = found->second;
+  if (session.last_seq == ack.key.second) {
+    const bool same =
+        session.digest == ack.digest &&
+        (ack.duplicate ? session.last_index <= ack.index : session.last_index == ack.index);
+    return same ? Holds::kExactly : Holds::kContradicts;
+  }
+  if (session.last_seq < ack.key.second) {
+    return covered ? Holds::kContradicts : Holds::kNo;
+  }
+  // A command is acked before its session sends the next one, so a snapshot older than the ack
+  // cannot be past it.
+  return covered ? Holds::kSeqOnly : Holds::kContradicts;
+}
+
+Holds holds(const Node& node, const Ack& ack, bool in_committed) {
+  if (executed(node, ack)) {
+    return Holds::kExactly;
+  }
+  if (!node.snapshot) {
+    return Holds::kNo;
+  }
+  const Holds held = in_snapshot(node, ack);
+  return held == Holds::kSeqOnly && in_committed && node.snapshot_proven ? Holds::kExactly : held;
+}
+
+struct Counts {
+  std::uint64_t acked = 0;
+  std::uint64_t seq_only = 0;
+  std::uint64_t indeterminate = 0;
+};
+
+void check_ack(const Ack& ack, const std::vector<Node>& nodes, const Node& committed,
+               Counts& counts, Violations& violations) {
+  const std::string what = "acked session " + std::to_string(ack.key.first) + " seq " +
+                           std::to_string(ack.key.second) + " at index " +
+                           std::to_string(ack.index);
+  const bool in_committed = executed(committed, ack);
+  if (ack.index <= committed.last() && !in_committed) {
+    violations.add(what + " is not in the committed log");
+  }
+  std::size_t exactly = 0;
+  std::size_t held = 0;
+  for (const Node& node : nodes) {
+    const Holds state = holds(node, ack, in_committed);
+    if (state == Holds::kContradicts) {
+      violations.add(what + " is contradicted by the snapshot of " + node.name);
+    }
+    exactly += state == Holds::kExactly ? 1U : 0U;
+    held += state == Holds::kExactly || state == Holds::kSeqOnly ? 1U : 0U;
+  }
+  ++counts.acked;
+  if (held * 2 <= nodes.size()) {
+    violations.add(what + " is held by " + std::to_string(held) + " nodes");
+  } else if (exactly * 2 <= nodes.size()) {
+    ++counts.seq_only;
+  }
+}
+
+Counts check_acks(const std::string& path, const std::vector<Node>& nodes, const Node& committed,
+                  Violations& violations) {
+  Counts counts;
+  std::ifstream history(path);
+  if (!history) {
+    throw std::runtime_error("cannot read " + path);
+  }
+  std::string line;
+  while (std::getline(history, line)) {
+    std::istringstream fields(line);
+    std::uint64_t worker = 0;
+    std::int64_t start = 0;
+    std::int64_t end = 0;
+    std::string outcome;
+    Ack ack;
+    fields >> worker >> ack.key.first >> ack.key.second >> start >> end >> outcome >> ack.index >>
+        ack.digest;
+    if (!fields || (outcome != "ok" && outcome != "dup" && outcome != "info")) {
+      throw std::runtime_error("bad line in " + path + ": " += line);
+    }
+    if (outcome == "info") {
+      ++counts.indeterminate;
+      continue;
+    }
+    ack.duplicate = outcome == "dup";
+    check_ack(ack, nodes, committed, counts, violations);
+  }
+  if (counts.acked == 0) {
+    throw std::runtime_error(path + " has no acked command, so there is nothing to audit");
+  }
+  return counts;
+}
+
+struct Options {
+  std::string history;
+  std::vector<std::string> data;
+  std::vector<std::string> wiped;
+  std::uint64_t snapshot_every = 0;
+};
+
+// Without this a compacting run that never compacted, or a full-log run that did, would pass while
+// checking something other than what its name says.
+void check_mode(const std::vector<Node>& nodes, std::uint64_t snapshot_every) {
+  const auto snapshotted =
+      std::ranges::count_if(nodes, [](const Node& node) { return node.snapshot.has_value(); });
+  if (snapshot_every == 0 && snapshotted != 0) {
+    throw std::runtime_error("a node holds a snapshot, but the run had snapshots off");
+  }
+  if (snapshot_every != 0 && snapshotted == 0) {
+    throw std::runtime_error("no node holds a snapshot, so the run never compacted");
+  }
+}
+
+void print_compaction(const std::vector<Node>& nodes, const Node& committed) {
+  std::uint64_t newest = 0;
+  for (const Node& node : nodes) {
+    if (!node.snapshot) {
+      std::cout << node.name << ": no snapshot\n";
+      continue;
+    }
+    newest = std::max(newest, node.base());
+    std::cout << node.name << ": snapshot_at=" << node.base()
+              << " snapshots=" << node.compacted.snapshots
+              << " installed=" << node.compacted.installs
+              << " proven=" << (node.snapshot_proven ? "yes" : "no") << '\n';
+  }
+  std::cout << "committed log: replayed 1.." << committed.last() << " of 1.." << newest << '\n';
+}
+
+bool audit(const Options& options) {
+  std::vector<Node> nodes = load_all("node", options.data);
+  check_mode(nodes, options.snapshot_every);
+  const std::size_t members = nodes.size();
+  std::ranges::move(load_all("wiped disk", options.wiped), std::back_inserter(nodes));
+
   Violations violations;
-  check_duplicates(nodes, violations);
-  const Counts counts = check_acks(history_path, nodes, violations);
-  const std::uint64_t compared = check_hashes(nodes, violations);
-  std::cout << "acked=" << counts.acked << " indeterminate=" << counts.indeterminate;
+  Node committed = committed_log(nodes, violations);
+  std::set<std::uint64_t> snapshot_indexes;
+  for (const Node& node : nodes) {
+    snapshot_indexes.insert(node.base());
+  }
+  replay(committed, snapshot_indexes);
+  for (Node& node : nodes) {
+    replay(node, snapshot_indexes);
+    check_duplicates(node, committed, violations);
+  }
+  const std::uint64_t compared = check_states(nodes, committed, violations);
+  if (options.snapshot_every != 0) {
+    print_compaction(nodes, committed);
+  }
+  // A wiped disk is evidence of what was committed, but no longer a replica that holds it.
+  nodes.erase(nodes.begin() + static_cast<std::ptrdiff_t>(members), nodes.end());
+  const Counts counts = check_acks(options.history, nodes, committed, violations);
+  std::cout << "acked=" << counts.acked << " seq_only=" << counts.seq_only
+            << " indeterminate=" << counts.indeterminate;
   for (std::size_t n = 0; n < nodes.size(); ++n) {
     std::cout << " log" << n + 1 << '=' << nodes[n].log.size();
   }
   std::cout << " hash_checks=" << compared << " violations=" << violations.count() << '\n';
-  return violations.count() == 0 ? 0 : 1;
+  return violations.count() == 0;
+}
+
+}  // namespace
+
+// Exits 0 if the run is clean, 1 on a violation and 2 if the run could not be audited.
+int main(int argc, char** argv) {
+  CLI::App app{"Audit a chaos run"};
+  Options options;
+  app.add_option("--history", options.history)->required();
+  app.add_option("--data", options.data, "Each node's data directory")->required();
+  app.add_option("--wiped", options.wiped, "Data directories saved before a wipe deleted them");
+  app.add_option("--snapshot-every", options.snapshot_every, "What the nodes ran with; 0 never")
+      ->required();
+  CLI11_PARSE(app, argc, argv);
+  try {
+    return audit(options) ? 0 : 1;
+  } catch (const std::exception& error) {
+    std::cerr << "audit failed: " << error.what() << '\n';
+    return 2;
+  }
 }
