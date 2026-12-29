@@ -8,7 +8,8 @@ runs:
   using: composite
   steps:
     # Everything tools/toolchain.sh lists: the runner's image lags behind the archive, which would
-    # leave each image version with its own cache keys.
+    # leave each image version with its own cache keys. tools/buck2 fetches the compiler itself, which
+    # takes 4 s and checks it; restoring it from a cache would take 2 s.
     - shell: bash
       run: |
         sudo apt-get update -q
