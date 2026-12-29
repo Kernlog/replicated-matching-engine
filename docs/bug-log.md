@@ -65,6 +65,13 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Fix: the core drops an ack the ring cannot take (the client's resend of that seq returns the cached result); the test cluster stops the gateway thread, then the node, and frees the gateway last
 - Regression: `Gateway.StoppedGatewayDropsAcksInsteadOfBlockingTheCore`
 
+## B-014: the lost-state marker was removed before the recovered state was durable
+- Found by: reading the node's core loop; the simulator runs the synchronous `process_ready`, where a Ready is durable before the next step, so it cannot reach this
+- Symptom: `LOST_STATE` was gone while the term, vote and entries that ended recovery were still queued for the storage thread. A crash in that window restarts the node with neither the marker nor the state, free to vote in terms it already voted in and without entries it helped commit
+- Root cause: the core removed the marker as soon as `Raft::recovering()` turned false, which happens inside `step()`, before the Ready that carries that state is even handed to storage
+- Fix: when Raft leaves recovery the core notes the sequence number of the last storage work handed out, and removes the marker once storage reports it synced; `NodeStatus::recovering` stays true until then
+- Regression: `Node.LostStateMarkerOutlivesTheWritesRecoveryDependsOn` (holds the disk back while recovery completes; without the fix the marker is already gone)
+
 ## B-015: the log was not compacted while the node stayed busy
 - Found by: reading the node's core loop, then the open-loop load generator at 20k commands/s on three local nodes: with `--snapshot-every 1000` the leader got more than 28,000 entries past its last snapshot
 - Symptom: the in-memory log and the WAL grew for as long as writes kept overlapping; compaction ran only when the pipeline happened to drain
