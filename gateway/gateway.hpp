@@ -11,6 +11,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -25,8 +26,8 @@ namespace rme::gateway {
 struct GatewayLimits {
   // One more is refused. Each takes an open file, and 1,024 of those is a common limit.
   std::size_t clients = 512;
-  // Replies that clients have not taken yet, over all of them. Past it a connection may not have
-  // more than kPauseUnsentBytes of them.
+  // Replies that clients have not taken yet, over all of them. Past it, clients that are owed more
+  // than kPauseUnsentBytes are closed, those that take theirs slowest first.
   std::size_t unsent_bytes = std::size_t{256} << 20U;
 };
 
@@ -98,6 +99,8 @@ class Gateway {
   void on_frame(const std::shared_ptr<Connection>& connection, const io::Frame& frame);
   template <typename Encode>
   void reply(Connection& connection, Encode encode);
+  void make_room(const Connection& served);
+  void cut_off(Connection& connection);
   void on_snapshot_request(const std::shared_ptr<Connection>& connection);
   void build_snapshot();
   void send_snapshot(const std::vector<std::weak_ptr<Connection>>& waited,
@@ -134,7 +137,7 @@ class Gateway {
   // One snapshot is built at a time, for all that asked before it was begun.
   bool building_snapshot_ = false;
   std::vector<std::weak_ptr<Connection>> want_snapshot_;
-  std::vector<std::weak_ptr<Connection>> taking_snapshot_;
+  std::set<Connection*> open_;
   Routes registering_;
   Routes sessions_;
   std::jthread thread_;

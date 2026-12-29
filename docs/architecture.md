@@ -41,7 +41,7 @@ What clients can make a gateway hold is bounded, by default to about 1 GB:
 | Limit | Default | Past it |
 |---|---|---|
 | clients at a time, `--max-clients` | 512, and 64 fewer than the limit on open files | the new one is refused |
-| replies not taken, all clients | 256 MB and one reply | a client owed more than 256 KB is disconnected at its next reply |
+| replies not taken, all clients | 256 MB and one reply | clients owed more than 256 KB are disconnected, those that take their replies slowest first |
 | replies not taken, one client | 16 MB and one reply | it is disconnected |
 | sessions used over one connection | 8,192 | it is disconnected |
 | time a client takes nothing, or is gone without a word | 15 s | it is disconnected |
@@ -51,14 +51,17 @@ and its sessions. The kernel's socket buffers and the sessions the replica keeps
 
 A snapshot for the market data feed is built on the core thread. One is built at a time, for all that
 asked before it was begun, and the core then does other work for nine times as long. Clients share
-its bytes, which count once among the replies not taken. When a new one takes those past their limit,
-clients that have not taken all of an earlier one are disconnected.
+its bytes, which count once among the replies not taken.
 
 A client refused because its own dead connections still hold their places gets in once those time
 out.
 
 Threads talk only through single-producer single-consumer rings (`core/spsc.hpp`): cached indices
 on separate 128-byte lines, acquire/release only, batch push and pop.
+
+The peer port has to be on a private network. Nothing on it is authenticated or encrypted, and nodes
+believe what comes over it: anyone who can reach it can send Raft messages as any member, rewrite the
+log, or stop a node with a message no member would send.
 
 ## Ordering rules
 

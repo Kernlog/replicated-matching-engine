@@ -1,7 +1,9 @@
 #include "gateway/gateway.hpp"
 
+#include <linux/sockios.h>
 #include <netinet/tcp.h>
 #include <spdlog/spdlog.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 
@@ -33,6 +35,7 @@ constexpr std::size_t kMaxClientFrame =
 // for them.
 constexpr auto kLostAckTimeout = std::chrono::seconds(1);
 constexpr auto kAcceptRetry = std::chrono::milliseconds(100);
+constexpr std::size_t kSendChunk = std::size_t{64} << 10U;
 constexpr auto kReportEvery = std::chrono::seconds(5);
 // For the WAL, snapshots, peers and event loops, which must not fail for want of a file.
 constexpr std::size_t kReservedFiles = 64;
@@ -101,20 +104,23 @@ void drop_routes(Routes& routes, const std::set<std::uint64_t>& keys,
 
 }  // namespace
 
-// Shared by the connections it goes out on, and counted once for as long as any of them needs it.
+// Shared by the connections it goes out on, and counted once for as long as any of them needs it. A
+// write under way keeps the bytes a little longer.
 struct Gateway::SnapshotFrame {
   SnapshotFrame(const FeedSnapshot& snapshot, std::atomic<std::uint64_t>& unsent)
       : unsent_bytes(unsent) {
-    encode_snapshot(snapshot, bytes);
-    unsent_bytes.fetch_add(bytes.size(), std::memory_order_relaxed);
+    std::vector<std::byte> encoded;
+    encode_snapshot(snapshot, encoded);
+    bytes = std::make_shared<const std::vector<std::byte>>(std::move(encoded));
+    unsent_bytes.fetch_add(bytes->size(), std::memory_order_relaxed);
   }
   SnapshotFrame(const SnapshotFrame&) = delete;
   SnapshotFrame& operator=(const SnapshotFrame&) = delete;
   SnapshotFrame(SnapshotFrame&&) = delete;
   SnapshotFrame& operator=(SnapshotFrame&&) = delete;
-  ~SnapshotFrame() { unsent_bytes.fetch_sub(bytes.size(), std::memory_order_relaxed); }
+  ~SnapshotFrame() { unsent_bytes.fetch_sub(bytes->size(), std::memory_order_relaxed); }
 
-  std::vector<std::byte> bytes;
+  std::shared_ptr<const std::vector<std::byte>> bytes;
   std::atomic<std::uint64_t>& unsent_bytes;
 };
 
@@ -123,6 +129,10 @@ struct Gateway::Connection {
       : socket(std::move(s)), wake(socket.get_executor()), caught_up(socket.get_executor()) {}
 
   [[nodiscard]] std::size_t unsent() const noexcept { return queued.size() + writing.size(); }
+  [[nodiscard]] bool idle() const noexcept { return unsent() == 0 && !snapshot; }
+  [[nodiscard]] bool owed_much() const noexcept {
+    return !closed && (unsent() > kPauseUnsentBytes || snapshot);
+  }
   [[nodiscard]] bool behind() const noexcept {
     return snapshot_requested || unsent() > kPauseUnsentBytes || in_flight.size() >= kMaxInFlight;
   }
@@ -136,6 +146,19 @@ struct Gateway::Connection {
     }
     in_flight.erase(in_flight.begin(), found + 1);
     return true;
+  }
+  void begin_sending() {
+    sent_since = Clock::now();
+    passed_on = 0;
+  }
+  // Bytes a second that the client itself has taken: the kernel buffers megabytes for one that
+  // takes nothing. Something is added, since nobody can have taken any of what was only just sent.
+  [[nodiscard]] double speed(Clock::time_point now) {
+    int in_kernel = 0;
+    ::ioctl(socket.native_handle(), SIOCOUTQ, &in_kernel);  // NOLINT(*-vararg)
+    const std::size_t taken = passed_on - std::min<std::size_t>(passed_on, in_kernel);
+    const std::chrono::duration<double> time = now - sent_since;
+    return static_cast<double>(taken + kSendChunk) / (time.count() + 1e-6);
   }
   void close() {
     closed = true;
@@ -153,10 +176,15 @@ struct Gateway::Connection {
   std::shared_ptr<const SnapshotFrame> snapshot;
   std::vector<std::byte> queued;
   std::vector<std::byte> writing;
+  // Since when it is sent what it is owed now, and how much of that the kernel has taken.
+  Clock::time_point sent_since;
+  std::size_t passed_on = 0;
   // Keys this connection was routed under; a newer connection may since have taken one over.
   std::set<std::uint64_t> registering;
   std::set<std::uint64_t> sessions;
   bool closed = false;
+  // Its replies no longer count.
+  bool cut_off = false;
 };
 
 // Clients and health checks are refused until start(), when the node has loaded its data.
@@ -250,6 +278,7 @@ asio::awaitable<void> Gateway::accept() {
     drop_when_silent(socket);
     clients_.fetch_add(1, std::memory_order_relaxed);
     auto connection = std::make_shared<Connection>(std::move(socket));
+    open_.insert(connection.get());
     asio::co_spawn(io_, write_loop(connection), asio::detached);
     asio::co_spawn(io_, serve(std::move(connection)), asio::detached);
   }
@@ -292,6 +321,7 @@ asio::awaitable<void> Gateway::serve(std::shared_ptr<Connection> connection) {
     live(session).fetch_sub(1, std::memory_order_relaxed);
   });
   count_routes();
+  open_.erase(connection.get());
   clients_.fetch_sub(1, std::memory_order_relaxed);
 }
 
@@ -307,23 +337,56 @@ void Gateway::on_frame(const std::shared_ptr<Connection>& connection, const io::
 
 template <typename Encode>
 void Gateway::reply(Connection& connection, Encode encode) {
+  if (connection.unsent() > kMaxUnsentBytes) {
+    cut_off(connection);
+    return;
+  }
+  if (connection.idle()) {
+    connection.begin_sending();
+  }
   const std::size_t before = connection.queued.size();
-  if (connection.unsent() <= kMaxUnsentBytes) {
-    encode(connection.queued);
-    if (connection.unsent() <= kPauseUnsentBytes ||
-        unsent_bytes_.load(std::memory_order_relaxed) <= limits_.unsent_bytes) {
-      unsent_bytes_.fetch_add(connection.queued.size() - before, std::memory_order_relaxed);
-      connection.wake.cancel();
+  encode(connection.queued);
+  unsent_bytes_.fetch_add(connection.queued.size() - before, std::memory_order_relaxed);
+  connection.wake.cancel();
+  make_room(connection);
+}
+
+// Closes the slowest. By size, a client with one large result would go before many that each hold
+// less; by age, one on a slow link before those that came after it and take nothing. To pass for
+// faster than an honest client, one has to take more than that client does.
+void Gateway::make_room(const Connection& served) {
+  while (unsent_bytes_.load(std::memory_order_relaxed) > limits_.unsent_bytes) {
+    const Clock::time_point now = Clock::now();
+    Connection* slowest = nullptr;
+    double least = 0;
+    for (Connection* const each : open_) {
+      if (each == &served || !each->owed_much()) {
+        continue;
+      }
+      if (const double speed = each->speed(now); slowest == nullptr || speed < least) {
+        slowest = each;
+        least = speed;
+      }
+    }
+    if (slowest == nullptr) {
       return;
     }
+    cut_off(*slowest);
   }
+}
+
+// Its replies are given up at once, though a write under way holds on to them until it ends.
+void Gateway::cut_off(Connection& connection) {
   if (due(next_unsent_report_)) {
-    spdlog::warn("closed a client with {} bytes of replies it had not taken; all have {}",
-                 connection.unsent(), unsent_bytes_.load(std::memory_order_relaxed));
+    spdlog::warn(
+        "closed a client with {} bytes of replies it had not taken; all have {}",
+        connection.unsent() + (connection.snapshot ? connection.snapshot->bytes->size() : 0),
+        unsent_bytes_.load(std::memory_order_relaxed));
   }
-  // Now, not once the connection has wound up: others would be closed for bytes already gone.
-  unsent_bytes_.fetch_sub(before, std::memory_order_relaxed);
+  unsent_bytes_.fetch_sub(connection.unsent(), std::memory_order_relaxed);
+  connection.cut_off = true;
   connection.queued = std::vector<std::byte>();
+  connection.snapshot.reset();
   connection.close();
 }
 
@@ -372,28 +435,15 @@ void Gateway::build_snapshot() {
 void Gateway::send_snapshot(const std::vector<std::weak_ptr<Connection>>& waited,
                             const FeedSnapshot& snapshot) {
   const auto frame = std::make_shared<const SnapshotFrame>(snapshot, unsent_bytes_);
-  // Each earlier snapshot is kept by the clients that have yet to take all of it.
-  const bool full = unsent_bytes_.load(std::memory_order_relaxed) > limits_.unsent_bytes;
-  std::erase_if(taking_snapshot_, [&](const std::weak_ptr<Connection>& taking) {
-    const std::shared_ptr<Connection> connection = taking.lock();
-    if (!connection || !connection->snapshot) {
-      return true;
-    }
-    if (full && !connection->closed) {
-      if (due(next_unsent_report_)) {
-        spdlog::warn("closed a client that had not taken all of an earlier snapshot; all have {}",
-                     unsent_bytes_.load(std::memory_order_relaxed));
-      }
-      connection->close();
-    }
-    return full;
-  });
   for (const std::weak_ptr<Connection>& waiting : waited) {
     if (const std::shared_ptr<Connection> connection = waiting.lock();
         connection && !connection->closed) {
+      if (connection->idle()) {
+        connection->begin_sending();
+      }
       connection->snapshot = frame;
       connection->wake.cancel();
-      taking_snapshot_.push_back(waiting);
+      make_room(*connection);
     }
   }
 }
@@ -477,14 +527,23 @@ asio::awaitable<void> Gateway::write_loop(std::shared_ptr<Connection> connection
     if (acks) {
       std::swap(connection->queued, connection->writing);
     }
-    const asio::const_buffer bytes =
-        asio::buffer(acks ? connection->writing : connection->snapshot->bytes);
-    auto [error, written] = co_await asio::async_write(connection->socket, bytes, kNoThrow);
+    // cut_off() may drop the snapshot meanwhile.
+    const auto snapshot = acks ? nullptr : connection->snapshot->bytes;
+    const asio::const_buffer bytes = asio::buffer(acks ? connection->writing : *snapshot);
+    connection->begin_sending();
+    const auto count = [&passed_on = connection->passed_on](const asio::error_code& failed,
+                                                            std::size_t so_far) {
+      passed_on = so_far;
+      return failed ? 0 : kSendChunk;
+    };
+    auto [error, written] = co_await asio::async_write(connection->socket, bytes, count, kNoThrow);
     if (!acks) {
       connection->snapshot.reset();
       connection->snapshot_requested = false;
     }
-    unsent_bytes_.fetch_sub(connection->writing.size(), std::memory_order_relaxed);
+    if (!connection->cut_off) {
+      unsent_bytes_.fetch_sub(connection->writing.size(), std::memory_order_relaxed);
+    }
     connection->writing.clear();
     if (connection->writing.capacity() > kPauseUnsentBytes) {
       connection->writing.shrink_to_fit();

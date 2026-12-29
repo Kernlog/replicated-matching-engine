@@ -112,6 +112,18 @@ class Wire {
 
   [[nodiscard]] std::uint16_t port() const { return socket_.local_endpoint().port(); }
 
+  // As over a slow link.
+  Ack next_ack_in_pieces() {
+    for (;;) {
+      if (const std::optional<io::Frame> frame = decoder_.next()) {
+        return decode_ack(frame->body).value_or(Ack{});
+      }
+      const std::span<std::byte> space = decoder_.writable();
+      decoder_.commit(socket_.read_some(asio::buffer(space.data(), 2048)));
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+
   Ack next_ack() {
     const auto [type, body] = next_frame();
     EXPECT_EQ(type, static_cast<std::uint16_t>(FrameType::kAck));
@@ -853,51 +865,133 @@ TEST(GatewayLimits, BoundsTheRepliesThatAllClientsLeaveUnread) {
   EXPECT_LE(most, kUnsent + kAckBytes + (kDeaf + 1) * Gateway::kPauseUnsentBytes);
 }
 
-// Past the limit it is the large debts that go. The one that crossed it stays until its next reply.
-TEST(GatewayLimits, KeepsAClientOwedLittleWhileAnotherHoldsTheLimit) {
-  constexpr std::uint64_t kMakers = 10'000;
-  // A client that is owed more is not read, and could not ask for the reply that crosses the limit.
-  constexpr std::size_t kUnsent = Gateway::kPauseUnsentBytes;
-  const Limited limited(GatewayLimits{.unsent_bytes = kUnsent});
-  const Gateway& gateway = limited.gateway;
-  Wire honest(gateway.port());
-  const std::uint64_t session = honest.open_session(1);
-  std::uint64_t seq = 0;
-  while (seq < kMakers) {
-    ++seq;
-    honest.submit(
-        command(session, seq, engine::LimitOrder{OrderId(seq), Side::kSell, Price(100), Qty(1)}));
-    ASSERT_EQ(honest.next_ack().seq, seq);
-  }
-  Wire deaf(gateway.port());
-  const codec::ClientRecordBytes sweep = command(
-      deaf.open_session(2), 1, engine::MarketOrder{OrderId(kMakers + 1), Side::kBuy, Qty(kMakers)});
-  // Once the kernel's buffers are full as well.
-  const auto held = [&] {
-    if (gateway.unsent_bytes() > kUnsent) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+// Rests orders and has one session sweep them all, so that any connection can ask for that large
+// result again.
+codec::ClientRecordBytes large_result(Wire& wire, std::uint64_t maker, std::uint64_t& seq,
+                                      std::uint64_t orders) {
+  const std::uint64_t first = 1'000'000 * (seq + 1);
+  for (std::uint64_t rested = 0; rested < orders;) {
+    std::vector<codec::ClientRecordBytes> batch;
+    for (; batch.size() < 1000 && rested < orders; ++rested) {
+      batch.push_back(
+          command(maker, ++seq,
+                  engine::LimitOrder{OrderId(first + rested), Side::kSell, Price(100), Qty(1)}));
     }
-    return gateway.unsent_bytes() > kUnsent;
-  };
-  for (int asked = 0; asked < 100 && !held(); ++asked) {
-    const std::uint64_t applied = limited.applied.load();
-    deaf.submit(sweep);
-    ASSERT_TRUE(LocalCluster::eventually([&] { return limited.applied.load() > applied; }));
-    // Its ack follows that of the resend, which the gateway has then counted.
+    EXPECT_EQ(wire.submit_all(batch), batch.size());
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+      wire.next_ack();
+    }
+  }
+  const std::uint64_t taker = wire.open_session(1'000'000 + seq);
+  const codec::ClientRecordBytes sweep =
+      command(taker, 1,
+              engine::MarketOrder{OrderId(first + orders), Side::kBuy,
+                                  Qty(static_cast<std::int64_t>(orders))});
+  wire.submit(sweep);
+  EXPECT_GT(wire.next_ack().events.size(), orders);
+  return sweep;
+}
+
+// Clients that ask for a large result several times and take next to none of it.
+class Hoarders {
+ public:
+  Hoarders(const Limited& limited, codec::ClientRecordBytes ask) : limited_(&limited), ask_(ask) {}
+
+  // Returns what the gateway holds once the kernel takes no more.
+  std::uint64_t add(std::size_t times) {
+    wires_.push_back(Wire::slow(limited_->gateway.port()));
+    const std::uint64_t applied = limited_->applied.load();
+    wires_.back()->submit_all(std::vector<codec::ClientRecordBytes>(times, ask_));
+    EXPECT_TRUE(
+        LocalCluster::eventually([&] { return limited_->applied.load() >= applied + times; }));
+    std::uint64_t held = 0;
+    for (int same = 0; same < 5;) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      const std::uint64_t now = limited_->gateway.unsent_bytes();
+      same = now == held ? same + 1 : 0;
+      held = now;
+    }
+    return held;
+  }
+
+ private:
+  const Limited* limited_;
+  codec::ClientRecordBytes ask_;
+  std::vector<std::unique_ptr<Wire>> wires_;
+};
+
+TEST(GatewayLimits, AClientThatReadsGetsALargeResultWhileOthersHoldTheLimit) {
+  constexpr std::size_t kUnsent = std::size_t{8} << 20U;
+  const Limited limited(GatewayLimits{.unsent_bytes = kUnsent});
+  Wire honest(limited.gateway.port());
+  const std::uint64_t maker = honest.open_session(1);
+  std::uint64_t seq = 0;
+  const codec::ClientRecordBytes large = large_result(honest, maker, seq, 40'000);
+  Hoarders hoarders(limited, large);
+  for (int round = 0; round < 5; ++round) {
+    std::uint64_t held = 0;
+    for (int added = 0; added < 20 && held <= kUnsent; ++added) {
+      held = hoarders.add(5);
+    }
+    ASSERT_GT(held, kUnsent);
+    honest.submit(large);
+    EXPECT_GT(honest.next_ack().events.size(), 40'000U);
+  }
+  EXPECT_LE(limited.gateway.unsent_bytes(), kUnsent);
+}
+
+// It was there first and still holds more than any of them, but it is the only one that takes any.
+TEST(GatewayLimits, AClientOnASlowLinkOutlastsThoseThatTakeNothing) {
+  constexpr std::size_t kUnsent = std::size_t{8} << 20U;
+  const Limited limited(GatewayLimits{.unsent_bytes = kUnsent});
+  Wire maker(limited.gateway.port());
+  const std::uint64_t session = maker.open_session(1);
+  std::uint64_t seq = 0;
+  const codec::ClientRecordBytes large = large_result(maker, session, seq, 60'000);
+  const std::unique_ptr<Wire> slow = Wire::slow(limited.gateway.port());
+  slow->submit_all(std::vector<codec::ClientRecordBytes>(2, large));
+  std::atomic<bool> stop{false};
+  std::uint64_t most = 0;
+  std::jthread others([&] {
+    Hoarders hoarders(limited, large);
+    while (!stop.load()) {
+      most = std::max(most, hoarders.add(3));
+    }
+  });
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_GT(slow->next_ack_in_pieces().events.size(), 60'000U);
+  }
+  stop.store(true);
+  others.join();
+  EXPECT_GT(most, kUnsent);
+}
+
+// Even if nobody else is left to close.
+TEST(GatewayLimits, KeepsAClientOwedLittlePastTheLimit) {
+  const Limited limited(GatewayLimits{.unsent_bytes = 1});
+  Wire honest(limited.gateway.port());
+  const std::uint64_t session = honest.open_session(1);
+  const std::unique_ptr<Wire> idle = Wire::slow(limited.gateway.port());
+  const std::uint64_t other = idle->open_session(2);
+  std::uint64_t seq = 0;
+  std::uint64_t asked = 0;
+  while (limited.gateway.unsent_bytes() == 0) {
+    ASSERT_LT(asked, 1'000'000U);
+    std::vector<codec::ClientRecordBytes> more;
+    more.reserve(1000);
+    for (int i = 0; i < 1000; ++i) {
+      more.push_back(command(other, ++asked, engine::Cancel{OrderId(1)}));
+    }
+    ASSERT_EQ(idle->submit_all(more), more.size());
+    ASSERT_TRUE(answers(honest, session, ++seq));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  for (int i = 0; i < 100; ++i) {
     ASSERT_TRUE(answers(honest, session, ++seq));
   }
-  ASSERT_TRUE(held());
-  std::vector<codec::ClientRecordBytes> more;
-  more.reserve(500);
-  for (int i = 0; i < 500; ++i) {
-    more.push_back(command(session, ++seq, engine::Cancel{OrderId(1)}));
+  for (std::uint64_t i = 1; i <= asked; ++i) {
+    ASSERT_EQ(idle->next_ack().seq, i);
   }
-  ASSERT_EQ(honest.submit_all(more), more.size());
-  for (std::size_t i = 0; i < more.size(); ++i) {
-    ASSERT_EQ(honest.next_ack().seq, seq - more.size() + i + 1);
-  }
-  EXPECT_TRUE(held());
-  EXPECT_EQ(gateway.clients(), 2U);
 }
 
 // The gateway's end of a client's connection, found among this process's own files.
