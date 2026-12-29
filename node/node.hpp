@@ -113,6 +113,7 @@ class Node {
   void handle_ready();
   bool release();
   void apply(const consensus::Entry& entry);
+  void report_refused_matches(std::chrono::steady_clock::time_point now);
   void publish();
   io::StorageThread& storage_thread() noexcept;
 
@@ -137,6 +138,8 @@ class Node {
   bool recovering_ = false;
   std::optional<std::uint64_t> recovery_seq_;
   bool sent_ = false;
+  std::uint64_t reported_refusals_ = 0;
+  std::chrono::steady_clock::time_point next_report_;
   std::vector<engine::Outcome> outcomes_;
   struct alignas(kFalseSharingRange) Published {
     std::atomic<consensus::Role> role{consensus::Role::kFollower};

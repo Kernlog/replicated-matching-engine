@@ -89,6 +89,15 @@ one.
 A node that refuses to open a damaged data directory is brought back the same way: clear the
 directory, then start it with `--lost-state`.
 
+Messages can outlive the disk they were about. Every start of a node draws a random 64-bit
+incarnation; a request names the incarnation it is meant for and the answer repeats it, so acks,
+votes, terms and commit indexes from before the loss are not taken for current ones. This assumes
+only that two starts of one node never draw the same number.
+
+The incarnation changed the peer protocol, and nodes speak only one version of it: a node cuts off a
+peer that speaks another and logs an error naming it. Upgrade all nodes together, since a cluster
+with mixed versions has only as many voters as run the same one.
+
 ## Verification
 
 | Layer | Tool | Where |

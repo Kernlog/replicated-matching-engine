@@ -276,9 +276,11 @@ TEST(Node, DoesNotCompactWhileAnInstalledSnapshotIsHeld) {
   std::vector<engine::Outcome> outcomes;
   replica.apply(kInstalled, {}, outcomes);
   EXPECT_TRUE(LocalCluster::eventually([&] {
-    leader.send(ScriptedLeader::kLeader,
-                consensus::InstallSnapshot{consensus::Snapshot{
-                    consensus::Index(kInstalled), ScriptedLeader::kTerm, replica.snapshot()}});
+    leader.send(
+        ScriptedLeader::kLeader,
+        consensus::InstallSnapshot{consensus::Snapshot{consensus::Index(kInstalled),
+                                                       ScriptedLeader::kTerm, replica.snapshot()},
+                                   ScriptedLeader::kRun});
     return node.status().commit == kInstalled;
   }));
   EXPECT_EQ(node.status().applied, 0U);
@@ -347,7 +349,10 @@ TEST(Node, LostStateMarkerOutlivesTheWritesRecoveryDependsOn) {
   node.start();
   leader.connect(node);
   EXPECT_TRUE(LocalCluster::eventually([&] {
-    leader.send(ScriptedLeader::kPeer, consensus::VoteResponse{.granted = false, .pre_vote = true});
+    for (const consensus::NodeId peer : {ScriptedLeader::kLeader, ScriptedLeader::kPeer}) {
+      leader.send(peer, consensus::VoteResponse{
+                            .granted = false, .pre_vote = true, .to = ScriptedLeader::kRun});
+    }
     return node.status().term == ScriptedLeader::kTerm.value() && syncs.load() == 1;
   }));
   for (const std::uint64_t index : {1U, 2U}) {
