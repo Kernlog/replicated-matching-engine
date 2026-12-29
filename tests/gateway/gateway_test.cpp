@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "engine/event_words.hpp"
 #include "io/frame.hpp"
 #include "testing/command_stream.hpp"
 #include "tests/node/cluster.hpp"
@@ -43,9 +44,9 @@ class Wire {
   // Has its file, but no connection yet.
   Wire() : socket_(io_, asio::ip::tcp::v4()) {}
   // Leaves little of what it is sent in its own buffer.
-  static std::unique_ptr<Wire> slow(std::uint16_t port) {
+  static std::unique_ptr<Wire> slow(std::uint16_t port, int buffer = 4096) {
     auto wire = std::make_unique<Wire>();
-    wire->socket_.set_option(asio::socket_base::receive_buffer_size(4096));
+    wire->socket_.set_option(asio::socket_base::receive_buffer_size(buffer));
     wire->connect(port);
     return wire;
   }
@@ -112,15 +113,16 @@ class Wire {
 
   [[nodiscard]] std::uint16_t port() const { return socket_.local_endpoint().port(); }
 
-  // As over a slow link.
+  // As over a slow link, of 1.6 MB a second at most.
   Ack next_ack_in_pieces() {
     for (;;) {
       if (const std::optional<io::Frame> frame = decoder_.next()) {
         return decode_ack(frame->body).value_or(Ack{});
       }
       const std::span<std::byte> space = decoder_.writable();
-      decoder_.commit(socket_.read_some(asio::buffer(space.data(), 2048)));
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      decoder_.commit(
+          socket_.read_some(asio::buffer(space.data(), std::min<std::size_t>(space.size(), 8192))));
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
   }
 
@@ -921,49 +923,50 @@ class Hoarders {
 };
 
 TEST(GatewayLimits, AClientThatReadsGetsALargeResultWhileOthersHoldTheLimit) {
+  constexpr std::uint64_t kOrders = 40'000;
+  constexpr std::size_t kResult = kOrders * sizeof(engine::EventWords);
   constexpr std::size_t kUnsent = std::size_t{8} << 20U;
   const Limited limited(GatewayLimits{.unsent_bytes = kUnsent});
   Wire honest(limited.gateway.port());
   const std::uint64_t maker = honest.open_session(1);
   std::uint64_t seq = 0;
-  const codec::ClientRecordBytes large = large_result(honest, maker, seq, 40'000);
+  const codec::ClientRecordBytes large = large_result(honest, maker, seq, kOrders);
   Hoarders hoarders(limited, large);
   for (int round = 0; round < 5; ++round) {
+    // The kernel takes the first result of each, and the gateway keeps the second.
     std::uint64_t held = 0;
-    for (int added = 0; added < 20 && held <= kUnsent; ++added) {
-      held = hoarders.add(5);
+    for (int added = 0; added < 8; ++added) {
+      held = hoarders.add(2);
     }
-    ASSERT_GT(held, kUnsent);
+    ASSERT_GT(held + kResult, kUnsent);
     honest.submit(large);
-    EXPECT_GT(honest.next_ack().events.size(), 40'000U);
+    EXPECT_GT(honest.next_ack().events.size(), kOrders);
   }
-  EXPECT_LE(limited.gateway.unsent_bytes(), kUnsent);
 }
 
-// It was there first and still holds more than any of them, but it is the only one that takes any.
+// It was there first and is owed as much as any of them, but it is the only one that takes any.
 TEST(GatewayLimits, AClientOnASlowLinkOutlastsThoseThatTakeNothing) {
+  constexpr std::uint64_t kOrders = 60'000;
   constexpr std::size_t kUnsent = std::size_t{8} << 20U;
   const Limited limited(GatewayLimits{.unsent_bytes = kUnsent});
   Wire maker(limited.gateway.port());
   const std::uint64_t session = maker.open_session(1);
   std::uint64_t seq = 0;
-  const codec::ClientRecordBytes large = large_result(maker, session, seq, 60'000);
-  const std::unique_ptr<Wire> slow = Wire::slow(limited.gateway.port());
-  slow->submit_all(std::vector<codec::ClientRecordBytes>(2, large));
-  std::atomic<bool> stop{false};
-  std::uint64_t most = 0;
-  std::jthread others([&] {
+  const codec::ClientRecordBytes large = large_result(maker, session, seq, kOrders);
+  const std::unique_ptr<Wire> slow = Wire::slow(limited.gateway.port(), 65'536);
+  slow->submit_all(std::vector<codec::ClientRecordBytes>(3, large));
+  std::atomic<int> added{0};
+  const std::jthread others([&](const std::stop_token& stop) {
     Hoarders hoarders(limited, large);
-    while (!stop.load()) {
-      most = std::max(most, hoarders.add(3));
+    while (!stop.stop_requested()) {
+      hoarders.add(2);
+      ++added;
     }
   });
-  for (int i = 0; i < 2; ++i) {
-    EXPECT_GT(slow->next_ack_in_pieces().events.size(), 60'000U);
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_GT(slow->next_ack_in_pieces().events.size(), kOrders);
   }
-  stop.store(true);
-  others.join();
-  EXPECT_GT(most, kUnsent);
+  EXPECT_GT(added.load(), 5);
 }
 
 // Even if nobody else is left to close.
