@@ -21,11 +21,11 @@ _ARCH = select({
 })
 
 _MODE_COMPILE = select({
-    "root//buck2:mode-asan": ["-O1", "-g", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all"] + _ASAN,
+    "root//buck2:mode-asan": ["-O1", "-g1", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all"] + _ASAN,
     "root//buck2:mode-fuzz": ["-O2", "-g", "-DNDEBUG", "-fsanitize=fuzzer-no-link", "-fno-sanitize-recover=all"] + _ASAN,
     "DEFAULT": _RELEASE,
     "root//buck2:mode-lto": _RELEASE + ["-flto=thin"],
-    "root//buck2:mode-tsan": ["-O1", "-g"] + _TSAN,
+    "root//buck2:mode-tsan": ["-O1", "-g1"] + _TSAN,
 })
 
 _MODE_LINK = select({
