@@ -54,11 +54,19 @@ void submit_commands(LocalCluster& cluster, std::uint32_t leader, std::uint64_t 
   }
 }
 
+// A node records an outcome before it publishes the index it applied, so until a status covers what
+// was recorded, equal indexes may only mean that every status is equally old.
 bool converged(LocalCluster& cluster, std::uint32_t size) {
   const NodeStatus first = cluster.node(1).status();
   for (std::uint32_t id = 2; id <= size; ++id) {
     const NodeStatus status = cluster.node(id).status();
     if (status.applied != first.applied || status.replica_hash != first.replica_hash) {
+      return false;
+    }
+  }
+  for (std::uint32_t id = 1; id <= size; ++id) {
+    const std::vector<Recorded> recorded = cluster.outcomes(id);
+    if (!recorded.empty() && recorded.back().index > first.applied) {
       return false;
     }
   }
@@ -102,8 +110,6 @@ TEST(Node, LeaderAtItsUncommittedLimitHoldsCommandsInsteadOfDroppingThem) {
   NodeConfig base;
   base.raft.max_entry_bytes = codec::kClientRecordSize;
   base.raft.max_uncommitted_entries = 2;
-  // Slow disks must not trigger an election mid-test: a follower drops what it is sent.
-  base.raft.election_ticks = 200;
   LocalCluster cluster(3, {}, base);
   ASSERT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
   const std::uint32_t leader = cluster.leader().value_or(1);
@@ -138,7 +144,9 @@ TEST(Node, CompactsTheLogAndKeepsAgreeing) {
   ASSERT_TRUE(LocalCluster::eventually(
       [&] { return applied_commands(cluster, leader, session) == 600 && converged(cluster, 3); }));
   for (std::uint32_t id = 1; id <= 3; ++id) {
-    EXPECT_GE(cluster.node(id).status().snapshot_index, 64U) << id;
+    EXPECT_TRUE(LocalCluster::eventually([&] {
+      return cluster.node(id).status().snapshot_index >= 64;
+    })) << id;
   }
 }
 
