@@ -28,6 +28,8 @@ struct RaftConfig {
   // The node restarted without its durable state (disk lost or wiped), so it may have voted in
   // terms it no longer remembers and lost entries it helped commit.
   bool lost_state = false;
+  // Must differ from that of every earlier run of this node; required with lost_state.
+  Incarnation incarnation = Incarnation(0);
 };
 
 enum class Role : std::uint8_t { kFollower, kPreCandidate, kCandidate, kLeader };
@@ -70,6 +72,9 @@ class Raft {
   [[nodiscard]] Index applied() const noexcept { return applied_; }
   [[nodiscard]] bool recovering() const noexcept { return recovering_; }
   [[nodiscard]] std::uint64_t dropped() const noexcept { return dropped_; }
+  // Rejections by followers of entries they had acknowledged. One run of a node never loses those,
+  // so on links that keep order any count means a broken follower that can never catch up.
+  [[nodiscard]] std::uint64_t refused_matches() const noexcept { return refused_matches_; }
 
  private:
   void become_follower(Term term, std::optional<NodeId> leader);
@@ -81,6 +86,7 @@ class Raft {
     NodeId id;
     Index next;
     Index match;
+    Incarnation incarnation = Incarnation(0);
     bool recent_active = false;
     bool recovering = false;
     bool probing = true;
@@ -112,6 +118,7 @@ class Raft {
   void note_term(NodeId peer, Term term);
   void probe_terms();
   void maybe_recover(Index leader_commit);
+  void answer(const Message& message, Incarnation asked, AppendResponse response);
   [[nodiscard]] bool is_quorum(std::size_t count) const noexcept;
   [[nodiscard]] HardState hard_state() const noexcept { return {term_, vote_}; }
 
@@ -141,6 +148,7 @@ class Raft {
   Index applied_;
   Index persisted_;
   std::uint64_t dropped_ = 0;
+  std::uint64_t refused_matches_ = 0;
   std::optional<Snapshot> snapshot_;
   std::optional<Snapshot> installed_;
   bool recovering_ = false;

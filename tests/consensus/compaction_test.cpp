@@ -77,7 +77,8 @@ TEST(CompactionTest, ClusterKeepsCommittingAfterEveryNodeCompacts) {
 TEST(CompactionTest, NewLeaderHasNotSentEntriesToAFollowerItNeverHeardFrom) {
   Raft raft({.id = NodeId(1), .members = {NodeId(1), NodeId(2), NodeId(3)}, .pre_vote = false},
             HardState{Term(1), std::nullopt}, entries(1, {1, 1, 1, 1}));
-  raft.step({NodeId(2), NodeId(1), Term(1), AppendRequest{Index(4), Term(1), {}, Index(4)}});
+  raft.step({NodeId(2), NodeId(1), Term(1),
+             AppendRequest{Index(4), Term(1), {}, Index(4), Incarnation(0)}});
   raft.ready();
   EXPECT_TRUE(raft.sent_to_all(raft.applied()));
   while (raft.role() != Role::kCandidate) {
