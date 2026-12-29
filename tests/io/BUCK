@@ -5,10 +5,21 @@ rme_cxx_library(
     exported_headers = ["temp_dir.hpp"],
 )
 
+rme_cxx_library(
+    name = "crash_points",
+    srcs = ["crash_points.cpp"],
+    exported_headers = ["crash_points.hpp"],
+    # The interposed libc calls must be linked in even where nothing refers to them.
+    link_whole = True,
+    deps = ["//io:io"],
+    exported_deps = ["//core:core"],
+)
+
 rme_cxx_tests(
     srcs = glob(["*_test.cpp"]),
     deterministic = False,
     deps = [
+        ":crash_points",
         ":temp_dir",
         "//io:io",
         "//tests/consensus:cluster",
