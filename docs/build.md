@@ -1,6 +1,7 @@
 # Building
 
-Buck2 builds and tests the project; CMake stays as a second, independent build that CI requires.
+Buck2 builds and tests the project; CMake stays as a second, independent build. Every pull request has to
+pass it with gcc, and `cross-check.yml` runs the rest of it once a day.
 
 ```sh
 tools/buck2 build //...                                   # everything this platform supports
@@ -63,6 +64,8 @@ bazel-remote --dir ~/.cache/rme-build-cache --max_size 5 --grpc_address 127.0.0.
   tools are, so `tools/toolchain.sh` lists them with the libraries that hold their code, the system
   headers and every file a link reads, and `tools/buck2` puts a hash of that list into every compile,
   link and cached test run. Plain `buck2` passes no hash and gets no cache.
+  In CI the libraries are those of the runner's image, so an image with newer ones builds everything
+  once.
 - **The environment stays out.** Compilers read variables such as `CPATH`, which no key covers, so
   `tools/buck2` starts its own daemon with a fixed environment.
 - **Build actions have no network** on Linux, so none can fetch what its key does not name.
@@ -141,5 +144,6 @@ critical path. Buck2's critical path includes time spent queueing for a core; th
 ## Falling back to CMake
 
 `cmake --preset release && cmake --build --preset release` needs none of the above. CI builds and
-tests with both, and checks that they agree on the book hash after replaying 10M commands. CMake's
+tests with both, and checks that they agree on the book hash after replaying 10M commands. Clang, the
+sanitizers and clang-tidy run under CMake once a day only, since Buck2's jobs run the same tests. CMake's
 `release` is Buck2's `lto`.
