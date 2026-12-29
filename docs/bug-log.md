@@ -149,6 +149,13 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Fix: open writes the last segment over itself before syncing it, zeroes past the end included. Earlier segments cannot be affected, since the next one is only created after a successful sync, and neither can the hard state or snapshot, which are renamed into place only after theirs
 - Regression: `DiskStorageCrash.EntriesOfAFailedSyncAreWrittenAgainAfterARestart`, `DiskStorageCrash.TornTailWhoseZeroesFailedToSyncStaysGone`, `StorageThreadDeathTest.AFailedSyncStopsTheProcess`, and `CrashFuzz.NothingActedOnIsEverLost`, which now fails syncs too
 
+## B-022: damage in the last WAL segment is cut off as a torn write
+- Found by: review of B-018
+- Symptom: with 1..40 synced one by one and one sector of the last segment zeroed since, the node opens with a prefix of the log and erases the rest
+- Root cause: an unwritten sector is how a torn write shows, and nothing on disk said which part of the segment had been synced
+- Fix: every record carries how much of its segment was synced before it was written. When an intact record after the damage says its place was synced, open refuses. Damage to the last batch, or that leaves no intact record behind it, still reads as a torn write
+- Regression: `DiskStorage.RefusesAnUnwrittenSectorInTheSyncedPartOfTheLastSegment`, `DiskStorage.RefusesALastSegmentThatLostItsSyncedStart`, `DiskStorage.OpensALogWhoseRecordsDoNotSayWhatWasSynced`
+
 ## B-023: a second process on a data directory can erase synced entries
 - Found by: review of B-021, whose fix writes the last segment over itself on open
 - Symptom: a second node or an audit opens a directory that a node is using. With the node at 1..5 when the other one reads the last segment, and at 1..9 when it writes that back, the log is 1..5 again

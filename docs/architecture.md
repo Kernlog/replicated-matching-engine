@@ -68,7 +68,13 @@ on separate 128-byte lines, acquire/release only, batch push and pop.
   open also writes the last segment over itself. Earlier ones were synced before the next existed.
 - Anything a crash cannot explain (a missing segment, damage before the last segment, any other CRC
   failure, entries that follow a snapshot the WAL does not mark) makes open refuse, since going on
-  could drop synced entries. A zeroed sector in the last segment cannot be told from a torn write.
+  could drop synced entries.
+- Each WAL record also carries how much of its segment was already synced when it was written. In
+  the last segment, damage below that point is refused instead of cut off as a torn write. Nothing
+  vouches for the last batch, so damage there still reads as torn. Recording it would take a second
+  fsync per batch: at one entry per batch that raised the median commit from 3.3 to 6.5 ms on an SSD
+  with ext4, while the field costs nothing measurable. Records from before the field hold a zero
+  there and are treated as before; older versions ignore it, so upgrades and downgrades need no step.
 - The hard state is durable before any record of its term, so open also refuses a hard state older
   than the newest term in the WAL or snapshot: that file was lost or put back, and the node may have
   voted since. A vote in a term the log never reached leaves no such trace.

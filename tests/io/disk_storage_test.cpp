@@ -7,17 +7,21 @@
 #include <algorithm>
 #include <array>
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
 
+#include "codec/crc32c.hpp"
 #include "core/rng.hpp"
 #include "io/fs.hpp"
 #include "tests/consensus/memory_storage.hpp"
@@ -891,6 +895,98 @@ TEST(DiskStorage, RefusesAnUnwrittenSectorInAFullSegment) {
         .write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
     expect_refused(dir.path(), options);
   }
+}
+
+void zero_sector(const std::filesystem::path& segment, std::uint64_t sector) {
+  const std::vector<char> zeros(512);
+  std::fstream(segment, std::ios::in | std::ios::out | std::ios::binary)
+      .seekp(static_cast<std::streamoff>(sector * zeros.size()))
+      .write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+}
+
+// The last record tells what was synced before it was written. Only the last batch has nothing
+// after it to tell, so there damage still reads as a torn write.
+TEST(DiskStorage, RefusesAnUnwrittenSectorInTheSyncedPartOfTheLastSegment) {
+  const WalOptions options{.segment_bytes = 8192};
+  for (std::uint64_t sector = 0; sector < 6; ++sector) {
+    SCOPED_TRACE(sector);
+    const TempDir dir;
+    {
+      DiskStorage disk(dir.path(), options);
+      disk.save(HardState{.term = Term(1), .vote = {}});
+      for (std::uint64_t index = 1; index <= 40; ++index) {
+        disk.append(run(1, index, index));
+        disk.sync();
+      }
+    }
+    zero_sector(segments_in(dir.path()).at(0), sector);
+    expect_refused(dir.path(), options);
+  }
+  const TempDir dir;
+  fill(dir.path(), run(1, 1, 40), options);
+  zero_sector(segments_in(dir.path() / "data").at(0), 4);
+  DiskStorage disk(dir.path() / "data", options);
+  EXPECT_EQ(disk.take_recovered().log, run(1, 1, 25));
+}
+
+// A last segment without a whole first record is what a crash in a roll leaves, unless it holds
+// records written after its start was synced.
+TEST(DiskStorage, RefusesALastSegmentThatLostItsSyncedStart) {
+  const TempDir dir;
+  const WalOptions options{.segment_bytes = 2048};
+  {
+    DiskStorage disk(dir.path(), options);
+    disk.save(HardState{.term = Term(1), .vote = {}});
+    disk.append(run(1, 1, 30));
+    disk.sync();
+    disk.append(run(1, 31, 40));
+    disk.sync();
+  }
+  ASSERT_EQ(segments_in(dir.path()).size(), 2U);
+  zero_sector(segments_in(dir.path()).at(1), 0);
+  expect_refused(dir.path(), options);
+  EXPECT_EQ(segments_in(dir.path()).size(), 2U);
+}
+
+// Records written before they said what was synced have a zero there. They open as they always did,
+// torn tail included, and records added to the same segment vouch for them from then on.
+TEST(DiskStorage, OpensALogWhoseRecordsDoNotSayWhatWasSynced) {
+  const TempDir dir;
+  const WalOptions options{.segment_bytes = 8192};
+  {
+    DiskStorage disk(dir.path(), options);
+    disk.save(HardState{.term = Term(1), .vote = {}});
+    for (std::uint64_t index = 1; index <= 30; ++index) {
+      disk.append(run(1, index, index));
+      disk.sync();
+    }
+  }
+  const std::filesystem::path segment = segments_in(dir.path()).at(0);
+  std::vector<std::byte> bytes = read_file(segment);
+  constexpr std::size_t kRecord = sizeof(RecordHeader) + 48;
+  for (std::size_t at = 0; at < 30 * kRecord; at += kRecord) {
+    RecordHeader header;
+    std::memcpy(&header, &bytes[at], sizeof header);
+    EXPECT_EQ(header.synced, at);
+    header.synced = 0;
+    header.crc = 0;
+    const auto body = std::span(bytes).subspan(at + sizeof header, header.length);
+    header.crc = codec::crc32c(body, codec::crc32c(std::as_bytes(std::span(&header, 1))));
+    std::memcpy(&bytes[at], &header, sizeof header);
+  }
+  std::ofstream(segment, std::ios::binary)
+      .write(reinterpret_cast<const char*>(bytes.data()),  // NOLINT(*-reinterpret-cast)
+             static_cast<std::streamsize>(bytes.size()));
+  zero_sector(segment, 4);
+  {
+    DiskStorage disk(dir.path(), options);
+    EXPECT_EQ(disk.take_recovered().log, run(1, 1, 25));
+    disk.append(run(1, 26, 40));
+    disk.sync();
+  }
+  EXPECT_EQ(DiskStorage(dir.path(), options).take_recovered().log, run(1, 1, 40));
+  zero_sector(segment, 0);
+  expect_refused(dir.path(), options);
 }
 
 // What opening without the mark used to leave when the old log reached past the snapshot.
