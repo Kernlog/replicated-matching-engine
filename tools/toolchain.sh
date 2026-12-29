@@ -4,10 +4,11 @@
 # tools/buck2 keys the cache by it. tools/check_reproducible.sh checks that no header is missing.
 # usage: tools/toolchain.sh CXX AR
 set -euo pipefail
+export LC_ALL=C  # the order of the list is part of the key
 cd "$(dirname "$0")/.."
 cxx=$1 ar=$2
 hash_files() { if linux; then xargs -0 sha256sum; else xargs -0 shasum -a 256; fi; }
-clean() { env -u CPATH -u C_INCLUDE_PATH -u CPLUS_INCLUDE_PATH -u LIBRARY_PATH "$cxx" "$@"; }
+clean() { env -u TMPDIR -u CPATH -u C_INCLUDE_PATH -u CPLUS_INCLUDE_PATH -u LIBRARY_PATH "$cxx" "$@"; }
 linux() { [ "$(uname -s)" = Linux ]; }
 
 # What our code includes, then what only third-party code does.
@@ -57,7 +58,7 @@ state() {
   sed -n 's|^[0-9a-f]\{64\}  \(/.*\)|\1|p' | while read -r file; do printf '%s\n%s\n' "$file" "${file%/*}"; done |
     sort -u | if linux; then xargs stat -L -c '%n %s %Z %i'; else xargs stat -L -f '%N %z %c %i'; fi
 }
-memo=${XDG_CACHE_HOME:-$HOME/.cache}/rme-buck2/toolchain-$({ echo "$cxx $ar $includes"; cat tools/toolchain.sh; } | git hash-object --stdin | cut -c1-16)
+memo=${XDG_CACHE_HOME:-$HOME/.cache}/rme-buck2/toolchain-$({ echo "$cxx $ar $includes"; cat tools/toolchain.sh; } | cksum | tr -d ' ')
 if [ -f "$memo" ] && [ "$(state < "$memo" 2>/dev/null)" = "$(cat "$memo.state" 2>/dev/null)" ]; then
   cat "$memo"
   exit
