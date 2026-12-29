@@ -7,8 +7,13 @@ inputs:
 runs:
   using: composite
   steps:
+    # The libraries too: links read them, and the runner's image lags behind the archive, which would
+    # leave each image version with its own cache keys.
     - shell: bash
-      run: sudo apt-get update -q && sudo apt-get install -y -q clang-18 lld-18 llvm-18 zstd
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -y -q clang-18 libclang-rt-18-dev lld-18 llvm-18 zstd \
+          libc6-dev libgcc-14-dev libgcc-s1 libstdc++-14-dev libstdc++6
     - uses: actions/cache@v6
       with:
         path: ~/.cache/rme-buck2

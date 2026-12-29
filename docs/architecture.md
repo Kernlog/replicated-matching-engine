@@ -58,8 +58,12 @@ on separate 128-byte lines, acquire/release only, batch push and pop.
   zeroed. Any other CRC failure is corruption and fails stop.
 - Hard state and snapshot files are replaced with write, fsync, rename, fsync directory.
 - Every `--snapshot-every` applied entries (default 100,000) the core snapshots the replica and
-  compacts the log behind it. Closed WAL segments whose entries all sit below the latest snapshot
-  mark are deleted after the next sync, and synced segments are dropped from the page cache.
+  compacts the log behind it. The cut is the replica's applied index, which trails Raft's while
+  applies are held for storage, so compaction keeps up under continuous load and drops only entries
+  that are already durable. A leader that has yet to send some follower those entries waits for up
+  to one more interval, so while a node is down the log holds at most twice as much. Closed WAL
+  segments whose entries all sit below the latest snapshot mark are deleted after the next sync, and
+  synced segments are dropped from the page cache.
 - The replica counts sequenced records and its snapshot carries the count, so market data seqs
   continue across restarts and installed snapshots.
 
@@ -69,9 +73,11 @@ A node that restarts with an empty data directory would otherwise act as a new m
 vote again in a term it already voted in. After replacing a node's disk, start it with
 `--lost-state`, or create an empty `LOST_STATE` file in its data directory before it starts. The
 node then rejoins without voting and without counting toward any commit quorum until it has
-learned every peer's term and caught up to a leader of the current term; it removes the marker
-itself once recovered, so a crash during recovery keeps the protection. Recover one node at a
-time: with two of three nodes recovering, no leader can be elected, and recovery needs one.
+learned every peer's term and caught up to a leader of the current term. It removes the marker
+itself, but only once the term, vote and entries that ended recovery are durable, so a crash at any
+point before that keeps the protection. Recover one node at a time, and wait for the marker to go
+before the next: with two of three nodes recovering, no leader can be elected, and recovery needs
+one.
 
 Messages can outlive the disk they were about. Every start of a node draws a random 64-bit
 incarnation; a request names the incarnation it is meant for and the answer repeats it, so acks,
@@ -94,9 +100,8 @@ only that two starts of one node never draw the same number.
 The simulator is a pure function of its seed, so any failure reproduces exactly:
 
 ```sh
-cmake --preset release && cmake --build --preset release --target sim
-build/release/tools/sim --seeds 4242 --verbose   # one seed with its fault schedule and trace
-build/release/tools/sim --seeds 1..500            # the per-PR range
+tools/buck2 run //tools:sim -- --seeds 4242 --verbose   # one seed with its fault schedule and trace
+tools/buck2 run //tools:sim -- --seeds 1..500            # the per-PR range
 ```
 
 A chaos run keeps its nemesis schedule, client history and every node's data directory:
@@ -117,3 +122,4 @@ FAULTS=kill,partition SEED=7 chaos/run.sh && chaos/check.sh chaos/runs/kill,part
 | `io/` | frames, WAL, `DiskStorage`, storage thread, peer transport |
 | `node/`, `gateway/`, `md/` | the node binary, client protocol, market data |
 | `chaos/`, `bench/` | fault injection, history checks, load generation |
+| `buck2/`, `third_party/` | toolchain, build modes and pinned dependencies ([building](build.md)) |

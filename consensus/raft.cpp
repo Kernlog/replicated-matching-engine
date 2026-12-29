@@ -10,6 +10,12 @@
 
 namespace rme::consensus {
 
+namespace {
+
+constexpr std::uint32_t kMaxSnapshotWaitTimeouts = 8;
+
+}  // namespace
+
 Raft::Raft(RaftConfig config, HardState state, std::vector<Entry> log,
            std::optional<Snapshot> snapshot)
     : config_(std::move(config)),
@@ -151,11 +157,17 @@ bool Raft::has_ready() const noexcept {
          !pending_.empty() || installed_.has_value() || commit_ > applied_;
 }
 
-const Snapshot& Raft::compact(std::vector<std::byte> data) {
-  RME_ASSERT(applied_ > log_.snapshot_index());
-  log_.compact(applied_);
-  snapshot_ = Snapshot{applied_, log_.snapshot_term(), std::move(data)};
+const Snapshot& Raft::compact(Index index, std::vector<std::byte> data) {
+  RME_ASSERT(index > log_.snapshot_index() && index <= applied_);
+  log_.compact(index);
+  snapshot_ = Snapshot{index, log_.snapshot_term(), std::move(data)};
   return *snapshot_;
+}
+
+bool Raft::sent_to_all(Index index) const noexcept {
+  return std::ranges::none_of(progress_, [&](const Progress& peer) {
+    return peer.id != config_.id && (peer.probing || peer.next <= index);
+  });
 }
 
 void Raft::persisted(Index index) {
@@ -286,20 +298,27 @@ void Raft::replicate(Progress& peer) {
 }
 
 // Heartbeats carry the commit index from the last known match. A follower that makes no
-// progress for an election timeout is probed again, so lost appends cannot wedge it.
+// progress for an election timeout is probed again, so lost appends cannot wedge it. While a
+// snapshot is in flight they carry index 0, which every log matches: any later index would be
+// rejected by a follower that still lacks the prefix.
 void Raft::heartbeat(Progress& peer) {
+  if (peer.snapshot > Index(0) && !snapshot_lost(peer)) {
+    send(peer.id, AppendRequest{Index(0), Term(0), {}, commit_, peer.incarnation});
+    return;
+  }
   if (peer.probing) {
     peer.probe_sent = false;
     replicate(peer);
     return;
   }
-  if (peer.next > peer.match + Index(1) && ++peer.stalled_ticks >= config_.election_ticks) {
-    probe_from(peer, peer.match + Index(1));
+  // Its acks may trail a log cut since; whether it holds the cut decides if it needs the snapshot.
+  const Index known = std::max(peer.match, log_.snapshot_index());
+  if (peer.next > known + Index(1) && ++peer.stalled_ticks >= config_.election_ticks) {
+    probe_from(peer, known + Index(1));
     return;
   }
   send(peer.id,
-       AppendRequest{
-           peer.match, log_.term_at(peer.match).value_or(Term(0)), {}, commit_, peer.incarnation});
+       AppendRequest{known, log_.term_at(known).value_or(Term(0)), {}, commit_, peer.incarnation});
 }
 
 void Raft::probe_from(Progress& peer, Index next) {
@@ -310,9 +329,38 @@ void Raft::probe_from(Progress& peer, Index next) {
   replicate(peer);
 }
 
-std::size_t Raft::send_entries(const Progress& peer) {
+// Links are FIFO, so a follower that keeps answering heartbeats without acknowledging the snapshot
+// sent before them has lost it, while one still receiving it answers nothing. A tick counts once
+// however many answers it brings: a backlog of earlier heartbeats is answered in one burst. The
+// wait doubles because heartbeats can overtake a snapshot that waits for the leader's disk, up to a
+// bound, so a run of losses never puts off the next copy for long. Accepted limit: if snapshots
+// keep waiting longer than that bound and the leader compacts as often, the follower never has one.
+bool Raft::snapshot_lost(Progress& peer) const {
+  if (!std::exchange(peer.answered, false)) {
+    return false;
+  }
+  peer.snapshot_ticks += config_.heartbeat_ticks;
+  if (peer.snapshot_ticks < peer.snapshot_wait) {
+    return false;
+  }
+  peer.snapshot = Index(0);
+  peer.snapshot_wait =
+      std::min(2 * peer.snapshot_wait, kMaxSnapshotWaitTimeouts * config_.election_ticks);
+  return true;
+}
+
+std::size_t Raft::send_entries(Progress& peer) {
   if (peer.next <= log_.snapshot_index()) {
+    if (!peer.recent_active) {
+      // Its first answer sends the snapshot; one sent now would only be lost.
+      send(peer.id, AppendRequest{Index(0), Term(0), {}, commit_, peer.incarnation});
+      return 0;
+    }
     RME_ASSERT(snapshot_.has_value());
+    peer.snapshot = log_.snapshot_index();
+    peer.snapshot_ticks = 0;
+    peer.answered = false;
+    peer.snapshot_wait = std::max(peer.snapshot_wait, config_.election_ticks);
     send(peer.id, InstallSnapshot{*snapshot_, peer.incarnation});
     return 0;
   }
@@ -489,10 +537,12 @@ void Raft::on(const Message& message, const AppendResponse& response) {
     // and whatever is still on its way to that run has to be sent again.
     peer.incarnation = response.from;
     peer.match = Index(0);
+    peer.snapshot = Index(0);
     if (response.success) {
       peer.next = response.match + Index(1);
     }
   }
+  peer.answered = true;
   if (response.success) {
     peer.recovering = response.recovering;
     if (response.match > peer.match) {
@@ -500,13 +550,19 @@ void Raft::on(const Message& message, const AppendResponse& response) {
       peer.stalled_ticks = 0;
     }
     peer.next = std::max(peer.next, peer.match + Index(1));
+    if (peer.match < peer.snapshot) {
+      return;
+    }
+    peer.snapshot = Index(0);
+    peer.snapshot_wait = 0;
     peer.probing = false;
     maybe_commit();
     replicate(peer);
     return;
   }
-  if (response.conflict_index == Index(0)) {
-    // A rejection without a hint answers a stale-term request and says nothing about this log.
+  if (response.conflict_index == Index(0) || peer.snapshot > Index(0)) {
+    // A rejection without a hint answers a stale-term request and says nothing about this log; one
+    // that arrives while a snapshot is in flight answers a request sent before it.
     return;
   }
   Index hinted = response.conflict_index;
@@ -514,6 +570,9 @@ void Raft::on(const Message& message, const AppendResponse& response) {
     if (const auto last = log_.last_index_of(response.conflict_term)) {
       hinted = *last + Index(1);
     }
+  }
+  if (hinted <= peer.match) {
+    ++refused_matches_;
   }
   probe_from(peer, std::max(peer.match + Index(1), std::min(hinted, peer.next - Index(1))));
 }

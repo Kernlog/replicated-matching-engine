@@ -18,27 +18,12 @@ namespace {
 
 constexpr std::size_t kSpinsBeforeSleep = 20'000;
 constexpr auto kIdleSleep = std::chrono::microseconds(50);
+constexpr auto kReportEvery = std::chrono::seconds(5);
 
 // Dropped by an operator (or --lost-state) after the node's disk was lost, and removed only once
-// recovery completes, so a crash partway through recovery cannot skip it.
+// recovery is durable, so a crash partway through recovery cannot skip it.
 std::filesystem::path lost_marker(const NodeConfig& config) {
   return config.data_dir / "LOST_STATE";
-}
-
-consensus::RaftConfig raft_config(const NodeConfig& config) {
-  consensus::RaftConfig raft = config.raft;
-  raft.lost_state = raft.lost_state || std::filesystem::exists(lost_marker(config));
-  raft.id = config.id;
-  if (raft.incarnation == consensus::Incarnation(0)) {
-    std::random_device entropy;
-    raft.incarnation =
-        consensus::Incarnation(std::uint64_t{entropy()} << 32U | std::uint64_t{entropy()});
-  }
-  raft.members.clear();
-  for (const io::PeerAddress& member : config.members) {
-    raft.members.push_back(member.id);
-  }
-  return raft;
 }
 
 const io::PeerAddress& self(const NodeConfig& config) {
@@ -63,6 +48,24 @@ engine::Replica restore(const std::optional<consensus::Snapshot>& snapshot,
 
 }  // namespace
 
+consensus::RaftConfig raft_config(const NodeConfig& config) {
+  consensus::RaftConfig raft = config.raft;
+  raft.lost_state = raft.lost_state || std::filesystem::exists(lost_marker(config));
+  raft.id = config.id;
+  // Nodes that draw the same timeouts stand for election together and split the vote.
+  raft.seed += config.id.value();
+  if (raft.incarnation == consensus::Incarnation(0)) {
+    std::random_device entropy;
+    raft.incarnation =
+        consensus::Incarnation(std::uint64_t{entropy()} << 32U | std::uint64_t{entropy()});
+  }
+  raft.members.clear();
+  for (const io::PeerAddress& member : config.members) {
+    raft.members.push_back(member.id);
+  }
+  return raft;
+}
+
 Node::Node(NodeConfig config, OutcomeHandler on_outcome)
     : config_(std::move(config)),
       on_outcome_(std::move(on_outcome)),
@@ -79,6 +82,7 @@ Node::Node(NodeConfig config, OutcomeHandler on_outcome)
   }
   outcomes_.reserve(64);
   if (raft_.recovering()) {
+    recovering_ = true;
     io::write_atomic(lost_marker(config_), {});
     spdlog::warn("node {} lost its durable state; it will not vote until it recovers",
                  config_.id.value());
@@ -90,7 +94,7 @@ Node::~Node() {
 }
 
 void Node::start() {
-  storage_thread_.emplace(storage_, std::function<void()>{}, 1024, config_.storage_cpu);
+  storage_thread_.emplace(storage_, before_sync_, 1024, config_.storage_cpu);
   transport_.start(config_.network_cpu);
   core_ = std::jthread([this](const std::stop_token& stop) {
     io::pin_this_thread(config_.core_cpu);
@@ -144,6 +148,7 @@ void Node::run(const std::stop_token& stop) {
     if (const auto now = Clock::now(); now >= next_tick) {
       raft_.tick();
       next_tick = std::max(next_tick + config_.tick, now);
+      report_refused_matches(now);
       busy = true;
     }
     if (raft_.has_ready()) {
@@ -227,30 +232,45 @@ io::StorageThread& Node::storage_thread() noexcept {
   return *storage_thread_;  // NOLINT(bugprone-unchecked-optional-access)
 }
 
-// The image must be taken at the index Raft reports as applied, so compaction waits until every
-// handed-out entry has been applied. The snapshot goes through the storage thread like any other
-// write; until it is durable a restart replays the log the snapshot replaces.
+// Raft counts an entry as applied once it is handed out, but the replica applies it only when
+// storage has synced everything before it. Under load something is always held, so the log is cut
+// where the replica is: the image matches that index, and every entry dropped is already durable.
+// The snapshot goes through the storage thread like any other write; until it is durable a restart
+// replays the log the snapshot replaces.
 void Node::maybe_compact() {
-  if (config_.snapshot_every == 0 || !held_.empty() ||
-      (raft_.applied() - raft_.log().snapshot_index()).value() < config_.snapshot_every) {
+  const consensus::Index applied(replica_.applied_index());
+  const consensus::Index compacted = raft_.log().snapshot_index();
+  // The replica is behind the log's snapshot point while an installed snapshot is held.
+  if (config_.snapshot_every == 0 || applied <= compacted ||
+      (applied - compacted).value() < config_.snapshot_every) {
     return;
   }
-  RME_ASSERT(replica_.applied_index() == raft_.applied().value());
+  // Cutting entries a live follower is about to be sent would cost it a snapshot; one that is down
+  // or slow holds the cut back for one more interval at most.
+  if (!raft_.sent_to_all(applied) && (applied - compacted).value() < 2 * config_.snapshot_every) {
+    return;
+  }
   io::StorageWork work;
   work.seq = ++seq_;
-  work.snapshot = raft_.compact(replica_.snapshot());
+  work.snapshot = raft_.compact(applied, replica_.snapshot());
   storage_thread().submit(std::move(work));
 }
 
+// Raft leaves recovery as soon as it has stepped the entries and the vote that complete it, which
+// may still be queued for the disk. A crash before they are durable must find the marker.
 void Node::finish_recovery() {
-  if (recovered_marker_ || raft_.recovering()) {
+  if (!recovering_ || raft_.recovering()) {
     return;
   }
-  recovered_marker_ = true;
-  if (std::filesystem::remove(lost_marker(config_))) {
-    io::sync_dir(config_.data_dir);
-    spdlog::info("node {} recovered and votes again", config_.id.value());
+  const std::uint64_t needed = recovery_seq_.value_or(seq_);
+  recovery_seq_ = needed;
+  if (storage_thread().synced() < needed) {
+    return;
   }
+  std::filesystem::remove(lost_marker(config_));
+  io::sync_dir(config_.data_dir);
+  recovering_ = false;
+  spdlog::info("node {} recovered and votes again", config_.id.value());
 }
 
 bool Node::release() {
@@ -293,6 +313,17 @@ void Node::apply(const consensus::Entry& entry) {
   }
 }
 
+void Node::report_refused_matches(std::chrono::steady_clock::time_point now) {
+  const std::uint64_t refused = raft_.refused_matches();
+  if (refused == reported_refusals_ || now < next_report_) {
+    return;
+  }
+  spdlog::error("node {}: followers rejected entries they had acknowledged {} times",
+                config_.id.value(), refused);
+  reported_refusals_ = refused;
+  next_report_ = now + kReportEvery;
+}
+
 void Node::publish() {
   const auto leader = raft_.leader().value_or(consensus::NodeId(0)).value();
   if (raft_.role() != published_.role.load(std::memory_order_relaxed) ||
@@ -307,7 +338,7 @@ void Node::publish() {
   published_.term.store(raft_.term().value(), std::memory_order_relaxed);
   published_.commit.store(raft_.commit().value(), std::memory_order_relaxed);
   published_.applied.store(replica_.applied_index(), std::memory_order_relaxed);
-  published_.recovering.store(raft_.recovering(), std::memory_order_relaxed);
+  published_.recovering.store(recovering_, std::memory_order_relaxed);
   published_.snapshot_index.store(raft_.log().snapshot_index().value(), std::memory_order_relaxed);
 }
 

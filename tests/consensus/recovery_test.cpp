@@ -268,6 +268,26 @@ TEST(RecoveryTest, VoteForAnEarlierRunDoesNotElectThisOne) {
   EXPECT_EQ(raft.role(), Role::kLeader);
 }
 
+// One run never loses what it acknowledged, so the leader keeps the match and counts the rejection.
+TEST(RecoveryTest, RejectionOfAnAcknowledgedEntryIsCountedAndDoesNotLowerTheMatch) {
+  Raft raft = leader_of_four();
+  const auto from_three = [&](const AppendResponse& response) {
+    raft.step({NodeId(3), NodeId(1), raft.term(), response});
+  };
+  from_three(ack(3, false, kThisRun, Incarnation(0)));
+  raft.ready();
+  const auto reject = [](std::uint64_t hint) {
+    return AppendResponse{false, Index(0), Index(hint), Term(0), false, kThisRun, kThisRun};
+  };
+  from_three(reject(4));
+  EXPECT_EQ(raft.refused_matches(), 0U);
+  from_three(reject(3));
+  EXPECT_EQ(raft.refused_matches(), 1U);
+  const std::vector<Message> messages = raft.ready().messages;
+  ASSERT_FALSE(messages.empty());
+  EXPECT_EQ(std::get<AppendRequest>(messages.back().body).prev_index, Index(3));
+}
+
 TEST(RecoveryTest, RestartWithTheDiskIntactResumesWhereItLeftOff) {
   Cluster cluster(3);
   ASSERT_TRUE(cluster.run_until([&] { return cluster.leader_id() != 0; }));

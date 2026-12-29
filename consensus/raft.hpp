@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "consensus/raft_log.hpp"
@@ -54,7 +55,13 @@ class Raft {
   void persisted(Index index);
   // Replaces the applied prefix of the log with the state machine image taken at applied().
   // The caller persists the returned snapshot.
-  const Snapshot& compact(std::vector<std::byte> data);
+  const Snapshot& compact(std::vector<std::byte> data) {
+    return compact(applied_, std::move(data));
+  }
+  // The same at an earlier index, for a state machine that trails applied().
+  const Snapshot& compact(Index index, std::vector<std::byte> data);
+  // False on a leader that still has to send some member the entry at index, or does not know yet.
+  [[nodiscard]] bool sent_to_all(Index index) const noexcept;
 
   [[nodiscard]] NodeId id() const noexcept { return config_.id; }
   [[nodiscard]] Role role() const noexcept { return role_; }
@@ -65,6 +72,9 @@ class Raft {
   [[nodiscard]] Index applied() const noexcept { return applied_; }
   [[nodiscard]] bool recovering() const noexcept { return recovering_; }
   [[nodiscard]] std::uint64_t dropped() const noexcept { return dropped_; }
+  // Rejections by followers of entries they had acknowledged. One run of a node never loses those,
+  // so on links that keep order any count means a broken follower that can never catch up.
+  [[nodiscard]] std::uint64_t refused_matches() const noexcept { return refused_matches_; }
 
  private:
   void become_follower(Term term, std::optional<NodeId> leader);
@@ -82,6 +92,13 @@ class Raft {
     bool probing = true;
     bool probe_sent = false;
     std::uint32_t stalled_ticks = 0;
+    // Index of the snapshot in flight, 0 for none; match stays below it until it is acknowledged.
+    Index snapshot = Index(0);
+    // Ticks since it was sent in which the follower answered, and how many of those mean it is
+    // lost.
+    std::uint32_t snapshot_ticks = 0;
+    std::uint32_t snapshot_wait = 0;
+    bool answered = false;
   };
 
   void check_quorum();
@@ -90,7 +107,8 @@ class Raft {
   void replicate(Progress& peer);
   void heartbeat(Progress& peer);
   void probe_from(Progress& peer, Index next);
-  std::size_t send_entries(const Progress& peer);
+  [[nodiscard]] bool snapshot_lost(Progress& peer) const;
+  std::size_t send_entries(Progress& peer);
   Progress& progress_of(NodeId id);
   void maybe_commit();
   void reset_election_timer();
@@ -130,6 +148,7 @@ class Raft {
   Index applied_;
   Index persisted_;
   std::uint64_t dropped_ = 0;
+  std::uint64_t refused_matches_ = 0;
   std::optional<Snapshot> snapshot_;
   std::optional<Snapshot> installed_;
   bool recovering_ = false;
