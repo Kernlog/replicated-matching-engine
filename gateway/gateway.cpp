@@ -36,6 +36,7 @@ constexpr std::size_t kMaxClientFrame =
 constexpr auto kLostAckTimeout = std::chrono::seconds(1);
 constexpr auto kAcceptRetry = std::chrono::milliseconds(100);
 constexpr std::size_t kSendChunk = std::size_t{64} << 10U;
+constexpr std::size_t kHeadStart = std::size_t{16} << 10U;
 constexpr auto kReportEvery = std::chrono::seconds(5);
 // For the WAL, snapshots, peers and event loops, which must not fail for want of a file.
 constexpr std::size_t kReservedFiles = 64;
@@ -157,13 +158,14 @@ struct Gateway::Connection {
     sent_since = Clock::now();
     taken_before = taken();
   }
-  // Bytes a second since then. Something is added, since nobody can have taken any of what was only
-  // just sent.
+  // Bytes a second since then. Nobody can have taken any of what was only just sent, hence the head
+  // start. It is small, or many that take nothing and keep coming back would pass for faster than
+  // one on a slow link.
   [[nodiscard]] double speed(Clock::time_point now) {
     const std::chrono::duration<double> time = now - sent_since;
     // The kernel may have accepted bytes that are not counted yet.
     const std::uint64_t since = std::max(taken(), taken_before) - taken_before;
-    return static_cast<double>(since + kSendChunk) / (time.count() + 1e-6);
+    return static_cast<double>(since + kHeadStart) / (time.count() + 1e-6);
   }
   void close() {
     closed = true;
