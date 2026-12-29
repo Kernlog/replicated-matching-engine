@@ -861,7 +861,8 @@ TEST(GatewayLimits, BoundsTheRepliesThatAllClientsLeaveUnread) {
 // Past the limit it is the large debts that go. The one that crossed it stays until its next reply.
 TEST(GatewayLimits, KeepsAClientOwedLittleWhileAnotherHoldsTheLimit) {
   constexpr std::uint64_t kMakers = 10'000;
-  constexpr std::size_t kUnsent = std::size_t{2} << 20U;
+  // A client that is owed more is not read, and could not ask for the reply that crosses the limit.
+  constexpr std::size_t kUnsent = Gateway::kPauseUnsentBytes;
   const Limited limited(GatewayLimits{.unsent_bytes = kUnsent});
   const Gateway& gateway = limited.gateway;
   Wire honest(gateway.port());
@@ -876,14 +877,21 @@ TEST(GatewayLimits, KeepsAClientOwedLittleWhileAnotherHoldsTheLimit) {
   Wire deaf(gateway.port());
   const codec::ClientRecordBytes sweep = command(
       deaf.open_session(2), 1, engine::MarketOrder{OrderId(kMakers + 1), Side::kBuy, Qty(kMakers)});
-  for (int asked = 0; asked < 100 && gateway.unsent_bytes() <= kUnsent; ++asked) {
+  // Once the kernel's buffers are full as well.
+  const auto held = [&] {
+    if (gateway.unsent_bytes() > kUnsent) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return gateway.unsent_bytes() > kUnsent;
+  };
+  for (int asked = 0; asked < 100 && !held(); ++asked) {
     const std::uint64_t applied = limited.applied.load();
     deaf.submit(sweep);
     ASSERT_TRUE(LocalCluster::eventually([&] { return limited.applied.load() > applied; }));
     // Its ack follows that of the resend, which the gateway has then counted.
     ASSERT_TRUE(answers(honest, session, ++seq));
   }
-  ASSERT_GT(gateway.unsent_bytes(), kUnsent);
+  ASSERT_TRUE(held());
   std::vector<codec::ClientRecordBytes> more;
   for (int i = 0; i < 500; ++i) {
     more.push_back(command(session, ++seq, engine::Cancel{OrderId(1)}));
@@ -892,7 +900,7 @@ TEST(GatewayLimits, KeepsAClientOwedLittleWhileAnotherHoldsTheLimit) {
   for (std::size_t i = 0; i < more.size(); ++i) {
     ASSERT_EQ(honest.next_ack().seq, seq - more.size() + i + 1);
   }
-  EXPECT_GT(gateway.unsent_bytes(), kUnsent);
+  EXPECT_TRUE(held());
   EXPECT_EQ(gateway.clients(), 2U);
 }
 
