@@ -36,7 +36,7 @@ flowchart LR
 The gateway stops reading a client that is behind on its acks and lets TCP push back, so a client has
 to read while it sends. One that is owed too much even so is disconnected, and can reconnect and resend.
 
-What clients can make a node hold is bounded, by default to about 900 MB:
+What clients can make a gateway hold is bounded, by default to about 800 MB:
 
 | Limit | Default | Past it |
 |---|---|---|
@@ -46,7 +46,7 @@ What clients can make a node hold is bounded, by default to about 900 MB:
 | sessions used over one connection | 4,096 | it is disconnected |
 | time a client takes nothing, or is gone without a word | 15 s | it is disconnected |
 
-Each client allowed adds about 1.2 MB: 256 KB of replies, the commands it waits for, its read buffer
+Each client allowed adds about 1 MB: 256 KB of replies, the commands it waits for, its read buffer
 and its sessions. The socket buffers in the kernel come on top. A client refused because its own dead
 connections still hold their places gets in once those time out.
 
