@@ -44,7 +44,7 @@ class Gateway {
   static constexpr std::size_t kMaxUnsentBytes = std::size_t{16} << 20U;
   // Sessions and pending registrations of one connection, which is closed past that many. Any
   // number is taken for a session, so without a limit one client could name millions.
-  static constexpr std::size_t kMaxSessions = 4096;
+  static constexpr std::size_t kMaxSessions = 8192;
   // How long a client may take nothing it is sent, or be gone without a word, before its connection
   // is closed. Half of what Client keeps trying for, so that one shut out by its own dead
   // connections gets back in.

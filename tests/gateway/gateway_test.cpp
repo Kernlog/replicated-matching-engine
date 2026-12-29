@@ -597,7 +597,7 @@ TEST_F(GatewayBacklog, ReconnectLosesNoAckOfAnotherSession) {
 // Many sessions with one command each, as behind a proxy. Most were answered, but the client has
 // not read that; the rest are in the pipeline when it reconnects and sends all of them again.
 TEST_F(GatewayBacklog, ReconnectLosesNoAckOfManySessions) {
-  constexpr std::uint64_t kSessions = Gateway::kMaxSessions;
+  constexpr std::uint64_t kSessions = kHeld;
   constexpr std::uint64_t kAnswered = kSessions - 1000;
   fill_book();
   auto old = std::make_unique<Wire>(cluster.client_port(1));
