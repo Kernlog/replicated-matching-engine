@@ -61,6 +61,7 @@ github_archive(
 github_archive(
     name = "googletest.src",
     files = [
+        "googlemock/src/gmock-all.cc",
         "googletest/src/gtest-all.cc",
         "googletest/src/gtest_main.cc",
     ],
@@ -161,6 +162,21 @@ third_party_library(
     srcs = [
         "src/format.cc",
         "src/os.cc",
+    ],
+)
+
+third_party_library(
+    name = "gmock",
+    archive = "googletest.src",
+    exported_deps = [
+        ":gtest",
+    ],
+    include = "googlemock/include",
+    private_include = [
+        "googlemock",
+    ],
+    srcs = [
+        "googlemock/src/gmock-all.cc",
     ],
 )
 

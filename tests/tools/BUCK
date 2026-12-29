@@ -7,10 +7,12 @@ rme_cxx_tests(
     # The flag alone would not fetch the audit when the test itself came from the cache.
     resources = ["//tools:audit"],
     deps = [
+        "//codec:codec",
         "//core:core",
         "//engine:replica",
         "//io:io",
         "//testing:testing",
         "//tests/io:temp_dir",
+        "//third_party:gmock",
     ],
 )
