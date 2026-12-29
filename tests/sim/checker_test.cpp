@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace rme::sim {
@@ -166,10 +167,79 @@ TEST(CheckerTest, RecoveredNodeMissingWhatWasCommittedBeforeItsLoss) {
   checker.on_leader_commit(Term(1), Index(2), log_of({1, 1}));
   checker.on_wipe(NodeId(3));
   checker.on_leader_commit(Term(1), Index(3), log_of({1, 1, 1}));
-  checker.on_recovered(NodeId(3), Index(2));
+  checker.on_recovered(NodeId(3), Term(1), Index(2));
   EXPECT_TRUE(checker.ok());
-  checker.on_recovered(NodeId(3), Index(1));
+  checker.on_restart(NodeId(3));
+  checker.on_recovered(NodeId(3), Term(1), Index(1));
   expect_violation(checker, "recovery");
+}
+
+TEST(CheckerTest, UnmarkedNodeWhoseDiskLacksWhatEndedItsRecovery) {
+  Checker checker(3);
+  checker.on_wipe(NodeId(3));
+  checker.on_recovered(NodeId(3), Term(2), Index(1));
+  Disk disk(1);
+  disk.save({Term(2), NodeId(1)});
+  disk.append(std::vector{entry(1, 2)});
+  disk.sync();
+  checker.on_unmarked(NodeId(3), disk);
+  EXPECT_TRUE(checker.ok());
+  checker.on_unmarked(NodeId(3), Disk(1));
+  expect_violation(checker, "recovery");
+}
+
+TEST(CheckerTest, MessagesThatClaimMoreThanTheDiskHolds) {
+  Disk disk(1);
+  disk.save({Term(2), NodeId(3)});
+  disk.append(std::vector{entry(1, 2)});
+  disk.sync();
+  // The node's log goes on past its disk, and at index 1 the two agree.
+  const consensus::RaftConfig config{.id = NodeId(1), .members = {NodeId(1), NodeId(2), NodeId(3)}};
+  const consensus::Raft raft(config, {Term(2), NodeId(3)}, {entry(1, 2), entry(2, 2)});
+  const auto ok = [&](std::uint64_t term, consensus::Body body) {
+    Checker checker(3);
+    checker.on_send({NodeId(1), NodeId(3), Term(term), std::move(body)}, raft, disk);
+    return checker.ok();
+  };
+  using consensus::AppendResponse;
+  using consensus::VoteRequest;
+  using consensus::VoteResponse;
+  EXPECT_TRUE(ok(2, VoteResponse{true, false}));
+  EXPECT_FALSE(ok(3, VoteResponse{true, false}));
+  EXPECT_FALSE(ok(2, VoteRequest{Index(1), Term(2), false}));
+  EXPECT_TRUE(ok(3, VoteRequest{Index(1), Term(2), true}));
+  EXPECT_TRUE(ok(2, AppendResponse{true, Index(1), Index(0), Term(0)}));
+  EXPECT_FALSE(ok(2, AppendResponse{true, Index(2), Index(0), Term(0)}));
+  EXPECT_TRUE(ok(1, AppendResponse{true, Index(9), Index(0), Term(0)}));
+}
+
+TEST(CheckerTest, AckOfAnEntryTheDiskHoldsAtAnotherTerm) {
+  Disk disk(1);
+  disk.save({Term(2), std::nullopt});
+  disk.append(std::vector{entry(1, 1), entry(2, 1)});
+  disk.sync();
+  const consensus::RaftConfig config{.id = NodeId(1), .members = {NodeId(1), NodeId(2), NodeId(3)}};
+  const consensus::Raft raft(config, {Term(2), std::nullopt}, {entry(1, 1), entry(2, 2)});
+  const auto ack = [](std::uint64_t match) {
+    return consensus::Message{NodeId(1), NodeId(3), Term(2),
+                              consensus::AppendResponse{true, Index(match), Index(0), Term(0)}};
+  };
+  Checker checker(3);
+  checker.on_send(ack(1), raft, disk);
+  EXPECT_TRUE(checker.ok());
+  checker.on_send(ack(2), raft, disk);
+  expect_violation(checker, "entries it acknowledges");
+}
+
+TEST(CheckerTest, EntryAppliedBeforeTheDiskHoldsIt) {
+  Checker checker(3);
+  Disk disk(1);
+  disk.append(std::vector{entry(1, 2)});
+  disk.sync();
+  checker.on_visible(NodeId(1), Index(1), Term(2), disk);
+  EXPECT_TRUE(checker.ok());
+  checker.on_visible(NodeId(1), Index(1), Term(3), disk);
+  expect_violation(checker, "durability order");
 }
 
 TEST(CheckerTest, CommitWithoutAMajorityOfHolders) {

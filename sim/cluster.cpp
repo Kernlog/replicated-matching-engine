@@ -6,7 +6,6 @@
 #include <variant>
 
 #include "codec/client_record.hpp"
-#include "consensus/node.hpp"
 #include "core/assert.hpp"
 
 namespace rme::sim {
@@ -27,15 +26,12 @@ std::vector<consensus::NodeId> member_ids(std::uint32_t count) {
 }  // namespace
 
 void Cluster::Wire::send(consensus::Message&& message) const {
-  if (!disk->crashed()) {
-    network->send(std::move(message));
-  }
+  checker->on_send(message, *raft, *disk);
+  network->send(std::move(message));
 }
 
 void Cluster::Applier::apply(const consensus::Entry& entry) const {
-  if (disk->crashed()) {
-    return;
-  }
+  checker->on_visible(node, entry.index, entry.term, *disk);
   machine->apply(entry);
   checker->on_applied(node, entry, machine->state_hash());
   checker->on_outcomes(entry.index, machine->last_outcomes());
@@ -47,9 +43,8 @@ void Cluster::Applier::apply(const consensus::Entry& entry) const {
 }
 
 void Cluster::Applier::restore(const consensus::Snapshot& snapshot) const {
-  if (!disk->crashed()) {
-    machine->restore(snapshot);
-  }
+  checker->on_visible(node, snapshot.index, snapshot.term, *disk);
+  machine->restore(snapshot);
 }
 
 Cluster::Cluster(const SimConfig& config)
@@ -58,6 +53,8 @@ Cluster::Cluster(const SimConfig& config)
       clock_(queue_, config.tick_interval),
       network_(queue_, config.network, member_ids(config.nodes), rng_.next()),
       clients_(config.workload.clients, rng_.next()),
+      queues_(config.nodes),
+      runs_(config.nodes),
       machines_(config.nodes),
       up_(config.nodes, true),
       down_until_(config.nodes),
@@ -70,7 +67,7 @@ Cluster::Cluster(const SimConfig& config)
   const auto members = member_ids(config.nodes);
   configs_.reserve(members.size());
   nodes_.reserve(members.size());
-  disks_.reserve(members.size());
+  storages_.reserve(members.size());
   for (const consensus::NodeId id : members) {
     configs_.push_back(
         consensus::RaftConfig{.id = id,
@@ -83,7 +80,7 @@ Cluster::Cluster(const SimConfig& config)
                               .check_quorum = config.raft.check_quorum});
     configs_.back().incarnation = consensus::Incarnation(configs_.back().seed);
     nodes_.emplace_back(configs_.back());
-    disks_.emplace_back(rng_.next());
+    storages_.emplace_back(Disk(rng_.next()));
     clock_.start(id, Time(1 + rng_.below(config.tick_interval.value())));
   }
 }
@@ -133,6 +130,8 @@ bool Cluster::step_until(Time end, bool stop_on_recovery) {
     }
     if (const auto* tick = std::get_if<Tick>(&*event)) {
       on_tick(*tick);
+    } else if (const auto* synced = std::get_if<Synced>(&*event)) {
+      on_synced(*synced);
     } else {
       on_delivery(std::get<Delivery>(*event).message);
     }
@@ -149,41 +148,51 @@ void Cluster::heal() {
   config_.faults.crash_one_in = 0;
   config_.faults.sync_crash_one_in = 0;
   config_.faults.wipe_one_in = 0;
+  config_.storage = {};
   for (std::size_t i = 0; i < nodes_.size(); ++i) {
     heal_mark_ = std::max(heal_mark_, nodes_[i].log().last_index());
-    heal_mark_ = std::max(heal_mark_, consensus::Index(disks_[i].entries().size()));
+    heal_mark_ = std::max(heal_mark_, storages_[i].disk().last_index());
     if (!up_[i]) {
       restart(i);
     }
   }
 }
 
-// Every node has applied an entry past anything that existed at the heal, and votes again.
-bool Cluster::recovered() const {
+// Every node has applied an entry past anything that existed at the heal.
+bool Cluster::caught_up() const {
   return std::ranges::all_of(
-             machines_,
-             [&](const EngineMachine& machine) { return machine.applied() > heal_mark_; }) &&
-         !std::ranges::any_of(nodes_,
-                              [&](const consensus::Raft& node) { return overdue_recovery(node); });
+      machines_, [&](const EngineMachine& machine) { return machine.applied() > heal_mark_; });
 }
 
-// Without snapshots a wiped node replays the whole log first, which can outlast the window.
-bool Cluster::overdue_recovery(const consensus::Raft& node) const {
-  return config_.workload.snapshot_every != 0 && node.recovering();
+// Every node has caught up and votes again.
+bool Cluster::recovered() const {
+  for (std::size_t i = 0; i < nodes_.size(); ++i) {
+    if (in_recovery(i)) {
+      return false;
+    }
+  }
+  return caught_up();
+}
+
+// Raft has not left recovery, or a restart would still find the node marked as recovering.
+bool Cluster::in_recovery(std::size_t i) const {
+  return nodes_[i].recovering() || lost_[i];
 }
 
 // A majority must have recovered when the window ends. Any other node may still be replaying a long
-// backlog an entry at a time, but one that has applied nothing for a while is stuck.
+// backlog an entry at a time, and may have to before it finishes recovery, but one that has applied
+// nothing for a while is stuck.
 void Cluster::check_liveness() {
   std::size_t past = 0;
   for (std::size_t i = 0; i < machines_.size(); ++i) {
-    if (overdue_recovery(nodes_[i])) {
+    const bool idle = progressed_at_[i] + kStuckAfter <= queue_.now();
+    if (idle && in_recovery(i)) {
       stats_.violations.push_back("liveness: node " + std::to_string(i + 1) +
                                   " is still recovering");
     }
     if (machines_[i].applied() > heal_mark_) {
       ++past;
-    } else if (progressed_at_[i] + kStuckAfter <= queue_.now()) {
+    } else if (idle) {
       stats_.violations.push_back("liveness: node " + std::to_string(i + 1) +
                                   " is stuck at index " +
                                   std::to_string(machines_[i].applied().value()) + " of " +
@@ -217,8 +226,10 @@ void Cluster::on_tick(const Tick& tick) {
   }
   nodes_[i].tick();
   if (nodes_[i].role() == consensus::Role::kLeader) {
-    if (healed_ && !recovered()) {
-      if (nodes_[i].propose(codec::encode_register())) {
+    if (healed_) {
+      // Load stops once all have caught up: a follower that replicates no faster than the leader
+      // commits would never reach its commit index, and so never finish recovery.
+      if (!caught_up() && nodes_[i].propose(codec::encode_register())) {
         ++stats_.proposed;
       }
     } else if (queue_.now() < config_.workload.stop_at) {
@@ -238,6 +249,17 @@ void Cluster::on_delivery(const consensus::Message& message) {
   const std::size_t i = message.to.value() - 1;
   if (up_[i]) {
     step(i, message);
+    if (roll(config_.storage.batch_one_in)) {
+      observe(i);
+    } else {
+      process(i);
+    }
+  }
+}
+
+void Cluster::on_synced(const Synced& synced) {
+  const std::size_t i = synced.node.value() - 1;
+  if (synced.run == runs_[i] && finish_sync(i)) {
     process(i);
   }
 }
@@ -249,21 +271,6 @@ void Cluster::propose(std::size_t i) {
     if (nodes_[i].propose(record)) {
       ++stats_.proposed;
     }
-  }
-}
-
-void Cluster::maybe_compact(std::size_t i) {
-  const consensus::Raft& raft = nodes_[i];
-  if (config_.workload.snapshot_every == 0 ||
-      (raft.applied() - raft.log().snapshot_index()).value() < config_.workload.snapshot_every) {
-    return;
-  }
-  consensus::compact(nodes_[i], disks_[i], machines_[i].snapshot());
-  ++stats_.snapshots;
-  if (disks_[i].crashed()) {
-    note(Situation::kCrashWhileSavingSnapshot);
-    ++stats_.sync_crashes;
-    crash(i, Crash::kClean);
   }
 }
 
@@ -282,44 +289,88 @@ void Cluster::wipe(std::size_t i) {
     note(Situation::kLeaderWiped);
   }
   checker_.on_wipe(nodes_[i].id());
-  lost_disks_[i] = std::exchange(disks_[i], Disk(rng_.next()));
+  lost_disks_[i] = std::exchange(storages_[i].disk(), Disk(rng_.next()));
   lost_[i] = true;
   crash(i, Crash::kClean);
 }
 
 void Cluster::process(std::size_t i) {
+  consensus::Raft& raft = nodes_[i];
+  Storage& storage = storages_[i];
   if (roll(config_.faults.sync_crash_one_in)) {
-    disks_[i].crash_on_next_sync(config_.faults.torn_writes ? Crash::kTornTail : Crash::kClean);
+    storage.disk().crash_on_next_sync(config_.faults.torn_writes ? Crash::kTornTail
+                                                                 : Crash::kClean);
   }
   observe(i);
   const std::uint64_t before = machines_[i].applied().value();
-  Wire wire{&network_, &disks_[i]};
-  Applier applier{&machines_[i], &disks_[i],     &checker_,
-                  &clients_,     nodes_[i].id(), nodes_[i].role() == consensus::Role::kLeader};
-  consensus::process_ready(nodes_[i], disks_[i], wire, applier);
+  Wire wire{&network_, &storage.disk(), &checker_, &raft};
+  Applier applier{&machines_[i], &storage.disk(), &checker_,
+                  &clients_,     raft.id(),       raft.role() == consensus::Role::kLeader};
+  if (raft.has_ready()) {
+    queues_[i].take(raft, storage, wire);
+  }
+  if (!sync(i)) {
+    return;
+  }
+  queues_[i].release(raft, storage, wire, applier);
   stats_.applied += machines_[i].applied().value() - before;
   if (machines_[i].applied().value() > before) {
     progressed_at_[i] = queue_.now();
   }
-  if (disks_[i].crashed()) {
-    ++stats_.sync_crashes;
-    crash(i, Crash::kClean);
-    return;
-  }
   observe(i);
-  if (lost_[i] && !nodes_[i].recovering()) {
+  if (lost_[i] && queues_[i].recovery_durable(raft, storage)) {
     lost_[i] = false;
     if (network_.partitioned()) {
       note(Situation::kRecoveredDuringPartition);
     }
-    checker_.on_recovered(nodes_[i].id(), nodes_[i].commit());
+    checker_.on_unmarked(raft.id(), storage.disk());
   }
-  maybe_compact(i);
+  if (queues_[i].compact(raft, storage, machines_[i].applied(), config_.workload.snapshot_every,
+                         [&] { return machines_[i].snapshot(); })) {
+    ++stats_.snapshots;
+    sync(i);
+  }
+}
+
+bool Cluster::sync(std::size_t i) {
+  if (!storages_[i].start_sync(rng_)) {
+    return true;
+  }
+  ++stats_.syncs;
+  const Time takes = sync_time();
+  if (takes == Time(0)) {
+    return finish_sync(i);
+  }
+  queue_.after(takes, Synced{nodes_[i].id(), runs_[i]});
+  return true;
+}
+
+bool Cluster::finish_sync(std::size_t i) {
+  const std::uint64_t before = storages_[i].synced();
+  if (!storages_[i].finish_sync()) {
+    ++stats_.sync_crashes;
+    crash(i, Crash::kClean);
+    return false;
+  }
+  stats_.writes += storages_[i].synced() - before;
+  return true;
+}
+
+Time Cluster::sync_time() {
+  if (config_.storage.max_sync == Time(0)) {
+    return Time(0);
+  }
+  const bool stalls = rng_.chance(config_.storage.stall, 1000);
+  const Time longest = stalls ? config_.storage.max_stall : config_.storage.max_sync;
+  return Time(1 + rng_.below(longest.value()));
 }
 
 void Cluster::observe(std::size_t i) {
   const consensus::Raft& raft = nodes_[i];
   checker_.on_commit(raft.id(), raft.commit());
+  if (lost_[i] && !raft.recovering()) {
+    checker_.on_recovered(raft.id(), raft.term(), raft.commit());
+  }
   if (raft.role() == consensus::Role::kLeader) {
     if (roles_[i] != consensus::Role::kLeader) {
       checker_.on_leader(raft.id(), raft.term(), raft.log());
@@ -329,22 +380,14 @@ void Cluster::observe(std::size_t i) {
     if (raft.commit() > commits_[i] && roles_[i] == consensus::Role::kLeader) {
       std::size_t holders = 0;
       for (std::size_t n = 0; n < nodes_.size(); ++n) {
-        holders += voter_holds(n, raft.commit(), raft.term()) ? 1U : 0U;
+        const Disk& disk = lost_[n] ? lost_disks_[n] : storages_[n].disk();
+        holders += disk.holds(raft.commit(), raft.term()) ? 1U : 0U;
       }
       checker_.on_quorum(raft.commit(), holders);
     }
   }
   roles_[i] = raft.role();
   commits_[i] = raft.commit();
-}
-
-bool Cluster::voter_holds(std::size_t i, consensus::Index index, consensus::Term term) const {
-  const Disk& disk = lost_[i] ? lost_disks_[i] : disks_[i];
-  if (const auto& snapshot = disk.snapshot(); snapshot && snapshot->index >= index) {
-    return true;
-  }
-  const auto& entries = disk.entries();
-  return index.value() <= entries.size() && entries[index.value() - 1].term == term;
 }
 
 void Cluster::check_logs() {
@@ -362,7 +405,8 @@ void Cluster::crash(std::size_t i, Crash mode) {
   note_crash(i);
   ++stats_.crashes;
   up_[i] = false;
-  disks_[i].crash(mode);
+  ++runs_[i];
+  storages_[i].crash(mode, rng_);
   down_until_[i] =
       queue_.now() +
       Time(config_.faults.min_down.value() +
@@ -372,16 +416,17 @@ void Cluster::crash(std::size_t i, Crash mode) {
 
 void Cluster::restart(std::size_t i) {
   up_[i] = true;
-  disks_[i].restarted();
+  storages_[i].restarted();
+  queues_[i] = {};
   machines_[i] = EngineMachine{};
-  if (const auto& snapshot = disks_[i].snapshot()) {
+  const Disk& disk = storages_[i].disk();
+  if (const auto& snapshot = disk.snapshot()) {
     machines_[i].restore(*snapshot);
   }
   configs_[i].seed = rng_.next();
   configs_[i].lost_state = lost_[i];
   configs_[i].incarnation = consensus::Incarnation(configs_[i].seed);
-  nodes_[i] =
-      consensus::Raft(configs_[i], disks_[i].state(), disks_[i].log(), disks_[i].snapshot());
+  nodes_[i] = consensus::Raft(configs_[i], disk.state(), disk.log(), disk.snapshot());
   roles_[i] = consensus::Role::kFollower;
   checker_.on_restart(nodes_[i].id());
 }
@@ -429,6 +474,9 @@ void Cluster::note_crash(std::size_t i) {
   }
   if (raft.recovering()) {
     note(Situation::kCrashWhileRecovering);
+  }
+  if (storages_[i].saving_snapshot()) {
+    note(Situation::kCrashWhileSavingSnapshot);
   }
   const auto down = 1 + std::ranges::count(up_, false);
   if (static_cast<std::size_t>(down) * 2 > nodes_.size()) {

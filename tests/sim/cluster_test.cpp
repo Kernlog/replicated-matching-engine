@@ -45,6 +45,24 @@ TEST(ClusterTest, CrashesInsideSyncRecover) {
   EXPECT_GE(up, 2U);
 }
 
+TEST(ClusterTest, SlowSyncsAreSharedAndReplicasStillAgree) {
+  SimConfig config;
+  config.duration = Time(20'000);
+  config.workload.stop_at = Time(18'000);
+  config.heal_window = Time(0);
+  config.faults.crash_one_in = 0;
+  config.storage.max_sync = Time(60);
+  Cluster cluster(config);
+  const SimStats stats = cluster.run();
+  EXPECT_TRUE(stats.violations.empty()) << stats.violations.front();
+  EXPECT_GT(stats.writes, stats.syncs * 5 / 4);
+  EXPECT_GT(stats.clients.acked, 100U);
+  for (std::size_t i = 0; i < cluster.size(); ++i) {
+    EXPECT_EQ(cluster.machine(i).applied(), cluster.machine(0).applied()) << i;
+    EXPECT_EQ(cluster.machine(i).book_hash(), cluster.machine(0).book_hash()) << i;
+  }
+}
+
 TEST(ClusterTest, FiveNodesRun) {
   SimConfig config;
   config.nodes = 5;
@@ -90,9 +108,12 @@ TEST(ClusterTest, ReportsANodeStillRecoveringWhenTheWindowEnds) {
     SimConfig config;
     config.seed = seed;
     config.duration = Time(20'000);
-    config.heal_window = Time(100);
+    config.heal_window = Time(5);
     config.faults.crash_one_in = 0;
     config.faults.wipe_one_in = 400;
+    // Down long enough to count as idle, with a window too short to hear from the leader.
+    config.faults.min_down = Time(3'000);
+    config.faults.max_down = Time(3'000);
     config.workload.snapshot_every = 64;
     for (const std::string& violation : Cluster(config).run().violations) {
       reported += violation.ends_with("is still recovering") ? 1 : 0;

@@ -11,10 +11,10 @@
 #include <variant>
 #include <vector>
 
-#include "consensus/node.hpp"
 #include "consensus/raft.hpp"
 #include "core/hash.hpp"
 #include "tests/consensus/memory_storage.hpp"
+#include "tests/consensus/process_ready.hpp"
 
 namespace rme::consensus {
 
@@ -75,7 +75,8 @@ class Cluster {
 
   // Snapshots the node's state machine at its applied index and compacts its log behind it.
   void compact(std::uint32_t id) {
-    consensus::compact(node(id), storage_.at(id - 1), applied_.at(id - 1).image());
+    storage_.at(id - 1).save_snapshot(node(id).compact(applied_.at(id - 1).image()));
+    storage_.at(id - 1).sync();
   }
 
   // Digest of everything the node has applied, including what a snapshot stands in for.

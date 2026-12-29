@@ -5,6 +5,7 @@ rme_cxx_library(
     exported_headers = [
         "cluster.hpp",
         "memory_storage.hpp",
+        "process_ready.hpp",
     ],
     exported_deps = [
         "//consensus:consensus",
