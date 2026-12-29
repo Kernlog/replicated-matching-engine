@@ -75,6 +75,27 @@ bool converged(LocalCluster& cluster, std::uint32_t size) {
   return first.applied != 0;
 }
 
+TEST(Node, NodesOfOneClusterDrawDifferentElectionTimeouts) {
+  NodeConfig config;
+  config.members = {{consensus::NodeId(1), "127.0.0.1", 0},
+                    {consensus::NodeId(2), "127.0.0.1", 0},
+                    {consensus::NodeId(3), "127.0.0.1", 0}};
+  std::vector<std::uint32_t> first_ticks;
+  for (const io::PeerAddress& member : config.members) {
+    config.id = member.id;
+    consensus::Raft raft(raft_config(config));
+    std::uint32_t ticks = 0;
+    while (raft.role() == consensus::Role::kFollower) {
+      raft.tick();
+      ++ticks;
+    }
+    first_ticks.push_back(ticks);
+  }
+  EXPECT_NE(first_ticks[0], first_ticks[1]);
+  EXPECT_NE(first_ticks[1], first_ticks[2]);
+  EXPECT_NE(first_ticks[0], first_ticks[2]);
+}
+
 TEST(Node, ThreeNodesElectReplicateAndAgreeOnTheBook) {
   LocalCluster cluster(3);
   ASSERT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
