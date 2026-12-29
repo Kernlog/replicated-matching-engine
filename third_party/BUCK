@@ -120,6 +120,8 @@ third_party_library(
         "-DHAVE_STD_REGEX",
         "-DHAVE_STEADY_CLOCK",
         "-DBENCHMARK_VERSION=\"1.10.0\"",
+        # Inlined into a benchmark, the library's code moves the loop being timed: 8% on decode_record.
+        "-fno-lto",
     ],
     defines = [
         "BENCHMARK_STATIC_DEFINE",
