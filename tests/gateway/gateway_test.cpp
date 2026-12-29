@@ -108,6 +108,29 @@ TEST(Gateway, FollowerRedirectsToTheLeaderWithoutSubmitting) {
   EXPECT_EQ(cluster.node(leader).status().commit, commit);
 }
 
+TEST(Gateway, RefusesClientsUntilItsNodeIsStarted) {
+  const io::TempDir dir;
+  Gateway gateway("127.0.0.1", 0);
+  const auto connects = [&] {
+    asio::io_context io;
+    asio::ip::tcp::socket socket(io);
+    asio::error_code error;
+    socket.connect({asio::ip::make_address("127.0.0.1"), gateway.port()}, error);
+    return !error;
+  };
+  node::NodeConfig config;
+  config.id = consensus::NodeId(1);
+  config.data_dir = dir.path();
+  config.members = {{.id = config.id, .host = "127.0.0.1", .port = 0}};
+  node::Node node(config, gateway.outcome_handler());
+  EXPECT_FALSE(connects());
+  node.start();
+  gateway.start(node);
+  EXPECT_TRUE(connects());
+  gateway.stop();
+  node.stop();
+}
+
 // A stopped gateway drains nothing; the core must keep going instead of spinning on a full ring.
 TEST(Gateway, StoppedGatewayDropsAcksInsteadOfBlockingTheCore) {
   Gateway gateway("127.0.0.1", 0);
