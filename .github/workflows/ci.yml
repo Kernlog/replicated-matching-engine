@@ -64,7 +64,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [release, asan, tsan]
+        # lto is what ships, release is what a developer runs: a bug may show in only one of them.
+        mode: [release, lto, asan, tsan]
     env:
       PLATFORM: //buck2:${{ matrix.mode }}
     steps:
@@ -78,20 +79,18 @@ jobs:
       # These wait on real clocks and disks, so they run one at a time instead of starving each other.
       - name: real IO tests, never cached
         run: tools/buck2 test -j 1 --target-platforms "$PLATFORM" //tests/... --include real_io
-      - if: matrix.mode == 'release'
+      - if: matrix.mode == 'lto'
         name: replay 10M commands
         shell: bash
         run: |
           log="$RUNNER_TEMP/replay.log"
-          run() { tools/buck2 run --target-platforms //buck2:lto "$@"; }
+          run() { tools/buck2 run --target-platforms "$PLATFORM" "$@"; }
           run //tools:gen_log -- 1 10000000 "$log"
           { sha256sum "$log" | cut -d' ' -f1; run //tools:replay -- "$log"; } | tee replay-buck2.txt
       - if: matrix.mode == 'release'
-        name: modes the tests do not use still build
-        run: |
-          tools/buck2 build --target-platforms //buck2:lto //node:rme_node //tools: //bench:
-          tools/buck2 build --target-platforms //buck2:fuzz //fuzz:
-      - if: matrix.mode == 'release'
+        name: fuzz targets still build
+        run: "tools/buck2 build --target-platforms //buck2:fuzz //fuzz:"
+      - if: matrix.mode == 'lto'
         uses: actions/upload-artifact@v7
         with:
           name: buck2-replay

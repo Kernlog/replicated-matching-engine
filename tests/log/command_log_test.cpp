@@ -12,6 +12,7 @@
 
 #include "codec/record.hpp"
 #include "testing/command_stream.hpp"
+#include "tests/io/temp_dir.hpp"
 
 namespace rme::log {
 namespace {
@@ -20,13 +21,6 @@ using engine::Command;
 
 class CommandLogTest : public ::testing::Test {
  protected:
-  void SetUp() override {
-    path_ = std::filesystem::path(::testing::TempDir()) /
-            (std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()) + ".log");
-    std::filesystem::remove(path_);
-  }
-  void TearDown() override { std::filesystem::remove(path_); }
-
   std::vector<Command> write(std::size_t count, std::uint64_t seed = 1) {
     testing::CommandStream stream(seed);
     std::vector<Command> commands;
@@ -51,7 +45,9 @@ class CommandLogTest : public ::testing::Test {
     return out;
   }
 
-  std::filesystem::path path_;
+  // A directory of its own, so copies of this test can run in parallel.
+  io::TempDir dir_;
+  std::filesystem::path path_ = dir_.path() / "commands.log";
 };
 
 TEST_F(CommandLogTest, ReadsBackWhatWasAppended) {
