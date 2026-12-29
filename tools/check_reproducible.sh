@@ -72,7 +72,7 @@ if [ "$(uname -s)" = Linux ]; then
   links=$(linked)
   [[ "$links" == *libc.so* ]] || { echo "no link says what it read"; exit 1; }
   unlisted=$(comm -23 \
-    <({ compiled; echo "$links"; } | grep '^/' | grep -v "^$PWD/" | sort -u | xargs realpath -s | sort -u) \
+    <({ compiled; echo "$links"; } | grep '^/' | grep -vE "^($PWD|/proc/self/cwd)/" | sort -u | xargs realpath -s | sort -u) \
     <(tools/toolchain.sh /usr/bin/clang++-18 /usr/bin/llvm-ar-18 | sed -n 's|^[0-9a-f]\{64\}  ||p' | xargs realpath -s | sort -u))
   [ -z "$unlisted" ] || { echo "$mode reads files that tools/toolchain.sh does not list:"; echo "$unlisted"; exit 1; }
 fi

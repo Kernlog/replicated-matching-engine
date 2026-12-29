@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 # One chaos run: fresh cluster, workload and nemesis side by side, then a clean stop so every
-# node's WAL is final for the checker.
+# node's WAL is final for the checker. SNAPSHOT_EVERY=0 keeps every node's whole log for the audit;
+# a small interval makes nodes compact, restart from snapshots and install them on each other.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 faults=${FAULTS:-kill,partition,latency,pause}
 seconds=${SECONDS_PER_RUN:-60}
 seed=${SEED:-1}
-out=${OUT:-chaos/runs/$faults-$seed}
+export SNAPSHOT_EVERY=${SNAPSHOT_EVERY:-0}
+out=${OUT:-chaos/runs/$faults-snap$SNAPSHOT_EVERY-$seed}
 client=${CLIENT:-build/release/tools/chaos_client}
 mkdir -p "$out"
+# Copying onto a directory left by an earlier run would nest the new data beneath the old.
+rm -rf "$out"/node[123] "$out"/wiped-*
+echo "$SNAPSHOT_EVERY" > "$out/snapshot_every"
 docker compose down -v --remove-orphans >/dev/null 2>&1 || true
 docker compose up -d --wait >/dev/null
 "$client" --member 127.0.0.1:7001 --member 127.0.0.1:7002 --member 127.0.0.1:7003 \
