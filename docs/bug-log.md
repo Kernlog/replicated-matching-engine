@@ -179,7 +179,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 
 ## B-026: a leader sends the same entries again and again to a follower on a slow link
 - Found by: review of the byte limit on the log, in a model of a follower that returns over a link four times as fast as the commit rate; then on three real nodes with 64 KB entries
-- Symptom: the follower takes many times longer to catch up, or never does. On real nodes one return took 31 s instead of about 1, sent 1.9 GB of entries it already had, and left 1.8 GB queued on the leader
+- Symptom: the follower takes many times longer to catch up, or never does. On real nodes 9 of 14 returns had not finished after a minute, against at most 2.4 s with the fix, and the leader sent up to 3.5 GB of repeats with 1.9 GB queued
 - Root cause: the leader took a slow link for a lossy one. When acks did not advance for an election timeout, which a full window of large entries needs to drain, it went back to the last ack and sent the window again, and while probing it sent a whole batch on every heartbeat. A snapshot counted as lost when acks for entries queued ahead of it kept arriving
 - Fix: links keep order, so the leader asks instead. An empty request right behind the last entry is answered only after everything before it arrived or was lost, and entries go out again only when the follower says they are missing. Only an answer to a heartbeat sent behind a snapshot counts toward the snapshot being lost
 - Regression: `SlowLinkTest.*`
