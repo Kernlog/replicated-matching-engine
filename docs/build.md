@@ -41,16 +41,19 @@ bazel-remote --dir ~/.cache/rme-build-cache --max_size 5 --grpc_address 127.0.0.
 `.buckconfig.local`. What keeps it safe:
 
 - **A new toolchain gets new keys.** Commands name their tools but a key does not cover what those
-  tools are, so `tools/buck2` hashes the compiler, linker, archiver and the system headers into
-  every compile and link. Plain `buck2` passes no hash and gets no cache.
+  tools are, so `tools/toolchain.sh` lists them with the libraries that hold their code, the system
+  headers and every file a link reads, and `tools/buck2` puts a hash of that list into every compile,
+  link and cached test run. Plain `buck2` passes no hash and gets no cache.
 - **The environment stays out.** Compilers read variables such as `CPATH`, which no key covers, so
   `tools/buck2` starts its own daemon with a fixed environment.
 - **A missing cache costs nothing.** Buck2 waits forever for a server that does not answer, so
   `tools/buck2` greets it first and builds without a cache if it stays silent. If the server dies
   during a build, interrupt it and set `RME_CACHE=off`.
 - **Only `main` writes in CI.** Pull requests read what `main` built.
-- **Reproducibility is checked every night.** `tools/check_reproducible.sh` builds `//...` twice in
-  release mode, in two directories, and compares every target's output byte for byte.
+- **Keys are checked every night.** `tools/check_reproducible.sh MODE` builds `//...` twice, in two
+  directories, and compares every target's output byte for byte. It also fails if a compile or a link
+  read a file outside the tree that `tools/toolchain.sh` does not list. It runs in every mode, since
+  the sanitizers bring files of their own.
 
 ## Tests
 

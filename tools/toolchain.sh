@@ -40,6 +40,11 @@ linked() {
     clean -fuse-ld=lld "-fsanitize=$mode" -Wl,--trace -o /dev/null -x c++ /dev/null 2>/dev/null || true
   done | sed -n 's/^\(\/[^(]*\).*/\1/p' | grep -v '^/tmp/' | sort -u
 }
+# LLVM also loads what its Windows manifest merger, line editor and interpreter need. Nothing we run
+# calls into those, so another version of them must not cost a machine its cache.
+loaded() {
+  ldd "$@" | sed -n 's|.* => \(/[^ ]*\).*|\1|p' | grep -vE '/lib(xml2|icu[a-z]*|lzma|edit|bsd|md|ffi)\.so' | sort -u
+}
 list() {
   local ld libraries
   ld=$("$cxx" -print-prog-name="$(linux && echo ld.lld || echo ld)")
@@ -47,7 +52,7 @@ list() {
   headers
   find "$("$cxx" -print-resource-dir)/share" -type f 2>/dev/null | sort  # what the sanitizers skip
   if linux; then
-    ldd "$cxx" "$ar" "$ld" | sed -n 's|.* => \(/[^ ]*\).*|\1|p' | sort -u
+    loaded "$cxx" "$ar" "$ld"
     libraries=$(linked)
     [[ "$libraries" == *libc.so* && "$libraries" == *libstdc++* ]] || { echo "$0: cannot list what a link reads" >&2; exit 2; }
     printf '%s\n' "$libraries"

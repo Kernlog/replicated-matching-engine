@@ -7,9 +7,14 @@ on:
 
 jobs:
   reproducible:
+    name: reproducible (${{ matrix.mode }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [release, lto, asan, tsan, fuzz]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/buck2
-      - run: tools/check_reproducible.sh
+      - run: tools/check_reproducible.sh ${{ matrix.mode }}
