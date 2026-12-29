@@ -74,3 +74,6 @@ chaos/runs/
 # buck2
 buck-out/
 .buckconfig.local
+
+# python
+__pycache__/
