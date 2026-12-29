@@ -22,5 +22,7 @@ Known limits:
 
 - Clients and peers are not authenticated and nothing is encrypted. Keep both ports on a private network.
 - The cluster has three nodes and one book. Its members are fixed when it starts.
+- If the disks of two nodes stall for more than about 100 ms, the cluster stops taking commands until they
+  are fast again. `--election-ticks` makes it more patient.
 - A flood of new sessions can push out idle ones. A client that resends a command after that is told
   that its session is unknown, and cannot tell whether the command was applied.

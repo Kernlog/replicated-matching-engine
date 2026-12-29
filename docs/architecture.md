@@ -131,6 +131,15 @@ the simulator over a fake disk whose syncs take time, cover several writes and c
 - The replica counts sequenced records and its snapshot carries the count, so market data seqs
   continue across restarts and installed snapshots.
 
+## A slow disk
+
+The leader needs one other node to have a command on disk, so one slow disk holds nothing up unless it is
+that of the only other node left. If the disks of two nodes stall for longer than an election takes, 100 to
+200 ms by default, the leader hears nothing in time and steps down. Votes have to be on disk as well, so
+elections repeat until the disks are fast again. No acked command is lost, and the cluster goes on by
+itself: after 8 forced stalls it took commands again on the first try. Where disks stall more often,
+`--election-ticks` waits longer, 10 ms for each tick, and a dead leader is replaced that much later.
+
 ## Losing a disk
 
 A node that restarts with an empty data directory would otherwise act as a new member and could
@@ -166,7 +175,7 @@ state below the limits: a session expires after 2^20 more entries, and an idle c
 |---|---|---|
 | protocol | TLA+ model of elections and AppendEntries, checked by TLC | `spec/`, `tlc.yml` |
 | consensus | deterministic simulator: fake clock, network, disk; swarm fault schedules; invariant checker | `sim/`, 950 seeds plus every bug-log seed per PR, a new block of 100,000 nightly |
-| engine | replay of 10M commands built with clang and gcc must produce the same book hash | `replay-gate` |
+| engine | replay of 10M commands built by CMake with gcc and by Buck2 with clang must produce the same book hash | `replay-gate` |
 | wire | libFuzzer over record, frame and Raft message decoders | `fuzz/` |
 | real IO tests | every one run hundreds of times, also starved of CPU and of disk | `tools/stress.py`, nightly |
 | threads | TSan over the whole suite | `tsan` |
