@@ -17,6 +17,7 @@ echo "$SNAPSHOT_EVERY" > "$out/snapshot_every"
 docker compose down -v --remove-orphans >/dev/null 2>&1 || true
 # Compose restarts a crashed node, so every death is recorded and must be one the nemesis caused.
 docker events --filter event=die --filter "label=com.docker.compose.project.working_dir=$PWD" \
+  --filter label=com.docker.compose.oneoff=False \
   --format '{{.Actor.Attributes.name}} exit {{.Actor.Attributes.exitCode}}' > "$out/deaths.log" &
 deaths=$!
 trap 'kill "$deaths" 2>/dev/null || true' EXIT
