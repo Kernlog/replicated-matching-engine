@@ -21,6 +21,8 @@ struct NetworkConfig {
   Time delay_spike = Time(50);
   std::uint32_t duplicate = 0;
   std::uint32_t reorder = 0;
+  // How long a snapshot's transfer takes on top of its latency. Later messages pass it.
+  Time snapshot_transfer = Time(0);
   bool partitions = false;
   Time min_partition_gap = Time(200);
   Time max_partition_gap = Time(1000);
@@ -35,6 +37,7 @@ struct NetworkStats {
   std::uint64_t duplicated = 0;
   std::uint64_t reordered = 0;
   std::uint64_t cut = 0;
+  std::uint64_t slow_snapshots = 0;
 };
 
 // Links are FIFO unless a message is reordered, which lets it overtake everything in flight. A
@@ -46,7 +49,8 @@ class Network {
           std::uint64_t seed);
 
   void send(consensus::Message message);
-  // Ends every fault: no loss, delay spikes, duplication, reordering or partitions from now on.
+  // Ends every fault: no loss, delay spikes, duplication, reordering, partitions or slow snapshots
+  // from now on.
   void heal();
 
   [[nodiscard]] bool connected(consensus::NodeId a, consensus::NodeId b) const;

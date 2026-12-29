@@ -54,8 +54,9 @@ struct SimConfig {
   std::uint32_t nodes = 3;
   Time tick_interval = Time(10);
   Time duration = Time(100'000);
-  // After duration every fault stops and down nodes restart; a majority must then apply an entry
-  // past anything that existed before the heal within this window.
+  // After duration every fault stops and down nodes restart; within this window a majority must
+  // then apply an entry past anything that existed before the heal, and no node may be stuck short
+  // of it.
   Time heal_window = Time(20'000);
   NetworkConfig network;
   FaultConfig faults;
@@ -91,6 +92,8 @@ class Cluster {
   [[nodiscard]] const EngineMachine& machine(std::size_t i) const { return machines_.at(i); }
   [[nodiscard]] bool up(std::size_t i) const { return up_.at(i); }
   [[nodiscard]] Time now() const noexcept { return queue_.now(); }
+  // The last index any node held when the faults ended.
+  [[nodiscard]] consensus::Index heal_mark() const noexcept { return heal_mark_; }
   [[nodiscard]] const Checker& checker() const noexcept { return checker_; }
 
  private:
@@ -122,6 +125,7 @@ class Cluster {
   void check_logs();
   void heal();
   [[nodiscard]] bool recovered() const;
+  void check_liveness();
   bool step_until(Time end, bool stop_on_recovery);
   void crash(std::size_t i, Crash mode);
   void restart(std::size_t i);
@@ -141,6 +145,7 @@ class Cluster {
   std::vector<bool> up_;
   std::vector<Time> down_until_;
   std::vector<bool> lost_;
+  std::vector<Time> progressed_at_;
   std::vector<consensus::Role> roles_;
   Checker checker_;
   std::uint64_t events_ = 0;

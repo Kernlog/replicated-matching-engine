@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <ranges>
 #include <utility>
 #include <variant>
@@ -136,6 +137,25 @@ TEST(NetworkTest, ReordersAtTheConfiguredRate) {
   EXPECT_LE(overtakers, result.stats.reordered);
   EXPECT_GE(overtakers * 10, result.stats.reordered * 9);
   expect_rate(overtakers, kRate);
+}
+
+TEST(NetworkTest, SnapshotTransfersTakeLongerAndLaterMessagesPassThem) {
+  NetworkConfig config;
+  config.snapshot_transfer = Time(500);
+  EventQueue queue;
+  Network network(queue, config, {NodeId(1), NodeId(2)}, 42);
+  const auto next_kind = [&](Time end) {
+    const auto event = queue.pop_until(end);
+    return event ? std::optional(std::get<Delivery>(*event).message.body.index()) : std::nullopt;
+  };
+  network.send(Message{NodeId(1), NodeId(2), Term(1), consensus::InstallSnapshot{}});
+  network.send(Message{NodeId(1), NodeId(2), Term(1), VoteRequest{}});
+  EXPECT_EQ(next_kind(Time(499)), std::optional<std::size_t>(0));
+  EXPECT_EQ(next_kind(Time(499)), std::nullopt);
+  EXPECT_EQ(next_kind(Time(510)), std::optional<std::size_t>(4));
+  network.heal();
+  network.send(Message{NodeId(1), NodeId(2), Term(1), consensus::InstallSnapshot{}});
+  EXPECT_EQ(next_kind(Time(520)), std::optional<std::size_t>(4));
 }
 
 TEST(NetworkTest, PartitionsBlockForASampledDurationThenHeal) {

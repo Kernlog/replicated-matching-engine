@@ -60,6 +60,7 @@ Cluster::Cluster(const SimConfig& config)
       up_(config.nodes, true),
       down_until_(config.nodes),
       lost_(config.nodes, false),
+      progressed_at_(config.nodes),
       roles_(config.nodes, consensus::Role::kFollower),
       checker_(config.nodes) {
   const auto members = member_ids(config.nodes);
@@ -87,12 +88,11 @@ SimStats Cluster::run() {
   if (checker_.ok() && config_.heal_window > Time(0)) {
     heal();
     const Time healed_at = queue_.now();
-    if (step_until(config_.duration + config_.heal_window, true)) {
+    if (!step_until(config_.duration + config_.heal_window, true) && checker_.ok()) {
+      check_liveness();
+    }
+    if (stats_.violations.empty()) {
       stats_.recovered_after = queue_.now() - healed_at;
-    } else if (checker_.ok()) {
-      stats_.violations.push_back("liveness: no node applied past index " +
-                                  std::to_string(heal_mark_.value()) + " within " +
-                                  std::to_string(config_.heal_window.value()) + " after heal");
     }
   }
   check_logs();
@@ -153,12 +153,32 @@ void Cluster::heal() {
   }
 }
 
-// Commit progress: a majority has applied an entry past anything that existed at the heal. A
-// follower still replaying a long backlog one entry at a time is allowed to lag.
+// Every node has applied an entry past anything that existed at the heal.
 bool Cluster::recovered() const {
-  const auto past = std::ranges::count_if(
+  return std::ranges::all_of(
       machines_, [&](const EngineMachine& machine) { return machine.applied() > heal_mark_; });
-  return static_cast<std::size_t>(past) * 2 > machines_.size();
+}
+
+// A majority must have recovered when the window ends. Any other node may still be replaying a long
+// backlog an entry at a time, but one that applied nothing for half the window is stuck.
+void Cluster::check_liveness() {
+  std::size_t past = 0;
+  for (std::size_t i = 0; i < machines_.size(); ++i) {
+    if (machines_[i].applied() > heal_mark_) {
+      ++past;
+    } else if (progressed_at_[i] + Time(config_.heal_window.value() / 2) <= queue_.now()) {
+      stats_.violations.push_back("liveness: node " + std::to_string(i + 1) +
+                                  " is stuck at index " +
+                                  std::to_string(machines_[i].applied().value()) + " of " +
+                                  std::to_string(heal_mark_.value()) + " since " +
+                                  std::to_string(progressed_at_[i].value()));
+    }
+  }
+  if (past * 2 <= machines_.size()) {
+    stats_.violations.push_back("liveness: no majority applied past index " +
+                                std::to_string(heal_mark_.value()) + " within " +
+                                std::to_string(config_.heal_window.value()) + " after heal");
+  }
 }
 
 void Cluster::on_tick(const Tick& tick) {
@@ -256,6 +276,9 @@ void Cluster::process(std::size_t i) {
                   &clients_,     nodes_[i].id(), nodes_[i].role() == consensus::Role::kLeader};
   consensus::process_ready(nodes_[i], disks_[i], wire, applier);
   stats_.applied += machines_[i].applied().value() - before;
+  if (machines_[i].applied().value() > before) {
+    progressed_at_[i] = queue_.now();
+  }
   if (disks_[i].crashed()) {
     ++stats_.sync_crashes;
     crash(i, Crash::kClean);
