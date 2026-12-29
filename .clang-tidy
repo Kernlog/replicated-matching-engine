@@ -1,3 +1,5 @@
+# cert-dcl37-c, cert-dcl51-cpp, cppcoreguidelines-avoid-c-arrays and -macro-to-enum are off because
+# they are second names of bugprone-reserved-identifier and of the modernize checks.
 Checks: >
   -*,
   bugprone-*,
@@ -9,7 +11,11 @@ Checks: >
   performance-*,
   readability-*,
   -bugprone-easily-swappable-parameters,
+  -cert-dcl37-c,
+  -cert-dcl51-cpp,
+  -cppcoreguidelines-avoid-c-arrays,
   -cppcoreguidelines-avoid-magic-numbers,
+  -cppcoreguidelines-macro-to-enum,
   -cppcoreguidelines-pro-bounds-constant-array-index,
   -misc-include-cleaner,
   -misc-non-private-member-variables-in-classes,
