@@ -1,6 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <utility>
+#include <variant>
 #include <vector>
 
 #include "consensus/raft.hpp"
@@ -91,6 +95,40 @@ TEST(CompactionTest, NewLeaderHasNotSentEntriesToAFollowerItNeverHeardFrom) {
   EXPECT_FALSE(raft.sent_to_all(raft.applied()));
   raft.step({NodeId(3), NodeId(1), raft.term(), AppendResponse{true, Index(5), Index(0), Term(0)}});
   EXPECT_TRUE(raft.sent_to_all(raft.applied()));
+}
+
+// With a full window and nothing more to send, only the heartbeat finds out that the entries
+// follower 3 needs next are gone from the log.
+TEST(CompactionTest, IdleLeaderSendsTheSnapshotOnceTheLogIsCutPastNext) {
+  Raft raft({.id = NodeId(1),
+             .members = {NodeId(1), NodeId(2), NodeId(3)},
+             .max_entries_per_append = 1,
+             .max_inflight = 1,
+             .pre_vote = false,
+             .check_quorum = false});
+  while (raft.role() != Role::kCandidate) {
+    raft.tick();
+  }
+  const auto from = [&](std::uint32_t id, Body body) {
+    raft.step({NodeId(id), NodeId(1), raft.term(), std::move(body)});
+  };
+  from(2, VoteResponse{true, false});
+  from(3, AppendResponse{true, Index(1), Index(0), Term(0)});
+  for (std::uint64_t index = 2; index <= 6; ++index) {
+    raft.propose(std::array{std::byte{1}});
+    raft.ready();
+    raft.persisted(Index(index));
+    from(2, AppendResponse{true, Index(index), Index(0), Term(0)});
+  }
+  raft.ready();
+  raft.compact(raft.applied(), {});
+  ASSERT_EQ(raft.log().snapshot_index(), Index(6));
+  raft.tick();
+  int snapshots = 0;
+  for (const Message& message : raft.ready().messages) {
+    snapshots += std::holds_alternative<InstallSnapshot>(message.body) ? 1 : 0;
+  }
+  EXPECT_EQ(snapshots, 1);
 }
 
 TEST(CompactionTest, RestartFromSnapshotAndSuffixRejoins) {
