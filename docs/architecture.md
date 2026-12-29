@@ -166,7 +166,7 @@ state below the limits: a session expires after 2^20 more entries, and an idle c
 |---|---|---|
 | protocol | TLA+ model of elections and AppendEntries, checked by TLC | `spec/`, `tlc.yml` |
 | consensus | deterministic simulator: fake clock, network, disk; swarm fault schedules; invariant checker | `sim/`, 950 seeds plus every bug-log seed per PR, a new block of 100,000 nightly |
-| engine | replay of 10M commands built with clang and gcc must produce the same book hash | `replay-gate` |
+| engine | replay of 10M commands built by CMake with gcc and by Buck2 with clang must produce the same book hash | `replay-gate` |
 | wire | libFuzzer over record, frame and Raft message decoders | `fuzz/` |
 | real IO tests | every one run hundreds of times, also starved of CPU and of disk | `tools/stress.py`, nightly |
 | threads | TSan over the whole suite | `tsan` |
