@@ -543,6 +543,7 @@ void Raft::on(const Message& message, const AppendResponse& response) {
     // and whatever is still on its way to that run has to be sent again.
     peer.incarnation = response.from;
     peer.match = Index(0);
+    peer.rewound = Index(0);
     peer.snapshot = Index(0);
     if (response.success) {
       peer.next = response.match + Index(1);

@@ -220,6 +220,30 @@ TEST(RecoveryTest, LateAckFromAnEarlierRunDoesNotCountOnceRecoveryEnded) {
   EXPECT_EQ(raft.commit(), Index(2));
 }
 
+// The earlier run once made the leader move back; that says nothing about what this one refuses.
+TEST(RecoveryTest, FirstRejectionOfARestartedFollowerIsAnsweredAtOnce) {
+  Raft raft = leader_of_four();
+  const auto from_three = [&](const AppendResponse& response) {
+    raft.step({NodeId(3), NodeId(1), raft.term(), response});
+  };
+  const auto refuse = [&](std::uint64_t prev, std::uint64_t hint, Incarnation from) {
+    from_three({false, Index(prev), Index(hint), Term(0), false, from, kEarlierRun});
+  };
+  from_three(ack(1, false, kEarlierRun, Incarnation(0)));
+  refuse(4, 2, kEarlierRun);
+  from_three(ack(4, false, kEarlierRun, kEarlierRun));
+  raft.propose(std::array{std::byte{1}});
+  raft.ready();
+  raft.propose(std::array{std::byte{1}});
+  raft.ready();
+  refuse(5, 5, kThisRun);
+  const std::vector<Message> messages = raft.ready().messages;
+  ASSERT_FALSE(messages.empty());
+  const auto& probe = std::get<AppendRequest>(messages.back().body);
+  EXPECT_EQ(probe.prev_index, Index(4));
+  EXPECT_EQ(probe.entries.size(), 2U);
+}
+
 // Before the loss node 3 acknowledged index 6 and the leader committed it. The snapshot at 5 and
 // the heartbeat committing 5 were sent before that and arrive after the loss.
 TEST(RecoveryTest, TrafficMeantForAnEarlierRunCannotEndRecovery) {
