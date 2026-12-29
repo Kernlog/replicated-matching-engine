@@ -854,7 +854,10 @@ TEST(GatewayLimits, KeepsAClientOwedLittleWhileAnotherHoldsTheLimit) {
   const codec::ClientRecordBytes sweep = command(
       deaf.open_session(2), 1, engine::MarketOrder{OrderId(kMakers + 1), Side::kBuy, Qty(kMakers)});
   for (int asked = 0; asked < 100 && gateway.unsent_bytes() <= kUnsent; ++asked) {
+    const std::uint64_t applied = limited.applied.load();
     deaf.submit(sweep);
+    ASSERT_TRUE(LocalCluster::eventually([&] { return limited.applied.load() > applied; }));
+    // Its ack follows that of the resend, which the gateway has then counted.
     ASSERT_TRUE(answers(honest, session, ++seq));
   }
   ASSERT_GT(gateway.unsent_bytes(), kUnsent);
