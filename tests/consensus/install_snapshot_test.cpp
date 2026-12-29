@@ -130,6 +130,7 @@ struct SnapshotTransfer {
   Raft follower{config(3)};
   std::deque<Message> in_flight;
   int sent = 0;
+  int rejections = 0;
   Index highest_heartbeat;
   bool fifo = false;
   bool drop_replies = false;
@@ -192,6 +193,8 @@ struct SnapshotTransfer {
       }
       for (const Message& message : follower.ready().messages) {
         if (message.to == leader.id() && !drop_replies) {
+          const auto* response = std::get_if<AppendResponse>(&message.body);
+          rejections += response != nullptr && !response->success ? 1 : 0;
           leader.step(message);
         }
       }
@@ -211,11 +214,31 @@ struct SnapshotTransfer {
 
   // Delivers the oldest snapshot and whatever queued up behind it.
   void land() {
-    do {
+    follower.step(in_flight.front());
+    in_flight.pop_front();
+    while (!in_flight.empty() && !is_snapshot(in_flight.front())) {
       follower.step(in_flight.front());
       in_flight.pop_front();
-    } while (!in_flight.empty() && !is_snapshot(in_flight.front()));
+    }
     exchange();
+  }
+
+  // Follower 3 receives count more entries while its acks do not arrive, then the leader cuts its
+  // log above everything it knows 3 to hold.
+  void compact_past_unacked(int count) {
+    run(1);
+    land();
+    run(1);
+    drop_replies = true;
+    for (int i = 0; i < count; ++i) {
+      leader.propose(std::array{std::byte{1}});
+      exchange();
+      leader.persisted(leader.log().last_index());
+      ack_from_other();
+      exchange();
+    }
+    leader.compact({std::byte{7}});
+    drop_replies = false;
   }
 
   [[nodiscard]] bool caught_up() const {
@@ -338,6 +361,48 @@ TEST(SnapshotTransferTest, SnapshotTakenMidTransferFollowsTheFirst) {
   transfer.run(1);
   EXPECT_TRUE(transfer.caught_up());
   EXPECT_EQ(transfer.sent, 2);
+}
+
+TEST(SnapshotTransferTest, HeartbeatFindsWhatAFollowerHoldsWhenItsAcksTrailTheCut) {
+  SnapshotTransfer transfer;
+  transfer.compact_past_unacked(20);
+  const int before = transfer.sent;
+  transfer.run(1);
+  EXPECT_TRUE(transfer.caught_up());
+  EXPECT_EQ(transfer.rejections, 0);
+  transfer.leader.propose(std::array{std::byte{2}});
+  transfer.exchange();
+  EXPECT_EQ(transfer.follower.log().last_index(), transfer.leader.log().last_index());
+  EXPECT_EQ(transfer.sent, before);
+}
+
+TEST(SnapshotTransferTest, StalledAcksBelowTheCutAreProbedBeforeASnapshotIsSent) {
+  SnapshotTransfer transfer;
+  transfer.other_alive = true;
+  transfer.compact_past_unacked(20);
+  const int before = transfer.sent;
+  transfer.drop_replies = true;
+  transfer.run(3 * kElectionTicks);
+  transfer.drop_replies = false;
+  transfer.run(2);
+  EXPECT_EQ(transfer.sent, before);
+  EXPECT_TRUE(transfer.caught_up());
+}
+
+// The acks of a hundred entries sat behind one sync, and a rejection had pulled the leader's next
+// entry back to the first of them when it cut its log above them all.
+TEST(SnapshotTransferTest, QueuedAcksBelowTheCutSendOneSnapshotAtMost) {
+  SnapshotTransfer transfer;
+  transfer.compact_past_unacked(100);
+  const int before = transfer.sent;
+  const Index last = transfer.leader.log().last_index();
+  const Index first = last - Index(99);
+  transfer.leader.step(transfer.reply(3, {false, Index(0), first, Term(0)}));
+  for (Index match = first; match < last; match += Index(1)) {
+    transfer.leader.step(transfer.reply(3, {true, match, Index(0), Term(0)}));
+    transfer.exchange();
+  }
+  EXPECT_LE(transfer.sent, before + 1);
 }
 
 // Every transfer outlasts an election timeout many times over and the leader compacts again during

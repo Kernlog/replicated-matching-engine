@@ -94,7 +94,7 @@ class Raft {
   void replicate(Progress& peer);
   void heartbeat(Progress& peer);
   void probe_from(Progress& peer, Index next);
-  [[nodiscard]] bool snapshot_lost(Progress& peer);
+  [[nodiscard]] bool snapshot_lost(Progress& peer) const;
   std::size_t send_entries(Progress& peer);
   Progress& progress_of(NodeId id);
   void maybe_commit();

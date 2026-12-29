@@ -297,11 +297,13 @@ void Raft::heartbeat(Progress& peer) {
     replicate(peer);
     return;
   }
-  if (peer.next > peer.match + Index(1) && ++peer.stalled_ticks >= config_.election_ticks) {
-    probe_from(peer, peer.match + Index(1));
+  // Its acks may trail a log cut since; whether it holds the cut decides if it needs the snapshot.
+  const Index known = std::max(peer.match, log_.snapshot_index());
+  if (peer.next > known + Index(1) && ++peer.stalled_ticks >= config_.election_ticks) {
+    probe_from(peer, known + Index(1));
     return;
   }
-  send(peer.id, AppendRequest{peer.match, log_.term_at(peer.match).value_or(Term(0)), {}, commit_});
+  send(peer.id, AppendRequest{known, log_.term_at(known).value_or(Term(0)), {}, commit_});
 }
 
 void Raft::probe_from(Progress& peer, Index next) {
@@ -316,7 +318,7 @@ void Raft::probe_from(Progress& peer, Index next) {
 // sent before them has lost it, while one still receiving it answers nothing. A tick counts once
 // however many answers it brings: a backlog of earlier heartbeats is answered in one burst. The
 // wait doubles because heartbeats can overtake a snapshot that waits for the leader's disk.
-bool Raft::snapshot_lost(Progress& peer) {
+bool Raft::snapshot_lost(Progress& peer) const {
   if (!std::exchange(peer.answered, false)) {
     return false;
   }
