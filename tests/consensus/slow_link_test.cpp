@@ -292,6 +292,25 @@ TEST(SlowLinkTest, FollowerThatMissedTheFirstProbeIsNotSentWhatItHolds) {
   EXPECT_LE(slow.entries_sent, 2U);
 }
 
+// The leader asks about the middle of its log, where the follower may hold more than the request
+// proves: here 4..10 are from a deposed leader.
+TEST(SlowLinkTest, FollowerClaimsAndCommitsOnlyWhatAnEmptyRequestProves) {
+  std::vector<Entry> log = entries_of_term(1, 10);
+  std::for_each(log.begin() + 3, log.end(), [](Entry& entry) { entry.term = Term(2); });
+  Raft follower(config(kFollower), {Term(2), std::nullopt}, log);
+  const auto ask = [&](Index at, Term term) {
+    follower.step({kLeader, kFollower, Term(3),
+                   AppendRequest{at, term, {}, Index(9), Incarnation(kFollower.value())}});
+    return std::get<AppendResponse>(follower.ready().messages.back().body);
+  };
+  const AppendResponse held = ask(Index(3), Term(1));
+  EXPECT_TRUE(held.success);
+  EXPECT_EQ(held.match, Index(3));
+  EXPECT_EQ(follower.commit(), Index(3));
+  EXPECT_FALSE(ask(Index(8), Term(3)).success);
+  EXPECT_EQ(follower.commit(), Index(3));
+}
+
 // Every heartbeat on its way when the follower first says how far it got is rejected too.
 TEST(SlowLinkTest, RejectionsStillOnTheirWayDoNotRepeatEntries) {
   NewLeader slow(300, 100, 5);
