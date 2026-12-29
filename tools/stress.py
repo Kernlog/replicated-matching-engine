@@ -40,10 +40,16 @@ def build(mode):
     node = "root//node:rme_node"
     built = buck2("build", *flags, "--show-full-json-output", *tests, node)
 
-    # Script tests build nothing, so each one names its command here; an unknown one is an error.
-    cases = {"sigterm_test": [str(ROOT / "tests/node/sigterm_test.sh"), built[node]]}
-    scripts = {"root//tests/node:sigterm_test"}
-    for test in sorted(set(tests) - scripts):
+    cases = {}
+    for test in sorted(tests):
+        if test not in built:
+            # Script tests build nothing. Each is a script of the same name that takes the node.
+            package, name = test.removeprefix("root//").split(":")
+            script = ROOT / package / f"{name}.sh"
+            if not script.exists():
+                raise SystemExit(f"{test} built nothing and {script} does not exist")
+            cases[name] = [str(script), built[node]]
+            continue
         listing = subprocess.run(
             [built[test], "--gtest_list_tests"], check=True, capture_output=True, text=True
         ).stdout
