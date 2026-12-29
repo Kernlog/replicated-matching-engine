@@ -36,6 +36,24 @@ flowchart LR
 The gateway stops reading a client that is behind on its acks and lets TCP push back, so a client has
 to read while it sends. One that is owed too much even so is disconnected, and can reconnect and resend.
 
+What clients can make a gateway hold for their commands is bounded, by default to about 1 GB:
+
+| Limit | Default | Past it |
+|---|---|---|
+| clients at a time, `--max-clients` | 512, and 64 fewer than the limit on open files | the new one is refused |
+| replies not taken, all clients | 256 MB and one reply | a client owed more than 256 KB is disconnected at its next reply |
+| replies not taken, one client | 16 MB and one reply | it is disconnected |
+| sessions used over one connection | 8,192 | it is disconnected |
+| time a client takes nothing, or is gone without a word | 15 s | it is disconnected |
+
+Each client allowed adds up to 1.5 MB: 256 KB of replies, the commands it waits for, its read buffer
+and its sessions. The kernel's socket buffers and the sessions the replica keeps come on top. So do
+snapshots for the market data feed: a client gets one at a time, but nothing yet bounds how many
+clients ask at once.
+
+A client refused because its own dead connections still hold their places gets in once those time
+out.
+
 Threads talk only through single-producer single-consumer rings (`core/spsc.hpp`): cached indices
 on separate 128-byte lines, acquire/release only, batch push and pop.
 
@@ -52,6 +70,9 @@ on separate 128-byte lines, acquire/release only, batch push and pop.
    keeps an entry from a term the node had not durably entered.
 4. An ack leaves only after the command's entry is applied on the leader. Retries carry the same
    (session, seq); the replica answers a duplicate from the session cache with the original events.
+   A session keeps only its last result. A client that is cut off with several commands in flight and
+   resends them still has each applied once, but of those applied before the resend only the last
+   comes back with its events. The older ones are acked as `kStale`, without them.
 
 Rules 1 and 2 live in `ReadyQueue` (`consensus/node.hpp`). The node runs it over its storage thread,
 the simulator over a fake disk whose syncs take time, cover several writes and can be torn.

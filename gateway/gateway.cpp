@@ -1,5 +1,10 @@
 #include "gateway/gateway.hpp"
 
+#include <netinet/tcp.h>
+#include <spdlog/spdlog.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+
 #include <algorithm>
 #include <asio/as_tuple.hpp>
 #include <asio/buffer.hpp>
@@ -27,12 +32,47 @@ constexpr std::size_t kMaxClientFrame =
 // Acks are lost when the ack ring is full or the node stops leading; a client is not kept waiting
 // for them.
 constexpr auto kLostAckTimeout = std::chrono::seconds(1);
+constexpr auto kAcceptRetry = std::chrono::milliseconds(100);
+constexpr auto kReportEvery = std::chrono::seconds(5);
+// For the WAL, snapshots, peers and event loops, which must not fail for want of a file.
+constexpr std::size_t kReservedFiles = 64;
 
 // A command as its ack names it: the session, or 0 for a registration, and the seq.
 using CommandKey = std::pair<std::uint64_t, std::uint64_t>;
 
 std::size_t event_bytes(std::span<const engine::Event> events) noexcept {
   return events.size() * sizeof(engine::Event);
+}
+
+// A client can come back as soon as it is cut off, so without a limit it could flood the log.
+bool due(std::chrono::steady_clock::time_point& next) {
+  const auto now = std::chrono::steady_clock::now();
+  if (now < next) {
+    return false;
+  }
+  next = now + kReportEvery;
+  return true;
+}
+
+std::size_t files_for_clients() {
+  rlimit files{};
+  if (::getrlimit(RLIMIT_NOFILE, &files) != 0) {
+    return kReservedFiles;
+  }
+  return std::max<std::size_t>(files.rlim_cur, 2 * kReservedFiles) - kReservedFiles;
+}
+
+// The kernel closes the connection if the client takes nothing or its host is gone. Without this
+// it would wait for a quarter of an hour, or for ever if nothing was being sent.
+void drop_when_silent(asio::ip::tcp::socket& socket) {
+  const auto set = [&](int level, int name, int value) {
+    ::setsockopt(socket.native_handle(), level, name, &value, sizeof value);
+  };
+  constexpr int kSeconds = Gateway::kSilentTimeout.count();
+  set(SOL_SOCKET, SO_KEEPALIVE, 1);
+  set(IPPROTO_TCP, TCP_KEEPIDLE, kSeconds / 3);
+  set(IPPROTO_TCP, TCP_KEEPINTVL, kSeconds / 3);
+  set(IPPROTO_TCP, TCP_USER_TIMEOUT, kSeconds * 1000);
 }
 
 // True if nobody had the route before.
@@ -95,7 +135,13 @@ struct Gateway::Connection {
 };
 
 // Clients and health checks are refused until start(), when the node has loaded its data.
-Gateway::Gateway(const std::string& host, std::uint16_t port) : acceptor_(io_) {
+Gateway::Gateway(const std::string& host, std::uint16_t port, GatewayLimits limits)
+    : limits_(limits), acceptor_(io_) {
+  if (const std::size_t files = files_for_clients(); files < limits_.clients) {
+    spdlog::warn("only {} clients at a time instead of {}: the limit on open files is too low",
+                 files, limits_.clients);
+    limits_.clients = files;
+  }
   const asio::ip::tcp::endpoint endpoint(asio::ip::make_address(host), port);
   acceptor_.open(endpoint.protocol());
   acceptor_.set_option(asio::socket_base::reuse_address(true));
@@ -152,18 +198,35 @@ void Gateway::stop() {
 }
 
 asio::awaitable<void> Gateway::accept() {
+  asio::steady_timer retry(io_);
   for (;;) {
     auto [error, socket] = co_await acceptor_.async_accept(kNoThrow);
     if (error == asio::error::operation_aborted) {
       co_return;
     }
-    if (!error) {
-      asio::error_code ignored;
-      socket.set_option(asio::ip::tcp::no_delay(true), ignored);
-      auto connection = std::make_shared<Connection>(std::move(socket));
-      asio::co_spawn(io_, write_loop(connection), asio::detached);
-      asio::co_spawn(io_, serve(std::move(connection)), asio::detached);
+    if (error) {
+      // Out of files or memory: the client stays in the backlog, and accepting it again at once
+      // would fail again.
+      if (due(next_accept_report_)) {
+        spdlog::error("cannot accept clients: {}", error.message());
+      }
+      retry.expires_after(kAcceptRetry);
+      co_await retry.async_wait(kNoThrow);
+      continue;
     }
+    if (clients_.load(std::memory_order_relaxed) >= limits_.clients) {
+      if (due(next_refusal_report_)) {
+        spdlog::warn("refused a client: {} are connected, which is the limit", limits_.clients);
+      }
+      continue;
+    }
+    asio::error_code ignored;
+    socket.set_option(asio::ip::tcp::no_delay(true), ignored);
+    drop_when_silent(socket);
+    clients_.fetch_add(1, std::memory_order_relaxed);
+    auto connection = std::make_shared<Connection>(std::move(socket));
+    asio::co_spawn(io_, write_loop(connection), asio::detached);
+    asio::co_spawn(io_, serve(std::move(connection)), asio::detached);
   }
 }
 
@@ -197,11 +260,14 @@ asio::awaitable<void> Gateway::serve(std::shared_ptr<Connection> connection) {
   }
   connection->closed = true;
   connection->wake.cancel();
+  asio::error_code ignored;
+  connection->socket.close(ignored);
   drop_routes(registering_, connection->registering, connection, [](std::uint64_t) {});
   drop_routes(sessions_, connection->sessions, connection, [this](std::uint64_t session) {
     live(session).fetch_sub(1, std::memory_order_relaxed);
   });
   count_routes();
+  clients_.fetch_sub(1, std::memory_order_relaxed);
 }
 
 void Gateway::on_frame(const std::shared_ptr<Connection>& connection, const io::Frame& frame) {
@@ -216,17 +282,27 @@ void Gateway::on_frame(const std::shared_ptr<Connection>& connection, const io::
 
 template <typename Encode>
 void Gateway::reply(Connection& connection, Encode encode) {
-  if (connection.unsent() > kMaxUnsentBytes) {
-    connection.closed = true;
-    asio::error_code ignored;
-    connection.socket.close(ignored);
-    connection.caught_up.cancel();
-    return;
-  }
   const std::size_t before = connection.queued.size();
-  encode(connection.queued);
-  unsent_bytes_.fetch_add(connection.queued.size() - before, std::memory_order_relaxed);
-  connection.wake.cancel();
+  if (connection.unsent() <= kMaxUnsentBytes) {
+    encode(connection.queued);
+    if (connection.unsent() <= kPauseUnsentBytes ||
+        unsent_bytes_.load(std::memory_order_relaxed) <= limits_.unsent_bytes) {
+      unsent_bytes_.fetch_add(connection.queued.size() - before, std::memory_order_relaxed);
+      connection.wake.cancel();
+      return;
+    }
+  }
+  if (due(next_unsent_report_)) {
+    spdlog::warn("closed a client with {} bytes of replies it had not taken; all have {}",
+                 connection.unsent(), unsent_bytes_.load(std::memory_order_relaxed));
+  }
+  // Now, not once the connection has wound up: others would be closed for bytes already gone.
+  unsent_bytes_.fetch_sub(before, std::memory_order_relaxed);
+  connection.queued = std::vector<std::byte>();
+  connection.closed = true;
+  asio::error_code ignored;
+  connection.socket.close(ignored);
+  connection.caught_up.cancel();
 }
 
 // Before the session's command goes to the core, so the core finds it live once it has applied it.
@@ -274,6 +350,13 @@ void Gateway::on_submit(const std::shared_ptr<Connection>& connection,
     take_session(connection, command->client);
   }
   count_routes();
+  if (connection->registering.size() + connection->sessions.size() > kMaxSessions) {
+    if (due(next_sessions_report_)) {
+      spdlog::warn("closed a client that used more than {} sessions", kMaxSessions);
+    }
+    connection->closed = true;
+    return;
+  }
   connection->in_flight.emplace_back(command->client, command->seq);
   node_->submit({body.begin(), body.end()});
 }
