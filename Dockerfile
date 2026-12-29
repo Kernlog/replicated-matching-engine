@@ -1,13 +1,16 @@
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd AS runtime
 
 # Everything the build runs on. Both the base and the package archive are frozen, so the same commit
-# gets the same compiler and libraries years later. A compiler change belongs in this stage alone.
+# gets the same libraries years later. tools/llvm.py names the compiler and the packages it needs.
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS toolchain
 ARG APT_SNAPSHOT=20261228T000000Z
 COPY --from=runtime /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY tools/llvm.py /tmp/
 RUN sed -i "s|^URIs: .*|URIs: https://snapshot.ubuntu.com/ubuntu/$APT_SNAPSHOT/|" /etc/apt/sources.list.d/ubuntu.sources \
-    && apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
-      binutils ca-certificates clang-18 curl git libclang-rt-18-dev libstdc++-14-dev lld-18 llvm-18 python3 zstd \
+    && export DEBIAN_FRONTEND=noninteractive && apt-get update -q \
+    && apt-get install -y -q --no-install-recommends binutils curl git python3 zstd \
+    && apt-get install -y -q --no-install-recommends $(python3 /tmp/llvm.py packages) \
+    && python3 /tmp/llvm.py \
     && rm -rf /var/lib/apt/lists/*
 
 FROM toolchain AS build
