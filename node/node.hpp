@@ -41,6 +41,9 @@ struct NodeConfig {
   std::uint64_t snapshot_every = 100'000;
 };
 
+// The Raft settings a node with this config runs with.
+[[nodiscard]] consensus::RaftConfig raft_config(const NodeConfig& config);
+
 // What the core thread last published, for health checks and tests.
 struct NodeStatus {
   consensus::Role role = consensus::Role::kFollower;

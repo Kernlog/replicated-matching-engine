@@ -24,17 +24,6 @@ std::filesystem::path lost_marker(const NodeConfig& config) {
   return config.data_dir / "LOST_STATE";
 }
 
-consensus::RaftConfig raft_config(const NodeConfig& config) {
-  consensus::RaftConfig raft = config.raft;
-  raft.lost_state = raft.lost_state || std::filesystem::exists(lost_marker(config));
-  raft.id = config.id;
-  raft.members.clear();
-  for (const io::PeerAddress& member : config.members) {
-    raft.members.push_back(member.id);
-  }
-  return raft;
-}
-
 const io::PeerAddress& self(const NodeConfig& config) {
   const auto found = std::ranges::find(config.members, config.id, &io::PeerAddress::id);
   if (found == config.members.end()) {
@@ -56,6 +45,19 @@ engine::Replica restore(const std::optional<consensus::Snapshot>& snapshot,
 }
 
 }  // namespace
+
+consensus::RaftConfig raft_config(const NodeConfig& config) {
+  consensus::RaftConfig raft = config.raft;
+  raft.lost_state = raft.lost_state || std::filesystem::exists(lost_marker(config));
+  raft.id = config.id;
+  // Nodes that draw the same timeouts stand for election together and split the vote.
+  raft.seed += config.id.value();
+  raft.members.clear();
+  for (const io::PeerAddress& member : config.members) {
+    raft.members.push_back(member.id);
+  }
+  return raft;
+}
 
 Node::Node(NodeConfig config, OutcomeHandler on_outcome)
     : config_(std::move(config)),
