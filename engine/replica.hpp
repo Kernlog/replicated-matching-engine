@@ -28,7 +28,7 @@ struct Outcome {
   std::uint64_t client = 0;
   std::uint64_t seq = 0;
   SessionResult result = SessionResult::kUnknownSession;
-  std::vector<Event> events;
+  Events events;
 
   friend bool operator==(const Outcome&, const Outcome&) = default;
 };
@@ -41,7 +41,7 @@ struct ReplicaConfig {
 struct Session {
   std::uint64_t last_seq = 0;
   std::uint64_t last_index = 0;
-  std::vector<Event> events;
+  Events events;
 
   friend bool operator==(const Session&, const Session&) = default;
 };
@@ -76,6 +76,7 @@ class Replica {
   OrderBook book_;
   std::map<std::uint64_t, Session> sessions_;
   std::set<std::pair<std::uint64_t, std::uint64_t>> by_last_index_;
+  std::vector<Event> scratch_;
   std::uint64_t applied_index_ = 0;
   std::uint64_t sequenced_ = 0;
 };

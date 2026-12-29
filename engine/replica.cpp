@@ -94,8 +94,9 @@ Outcome Replica::execute(std::uint64_t log_index, const ClientCommand& command) 
   if (outcome.result == SessionResult::kApplied) {
     session.last_seq = command.seq;
     touch(command.client, session, log_index);
-    session.events.clear();
-    book_.apply(command.command, session.events);
+    scratch_.clear();
+    book_.apply(command.command, scratch_);
+    session.events = scratch_;
   }
   if (outcome.result == SessionResult::kApplied || outcome.result == SessionResult::kDuplicate) {
     outcome.events = session.events;
@@ -165,7 +166,8 @@ std::optional<Replica> Replica::restore(std::span<const std::byte> bytes, Replic
         applied_index - last_index > config.session_ttl_entries) {
       return std::nullopt;
     }
-    session.events.reserve(event_count);
+    std::vector<Event> events;
+    events.reserve(event_count);
     for (std::uint64_t e = 0; e < event_count; ++e) {
       EventWords words{};
       for (std::uint64_t& w : words) {
@@ -175,8 +177,9 @@ std::optional<Replica> Replica::restore(std::span<const std::byte> bytes, Replic
       if (!event) {
         return std::nullopt;
       }
-      session.events.push_back(*event);
+      events.push_back(*event);
     }
+    session.events = std::move(events);
     sessions.emplace_hint(sessions.end(), id, std::move(session));
   }
   if (!in.ok() || applied_index >= kMaxLogIndex) {

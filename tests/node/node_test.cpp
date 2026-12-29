@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <set>
 #include <vector>
 
 #include "codec/client_record.hpp"
@@ -374,6 +375,67 @@ TEST(Node, LostStateMarkerOutlivesTheWritesRecoveryDependsOn) {
   EXPECT_EQ(durable.state.term, ScriptedLeader::kTerm);
   EXPECT_EQ(durable.state.vote, ScriptedLeader::kLeader);
   EXPECT_EQ(durable.log.size(), 2U);
+}
+
+// Resending a command asks for its whole result again, and one entry has room for a thousand
+// resends of a result that can hold a fill for every order of the book.
+TEST(Node, HoldsOneResultAtATimeHoweverManyAnEntryAsksFor) {
+  constexpr std::uint64_t kOrders = 500;
+  constexpr std::uint64_t kResends = 1000;
+  const io::TempDir dir;
+  const consensus::Term term(1);
+  std::vector<consensus::Entry> log;
+  const auto append = [&](const std::vector<codec::ClientRecordBytes>& records) {
+    std::vector<std::byte> data;
+    for (const codec::ClientRecordBytes& record : records) {
+      data.insert(data.end(), record.begin(), record.end());
+    }
+    log.push_back({term, consensus::Index(log.size() + 1), consensus::EntryType::kCommand, data});
+  };
+  append({codec::encode_register(1)});
+  engine::Replica replica;
+  std::vector<engine::Outcome> opened;
+  replica.apply(1, log.front().data, opened);
+  const std::uint64_t session = opened.front().client;
+  std::vector<codec::ClientRecordBytes> records;
+  for (std::uint64_t seq = 1; seq <= kOrders; ++seq) {
+    records.push_back(codec::encode(engine::ClientCommand{
+        .client = session,
+        .seq = seq,
+        .command = engine::LimitOrder{OrderId(seq), Side::kSell, Price(100), Qty(1)}}));
+  }
+  append(records);
+  const codec::ClientRecordBytes sweep = codec::encode(engine::ClientCommand{
+      .client = session,
+      .seq = kOrders + 1,
+      .command = engine::MarketOrder{OrderId(kOrders + 1), Side::kBuy, Qty(kOrders)}});
+  append({sweep});
+  append(std::vector<codec::ClientRecordBytes>(kResends, sweep));
+  {
+    io::DiskStorage storage(dir.path());
+    storage.save({.term = term, .vote = std::nullopt});
+    storage.append(log);
+    storage.sync();
+  }
+  NodeConfig config;
+  config.id = consensus::NodeId(1);
+  config.members = {{config.id, "127.0.0.1", 0}};
+  config.data_dir = dir.path();
+  std::size_t resends = 0;
+  std::set<const engine::Event*> held;
+  Node node(config, [&](std::uint64_t index, const engine::Outcome& outcome) {
+    if (index == log.size()) {
+      EXPECT_EQ(outcome.result, engine::SessionResult::kDuplicate);
+      EXPECT_EQ(outcome.events.size(), kOrders + 1);
+      held.insert(outcome.events.data());
+      ++resends;
+    }
+  });
+  node.start();
+  EXPECT_TRUE(LocalCluster::eventually([&] { return node.status().applied > log.size(); }));
+  node.stop();
+  EXPECT_EQ(resends, kResends);
+  EXPECT_EQ(held.size(), 1U);
 }
 
 // Feed seqs come from the replica, which snapshots carry, so a follower that restarts from its own
