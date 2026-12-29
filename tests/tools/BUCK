@@ -3,13 +3,20 @@ load("//buck2:cxx.bzl", "rme_cxx_tests")
 rme_cxx_tests(
     srcs = glob(["*_test.cpp"]),
     deterministic = False,
-    preprocessor_flags = ['-DRME_AUDIT_PATH="$(location //tools:audit)"'],
-    # The flag alone would not fetch the audit when the test itself came from the cache.
-    resources = ["//tools:audit"],
+    preprocessor_flags = [
+        '-DRME_AUDIT_PATH="$(location //tools:audit)"',
+        '-DRME_LOADGEN_PATH="$(location //tools:loadgen)"',
+    ],
+    # The flags alone would not fetch the tools when the test itself came from the cache.
+    resources = [
+        "//tools:audit",
+        "//tools:loadgen",
+    ],
     deps = [
         "//codec:codec",
         "//core:core",
         "//engine:replica",
+        "//gateway:gateway",
         "//io:io",
         "//testing:testing",
         "//tests/io:temp_dir",
