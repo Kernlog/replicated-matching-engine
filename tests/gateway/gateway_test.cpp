@@ -870,12 +870,16 @@ TEST(GatewayLimits, WaitsForAFreeFileWithoutSpinning) {
   Wire honest(limited.gateway.port());
   const std::uint64_t session = honest.open_session(1);
   Wire late;
+  const auto cpu_in_a_second = [] {
+    const std::clock_t before = std::clock();
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    return std::clock() - before;
+  };
+  const std::clock_t idle = cpu_in_a_second();
   {
     const NoFilesLeft none;
     late.connect(limited.gateway.port());
-    const std::clock_t before = std::clock();
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-    EXPECT_LT(std::clock() - before, CLOCKS_PER_SEC / 2);
+    EXPECT_LT(cpu_in_a_second(), idle + CLOCKS_PER_SEC / 2);
     EXPECT_EQ(limited.gateway.clients(), 1U);
     EXPECT_TRUE(answers(honest, session, 1));
   }
