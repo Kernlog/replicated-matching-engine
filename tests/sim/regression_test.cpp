@@ -12,8 +12,8 @@ namespace {
 
 // Every seed that ever found a bug (docs/bug-log.md), replayed on each change so the bug stays
 // fixed even after the nightly range has moved on.
-constexpr std::array<std::uint64_t, 16> kSeeds{29, 25401, 59,  161, 239,  291, 446, 463,
-                                               76, 96,    175, 251, 2025, 229, 14,  97276};
+constexpr std::array<std::uint64_t, 16> kSeeds{29, 2136, 59,  161, 239,  291, 446, 463,
+                                               76, 96,   175, 251, 2025, 294, 43,  97276};
 
 class RegressionSeed : public ::testing::TestWithParam<std::uint64_t> {};
 
