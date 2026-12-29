@@ -65,6 +65,13 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Fix: the core drops an ack the ring cannot take (the client's resend of that seq returns the cached result); the test cluster stops the gateway thread, then the node, and frees the gateway last
 - Regression: `Gateway.StoppedGatewayDropsAcksInsteadOfBlockingTheCore`
 
+## B-010: the chaos audit aborted on any run fast enough to snapshot (checker bug)
+- Found by: 11 chaos nightlies on faster hosted runners
+- Symptom: `terminate called ... holds a snapshot; the audit needs the whole log` for every run past 100,000 entries, so no run in which nodes compacted was ever audited
+- Root cause: the chaos cluster ran with the default snapshot interval while the audit could only replay a log from index 1
+- Fix: runs choose their interval: 0 keeps whole logs, 1,000 lets nodes compact many times per run; the audit rebuilds the committed log from the WAL files, checks each snapshot against its replay, and refuses a run whose committed log has a hole or in which no node compacted
+- Regression: `AuditTest.*` seeds lost acks, double executions, diverged books and diverged logs; without snapshots the audit sees a double execution or diverged book only in what a leader acked, with them also in any node's snapshot
+
 ## B-011: a crash between a snapshot and its WAL mark breaks the node's log
 - Found by: reading the storage path while making the chaos audit cover compacting nodes, then reproduced by killing `DiskStorage::sync` at every write
 - Symptom: the node restarts once and goes on; the next open either refuses with `wal entry 11 after 3`, or, when the old log reached past the snapshot at another term, silently drops the synced entries written since
@@ -92,6 +99,13 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Root cause: the core removed the marker as soon as `Raft::recovering()` turned false, which happens inside `step()`, before the Ready that carries that state is even handed to storage
 - Fix: when Raft leaves recovery the core notes the sequence number of the last storage work handed out, and removes the marker once storage reports it synced; `NodeStatus::recovering` stays true until then
 - Regression: `Node.LostStateMarkerOutlivesTheWritesRecoveryDependsOn` (holds the disk back while recovery completes; without the fix the marker is already gone)
+
+## B-015: the log was not compacted while the node stayed busy
+- Found by: reading the node's core loop, then the open-loop load generator at 20k commands/s on three local nodes: with `--snapshot-every 1000` the leader got more than 28,000 entries past its last snapshot
+- Symptom: the in-memory log and the WAL grew for as long as writes kept overlapping; compaction ran only when the pipeline happened to drain
+- Root cause: compaction cut the log at Raft's applied index, which runs ahead of the replica while applies wait for storage, so it had to wait until nothing was held. Under steady load the next write is queued before the last one syncs, and that moment need never come
+- Fix: the log is cut at the replica's applied index (`Raft::compact` takes the index); entries are applied only after storage has synced them, so everything dropped is durable. A leader holds the cut back for up to one more interval while a follower still has to be sent those entries, which would otherwise cost that follower a snapshot
+- Regression: `Node.CompactsWhileWritesAreAlwaysInFlight` (the disk never syncs a batch until later entries wait behind it; without the fix the snapshot index stays at 0), `Node.DownFollowerHoldsTheCutBackOneIntervalAtMost`
 
 ## B-016: an old snapshot mark clears synced entries on replay
 - Found by: review of the fixes for B-011 to B-013; no crash is needed

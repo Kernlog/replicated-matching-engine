@@ -65,8 +65,12 @@ on separate 128-byte lines, acquire/release only, batch push and pop.
   could drop synced entries. A zeroed sector in the last segment cannot be told from a torn write.
 - Hard state and snapshot files are replaced with write, fsync, rename, fsync directory.
 - Every `--snapshot-every` applied entries (default 100,000) the core snapshots the replica and
-  compacts the log behind it. Closed WAL segments whose entries all sit below the latest snapshot
-  mark are deleted after the next sync, and synced segments are dropped from the page cache.
+  compacts the log behind it. The cut is the replica's applied index, which trails Raft's while
+  applies are held for storage, so compaction keeps up under continuous load and drops only entries
+  that are already durable. A leader that has yet to send some follower those entries waits for up
+  to one more interval, so while a node is down the log holds at most twice as much. Closed WAL
+  segments whose entries all sit below the latest snapshot mark are deleted after the next sync, and
+  synced segments are dropped from the page cache.
 - The replica counts sequenced records and its snapshot carries the count, so market data seqs
   continue across restarts and installed snapshots.
 
@@ -94,7 +98,7 @@ directory, then start it with `--lost-state`.
 | engine | replay of 10M commands built with clang and gcc must produce the same book hash | `replay-gate` |
 | wire | libFuzzer over record, frame and Raft message decoders | `fuzz/` |
 | threads | TSan over the whole suite | `tsan` |
-| real IO | Docker chaos: kill, partition, latency, pause, disk wipe; WAL audit and Porcupine | `chaos/`, nightly |
+| real IO | Docker chaos: kill, partition, latency, pause, disk wipe, each with whole logs and with nodes compacting every 1,000 entries; state audit and Porcupine | `chaos/`, nightly |
 
 ## Replaying a failing seed
 
@@ -105,11 +109,18 @@ tools/buck2 run //tools:sim -- --seeds 4242 --verbose   # one seed with its faul
 tools/buck2 run //tools:sim -- --seeds 1..500            # the per-PR range
 ```
 
-A chaos run keeps its nemesis schedule, client history and every node's data directory:
+A chaos run keeps its nemesis schedule, client history, every node's data directory and a copy of
+each disk it wiped:
 
 ```sh
-FAULTS=kill,partition SEED=7 chaos/run.sh && chaos/check.sh chaos/runs/kill,partition-7
+FAULTS=kill,partition SEED=7 chaos/run.sh && chaos/check.sh chaos/runs/kill,partition-snap0-7
+SNAPSHOT_EVERY=1000 FAULTS=wipe SEED=7 chaos/run.sh && chaos/check.sh chaos/runs/wipe-snap1000-7
 ```
+
+The first form keeps whole logs, which the audit replays from index 1. In the second the nodes
+compact and install snapshots, and the audit checks each snapshot against a replay of the entries
+still present in the WAL files. It refuses a run whose files no longer hold every entry below the
+newest snapshot, since the acks there could not all be checked.
 
 ## Layout
 
