@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Builds HEAD from scratch into OUT: the stripped node, its symbols, its SBOM, its image, and the
 # tools that test them. Two runs on any two machines give the same bytes.
-# usage: tools/release.sh OUT [option for docker buildx create]...
+# usage: tools/release.sh OUT TAG|dev [option for docker buildx create]...
 set -euo pipefail
+[ $# -ge 2 ] || { sed -n 's/^# usage: /usage: /p' "$0" >&2; exit 2; }
+version=$2
 mkdir -p "$1"
 out=$(cd "$1" && pwd)
-shift
+shift 2
 cd "$(dirname "$0")/.."
 refuse() { echo "tools/release.sh: $1" >&2; exit 1; }
 
@@ -13,9 +15,12 @@ refuse() { echo "tools/release.sh: $1" >&2; exit 1; }
 # The build sees only the commit, never the tree; a dirty one would still mean an edited script.
 [ -z "$(git status --porcelain)" ] || refuse "the tree has changes that no commit records"
 commit=$(git rev-parse HEAD)
-version=$(git tag --points-at HEAD --list 'v*')
-[[ "${version:=dev}" =~ ^(dev|v[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-z.]+)?)$ ]] ||
-  refuse "HEAD needs one tag like v1.2.3 or v1.2.3-rc.1, or none, but has: $version"
+if [ "$version" != dev ]; then
+  [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-z.]+)?$ ]] ||
+    refuse "a release is tagged like v1.2.3 or v1.2.3-rc.1, not $version"
+  [ "$(git rev-parse -q --verify "refs/tags/$version^{commit}")" = "$commit" ] ||
+    refuse "$version is not a tag of HEAD"
+fi
 
 # A new builder has nothing to reuse, and its version decides how layers are packed.
 builder=rme-release-$$
