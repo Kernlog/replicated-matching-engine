@@ -935,7 +935,7 @@ TEST(GatewayLimits, AClientThatReadsGetsALargeResultWhileOthersHoldTheLimit) {
   for (int round = 0; round < 5; ++round) {
     // The kernel takes the first result of each, and the gateway keeps the second.
     std::uint64_t held = 0;
-    for (int added = 0; added < 8; ++added) {
+    for (int added = 0; added < 40 && held + kResult <= kUnsent; ++added) {
       held = hoarders.add(2);
     }
     ASSERT_GT(held + kResult, kUnsent);
@@ -944,17 +944,17 @@ TEST(GatewayLimits, AClientThatReadsGetsALargeResultWhileOthersHoldTheLimit) {
   }
 }
 
-// It was there first and is owed as much as any of them, but it is the only one that takes any.
+// It is owed as much as any of them, and for longer than most, but it is the only one that takes
+// any.
 TEST(GatewayLimits, AClientOnASlowLinkOutlastsThoseThatTakeNothing) {
   constexpr std::uint64_t kOrders = 60'000;
-  constexpr std::size_t kUnsent = std::size_t{8} << 20U;
+  constexpr std::size_t kUnsent = std::size_t{16} << 20U;
   const Limited limited(GatewayLimits{.unsent_bytes = kUnsent});
   Wire maker(limited.gateway.port());
   const std::uint64_t session = maker.open_session(1);
   std::uint64_t seq = 0;
   const codec::ClientRecordBytes large = large_result(maker, session, seq, kOrders);
   const std::unique_ptr<Wire> slow = Wire::slow(limited.gateway.port(), 65'536);
-  slow->submit_all(std::vector<codec::ClientRecordBytes>(3, large));
   std::atomic<int> added{0};
   const std::jthread others([&](const std::stop_token& stop) {
     Hoarders hoarders(limited, large);
@@ -963,10 +963,14 @@ TEST(GatewayLimits, AClientOnASlowLinkOutlastsThoseThatTakeNothing) {
       ++added;
     }
   });
+  ASSERT_TRUE(LocalCluster::eventually([&] { return added.load() > 8; }));
   for (int i = 0; i < 3; ++i) {
+    const int before = added.load();
+    slow->submit(large);
     ASSERT_GT(slow->next_ack_in_pieces().events.size(), kOrders);
+    // More of them than fit came after it asked.
+    EXPECT_GT(added.load(), before + 7);
   }
-  EXPECT_GT(added.load(), 5);
 }
 
 // Even if nobody else is left to close.
