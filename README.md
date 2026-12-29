@@ -29,8 +29,11 @@ tools/buck2 run //tools:loadgen -- --rate 20000 --seconds 10 \
 `gateway/client.hpp` is the C++ client: it finds the leader, resends what was lost, and gives back each
 command's fills. `md/subscriber.hpp` follows the market data feed.
 
-**Keep the ports on a private network.** Neither clients nor nodes are authenticated, and nothing is
-encrypted.
+For real use:
+
+- **Keep the ports on a private network.** Neither clients nor nodes are authenticated, and nothing is
+  encrypted.
+- **Give every node a machine and a disk of its own.** On one shared disk, a stall stops all three.
 
 ## Build and test it
 
