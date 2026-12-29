@@ -148,3 +148,10 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Root cause: the kernel reports a failed write once and marks its pages clean. Open synced the files again and took success for proof, though nothing was written
 - Fix: open writes the last segment over itself before syncing it, zeroes past the end included. Earlier segments cannot be affected, since the next one is only created after a successful sync, and neither can the hard state or snapshot, which are renamed into place only after theirs
 - Regression: `DiskStorageCrash.EntriesOfAFailedSyncAreWrittenAgainAfterARestart`, `DiskStorageCrash.TornTailWhoseZeroesFailedToSyncStaysGone`, `StorageThreadDeathTest.AFailedSyncStopsTheProcess`, and `CrashFuzz.NothingActedOnIsEverLost`, which now fails syncs too
+
+## B-023: a second process on a data directory can erase synced entries
+- Found by: review of B-021, whose fix writes the last segment over itself on open
+- Symptom: a second node or an audit opens a directory that a node is using. With the node at 1..5 when the other one reads the last segment, and at 1..9 when it writes that back, the log is 1..5 again
+- Root cause: nothing kept two processes out of one directory, although open repairs files in place and both append to the same segment
+- Fix: open takes an exclusive lock on the directory before reading it, holds it until the storage closes, and refuses if another process has it. The kernel releases it when the owner dies
+- Regression: `DiskStorage.RefusesADirectoryThatIsOpen`, `DiskStorage.AKilledOwnerLeavesItsDirectoryFree`, `AuditTest.ARunningNodesDirectoryIsLeftAlone`

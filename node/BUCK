@@ -13,11 +13,27 @@ rme_cxx_library(
     ],
 )
 
+# Only this file and the final link see the version, so stamping a release recompiles nothing else.
+rme_cxx_library(
+    name = "version",
+    srcs = ["version.cpp"],
+    exported_headers = ["version.hpp"],
+    preprocessor_flags = [
+        '-DRME_VERSION="{}"'.format(read_config("rme", "version", "dev")),
+        '-DRME_COMMIT="{}"'.format(read_config("rme", "commit", "unknown")),
+        '-DRME_TOOLCHAIN="{}"'.format(read_config("rme", "toolchain_id", "none")),
+    ] + select({"DEFAULT": ['-DRME_MODE="release"']} | {
+        "//buck2:mode-" + mode: ['-DRME_MODE="{}"'.format(mode)]
+        for mode in ["lto", "asan", "tsan", "fuzz"]
+    }),
+)
+
 rme_cxx_binary(
     name = "rme_node",
     srcs = ["main.cpp"],
     deps = [
         ":node",
+        ":version",
         "//gateway:gateway",
         "//io:io",
         "//md:publisher",

@@ -57,6 +57,9 @@ on separate 128-byte lines, acquire/release only, batch push and pop.
 - A full segment is synced before the next one is created, and segments are removed from the front
   one at a time, each removal synced, so a crash can only damage the end of the last segment. There
   a record with an all-zero sector is a torn write: the log ends at it and the tail is zeroed.
+- A process holds a lock on its data directory for as long as it is open, so a second node, or an
+  audit, on the same directory is refused before it reads or repairs anything. The kernel drops the
+  lock when the process ends, however it ends.
 - Open syncs every file and directory it recovers from before reading them. A killed process can
   leave writes and renames in the page cache alone, and once Raft has acted on them a later power
   loss must not take them back.
@@ -112,6 +115,7 @@ with mixed versions has only as many voters as run the same one.
 | consensus | deterministic simulator: fake clock, network, disk; swarm fault schedules; invariant checker | `sim/`, 500 seeds plus every bug-log seed per PR, a new block of 100,000 nightly |
 | engine | replay of 10M commands built with clang and gcc must produce the same book hash | `replay-gate` |
 | wire | libFuzzer over record, frame and Raft message decoders | `fuzz/` |
+| real IO tests | every one run hundreds of times, also starved of CPU and of disk | `tools/stress.py`, nightly |
 | threads | TSan over the whole suite | `tsan` |
 | real IO | Docker chaos: kill, partition, latency, pause, disk wipe, each with whole logs and with nodes compacting every 1,000 entries; state audit and Porcupine | `chaos/`, nightly |
 
