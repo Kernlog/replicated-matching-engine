@@ -1,7 +1,10 @@
 #include "gateway/gateway.hpp"
 
 #include <gtest/gtest.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -88,6 +91,8 @@ class Wire {
     asio::error_code ignored;
     socket_.shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
   }
+
+  [[nodiscard]] std::uint16_t port() const { return socket_.local_endpoint().port(); }
 
   Ack next_ack() {
     const auto [type, body] = next_frame();
@@ -828,6 +833,78 @@ TEST(GatewayLimits, BoundsTheRepliesThatAllClientsLeaveUnread) {
   }
   EXPECT_GT(most, kUnsent / 2);
   EXPECT_LE(most, kUnsent + kAckBytes + (kDeaf + 1) * Gateway::kPauseUnsentBytes);
+}
+
+// Past the limit it is the large debts that go. The one that crossed it stays until its next reply.
+TEST(GatewayLimits, KeepsAClientOwedLittleWhileAnotherHoldsTheLimit) {
+  constexpr std::uint64_t kMakers = 10'000;
+  constexpr std::size_t kUnsent = std::size_t{2} << 20U;
+  const Limited limited(GatewayLimits{.unsent_bytes = kUnsent});
+  const Gateway& gateway = limited.gateway;
+  Wire honest(gateway.port());
+  const std::uint64_t session = honest.open_session(1);
+  std::uint64_t seq = 0;
+  while (seq < kMakers) {
+    ++seq;
+    honest.submit(
+        command(session, seq, engine::LimitOrder{OrderId(seq), Side::kSell, Price(100), Qty(1)}));
+    ASSERT_EQ(honest.next_ack().seq, seq);
+  }
+  Wire deaf(gateway.port());
+  const codec::ClientRecordBytes sweep = command(
+      deaf.open_session(2), 1, engine::MarketOrder{OrderId(kMakers + 1), Side::kBuy, Qty(kMakers)});
+  for (int asked = 0; asked < 100 && gateway.unsent_bytes() <= kUnsent; ++asked) {
+    deaf.submit(sweep);
+    ASSERT_TRUE(answers(honest, session, ++seq));
+  }
+  ASSERT_GT(gateway.unsent_bytes(), kUnsent);
+  std::vector<codec::ClientRecordBytes> more;
+  for (int i = 0; i < 500; ++i) {
+    more.push_back(command(session, ++seq, engine::Cancel{OrderId(1)}));
+  }
+  ASSERT_EQ(honest.submit_all(more), more.size());
+  for (std::size_t i = 0; i < more.size(); ++i) {
+    ASSERT_EQ(honest.next_ack().seq, seq - more.size() + i + 1);
+  }
+  EXPECT_GT(gateway.unsent_bytes(), kUnsent);
+  EXPECT_EQ(gateway.clients(), 2U);
+}
+
+// The gateway's end of a client's connection, found among this process's own files.
+int gateway_end(const Gateway& gateway, const Wire& wire) {
+  const auto port = [](int fd, auto name) {
+    sockaddr_in address{};
+    socklen_t size = sizeof address;
+    auto* raw = reinterpret_cast<sockaddr*>(&address);  // NOLINT(*-reinterpret-cast)
+    return name(fd, raw, &size) == 0 && address.sin_family == AF_INET ? ntohs(address.sin_port) : 0;
+  };
+  for (int fd = 0; fd < 4096; ++fd) {
+    if (port(fd, ::getsockname) == gateway.port() && port(fd, ::getpeername) == wire.port()) {
+      return fd;
+    }
+  }
+  return -1;
+}
+
+// An idle client whose host vanishes sends nothing, and making one vanish takes privileges, so this
+// checks what the kernel was asked to do about it.
+TEST(GatewayLimits, AsksTheKernelToProbeIdleClients) {
+  const Limited limited(GatewayLimits{});
+  const Wire idle(limited.gateway.port());
+  ASSERT_TRUE(LocalCluster::eventually([&] { return limited.gateway.clients() == 1; }));
+  const int fd = gateway_end(limited.gateway, idle);
+  ASSERT_GE(fd, 0);
+  const auto option = [&](int level, int name) {
+    int value = -1;
+    socklen_t size = sizeof value;
+    return ::getsockopt(fd, level, name, &value, &size) == 0 ? value : -1;
+  };
+  constexpr int kSeconds = Gateway::kSilentTimeout.count();
+  EXPECT_EQ(option(SOL_SOCKET, SO_KEEPALIVE), 1);
+  EXPECT_EQ(option(IPPROTO_TCP, TCP_USER_TIMEOUT), kSeconds * 1000);
+  // A probe has to go unanswered before the timeout can close the connection.
+  EXPECT_LT(option(IPPROTO_TCP, TCP_KEEPIDLE), kSeconds);
+  EXPECT_LE(option(IPPROTO_TCP, TCP_KEEPIDLE) + 2 * option(IPPROTO_TCP, TCP_KEEPINTVL), kSeconds);
 }
 
 TEST(GatewayLimits, ClosesAConnectionWhoseClientTakesNothing) {
