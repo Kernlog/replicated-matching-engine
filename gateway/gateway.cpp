@@ -266,7 +266,9 @@ void Gateway::on_submit(const std::shared_ptr<Connection>& connection,
 }
 
 void Gateway::drain() {
-  drain_posted_.store(false, std::memory_order_release);
+  // Not a store: the ring could be read before the store is visible, and then a push in between
+  // would find a drain already posted and wait for the next one.
+  drain_posted_.exchange(false, std::memory_order_acq_rel);
   while (std::optional<Ack> ack = acks_.try_pop()) {
     ring_bytes_.fetch_sub(event_bytes(ack->events), std::memory_order_relaxed);
     std::shared_ptr<Connection> connection;
