@@ -56,8 +56,15 @@ void create_directories_durably(const std::filesystem::path& dir) {
   for (; !std::filesystem::exists(at); at = at.parent_path()) {
     missing.push_back(at);
   }
-  // A kill may have come between creating this one and syncing its name.
-  sync_dir(at.parent_path());
+  // A kill may have come between creating this one and syncing its name. A parent we may not read
+  // is one an operator set up, not one that a run of ours was creating directories in.
+  try {
+    sync_dir(at.parent_path());
+  } catch (const std::system_error& error) {
+    if (error.code() != std::errc::permission_denied) {
+      throw;
+    }
+  }
   for (; !missing.empty(); missing.pop_back()) {
     std::filesystem::create_directory(missing.back());
     sync_dir(missing.back().parent_path());

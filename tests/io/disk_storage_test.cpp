@@ -1,6 +1,7 @@
 #include "io/disk_storage.hpp"
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -789,6 +790,25 @@ TEST(DiskStorage, KeepsEveryEntryWhenTheSegmentSizeChanges) {
   }
   DiskStorage disk(dir.path(), {.segment_bytes = 1024});
   EXPECT_EQ(disk.take_recovered().log, run(1, 1, last));
+}
+
+// An operator may let the node use its own directory without letting it list the one above.
+TEST(DiskStorage, OpensUnderAParentItMayNotRead) {
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "root may read every directory";
+  }
+  const TempDir parent;
+  const std::filesystem::path dir = parent.path() / "node";
+  std::filesystem::create_directory(dir);
+  using std::filesystem::perms;
+  std::filesystem::permissions(parent.path(), perms::owner_exec);
+  {
+    DiskStorage disk(dir);
+    disk.append(run(1, 1, 3));
+    disk.sync();
+  }
+  EXPECT_EQ(DiskStorage(dir).take_recovered().log, run(1, 1, 3));
+  std::filesystem::permissions(parent.path(), perms::owner_all);
 }
 
 }  // namespace
