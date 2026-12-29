@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "core/spsc.hpp"
@@ -21,6 +22,7 @@ using consensus::Term;
 StorageWork work(std::uint64_t seq) {
   StorageWork out;
   out.seq = seq;
+  out.state = HardState{.term = Term(1), .vote = std::nullopt};
   out.entries.push_back(Entry{Term(1), Index(seq), EntryType::kCommand,
                               std::vector<std::byte>(48, static_cast<std::byte>(seq))});
   return out;
@@ -67,12 +69,16 @@ TEST(StorageThread, HardStateAndSnapshotArriveInOrder) {
     StorageWork first = work(1);
     first.state = HardState{.term = Term(4), .vote = std::nullopt};
     thread.submit(std::move(first));
-    thread.submit(work(2));
+    StorageWork second = work(2);
+    second.state.reset();
+    thread.submit(std::move(second));
     StorageWork snap;
     snap.seq = 3;
     snap.snapshot = consensus::Snapshot{.index = Index(2), .term = Term(1), .data = {std::byte{1}}};
     thread.submit(std::move(snap));
-    thread.submit(work(3));
+    StorageWork last = work(3);
+    last.state.reset();
+    thread.submit(std::move(last));
   }
   DiskStorage storage(dir.path());
   const Durable durable = storage.take_recovered();
