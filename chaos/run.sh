@@ -14,6 +14,7 @@ mkdir -p "$out"
 # Copying onto a directory left by an earlier run would nest the new data beneath the old.
 rm -rf "$out"/node[123] "$out"/wiped-*
 echo "$SNAPSHOT_EVERY" > "$out/snapshot_every"
+docker build -q -t rme-chaos-tools:local chaos >/dev/null
 docker compose down -v --remove-orphans >/dev/null 2>&1 || true
 # Compose restarts a crashed node, so every death is recorded and must be one the nemesis caused.
 docker events --filter event=die --filter "label=com.docker.compose.project.working_dir=$PWD" \

@@ -16,6 +16,7 @@
 #include "sim/engine_machine.hpp"
 #include "sim/event_queue.hpp"
 #include "sim/network.hpp"
+#include "sim/situations.hpp"
 
 namespace rme::sim {
 
@@ -54,8 +55,9 @@ struct SimConfig {
   std::uint32_t nodes = 3;
   Time tick_interval = Time(10);
   Time duration = Time(100'000);
-  // After duration every fault stops and down nodes restart; a majority must then apply an entry
-  // past anything that existed before the heal within this window.
+  // After duration every fault stops and down nodes restart; within this window a majority must
+  // then apply an entry past anything that existed before the heal, and no node may be stuck short
+  // of it or, when snapshots keep the log short, still recovering from a lost disk.
   Time heal_window = Time(20'000);
   NetworkConfig network;
   FaultConfig faults;
@@ -75,6 +77,7 @@ struct SimStats {
   ClientStats clients;
   Time recovered_after = Time(0);
   NetworkStats network;
+  SituationCounts reached{};
   std::vector<std::string> violations;
 };
 
@@ -91,6 +94,8 @@ class Cluster {
   [[nodiscard]] const EngineMachine& machine(std::size_t i) const { return machines_.at(i); }
   [[nodiscard]] bool up(std::size_t i) const { return up_.at(i); }
   [[nodiscard]] Time now() const noexcept { return queue_.now(); }
+  // The last index any node held when the faults ended.
+  [[nodiscard]] consensus::Index heal_mark() const noexcept { return heal_mark_; }
   [[nodiscard]] const Checker& checker() const noexcept { return checker_; }
 
  private:
@@ -120,12 +125,19 @@ class Cluster {
   void process(std::size_t i);
   void observe(std::size_t i);
   void check_logs();
+  [[nodiscard]] bool voter_holds(std::size_t i, consensus::Index index, consensus::Term term) const;
   void heal();
   [[nodiscard]] bool recovered() const;
+  [[nodiscard]] bool overdue_recovery(const consensus::Raft& node) const;
+  void check_liveness();
   bool step_until(Time end, bool stop_on_recovery);
   void crash(std::size_t i, Crash mode);
   void restart(std::size_t i);
   [[nodiscard]] bool roll(std::uint32_t one_in);
+  void note(Situation situation) noexcept;
+  void step(std::size_t i, const consensus::Message& message);
+  void note_crash(std::size_t i);
+  void note_leader(std::size_t i);
 
   SimConfig config_;
   Rng rng_;
@@ -141,6 +153,10 @@ class Cluster {
   std::vector<bool> up_;
   std::vector<Time> down_until_;
   std::vector<bool> lost_;
+  // What a node held when it lost its disk: its earlier acks stay good for that until it votes.
+  std::vector<Disk> lost_disks_;
+  std::vector<consensus::Index> commits_;
+  std::vector<Time> progressed_at_;
   std::vector<consensus::Role> roles_;
   Checker checker_;
   std::uint64_t events_ = 0;

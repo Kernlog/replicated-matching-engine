@@ -1,5 +1,8 @@
-build
 .git
 .qa
+buck-out
+build
+chaos/runs
 notes
+vcpkg
 vcpkg_installed

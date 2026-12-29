@@ -13,6 +13,8 @@ namespace rme::sim {
 
 namespace {
 
+constexpr Time kStuckAfter(1'000);
+
 std::vector<consensus::NodeId> member_ids(std::uint32_t count) {
   std::vector<consensus::NodeId> ids;
   ids.reserve(count);
@@ -60,6 +62,9 @@ Cluster::Cluster(const SimConfig& config)
       up_(config.nodes, true),
       down_until_(config.nodes),
       lost_(config.nodes, false),
+      lost_disks_(config.nodes, Disk(0)),
+      commits_(config.nodes),
+      progressed_at_(config.nodes),
       roles_(config.nodes, consensus::Role::kFollower),
       checker_(config.nodes) {
   const auto members = member_ids(config.nodes);
@@ -76,6 +81,7 @@ Cluster::Cluster(const SimConfig& config)
                               .max_inflight = config.raft.max_inflight,
                               .pre_vote = config.raft.pre_vote,
                               .check_quorum = config.raft.check_quorum});
+    configs_.back().incarnation = consensus::Incarnation(configs_.back().seed);
     nodes_.emplace_back(configs_.back());
     disks_.emplace_back(rng_.next());
     clock_.start(id, Time(1 + rng_.below(config.tick_interval.value())));
@@ -87,12 +93,11 @@ SimStats Cluster::run() {
   if (checker_.ok() && config_.heal_window > Time(0)) {
     heal();
     const Time healed_at = queue_.now();
-    if (step_until(config_.duration + config_.heal_window, true)) {
+    if (!step_until(config_.duration + config_.heal_window, true) && checker_.ok()) {
+      check_liveness();
+    }
+    if (stats_.violations.empty()) {
       stats_.recovered_after = queue_.now() - healed_at;
-    } else if (checker_.ok()) {
-      stats_.violations.push_back("liveness: no node applied past index " +
-                                  std::to_string(heal_mark_.value()) + " within " +
-                                  std::to_string(config_.heal_window.value()) + " after heal");
     }
   }
   check_logs();
@@ -153,12 +158,44 @@ void Cluster::heal() {
   }
 }
 
-// Commit progress: a majority has applied an entry past anything that existed at the heal. A
-// follower still replaying a long backlog one entry at a time is allowed to lag.
+// Every node has applied an entry past anything that existed at the heal, and votes again.
 bool Cluster::recovered() const {
-  const auto past = std::ranges::count_if(
-      machines_, [&](const EngineMachine& machine) { return machine.applied() > heal_mark_; });
-  return static_cast<std::size_t>(past) * 2 > machines_.size();
+  return std::ranges::all_of(
+             machines_,
+             [&](const EngineMachine& machine) { return machine.applied() > heal_mark_; }) &&
+         !std::ranges::any_of(nodes_,
+                              [&](const consensus::Raft& node) { return overdue_recovery(node); });
+}
+
+// Without snapshots a wiped node replays the whole log first, which can outlast the window.
+bool Cluster::overdue_recovery(const consensus::Raft& node) const {
+  return config_.workload.snapshot_every != 0 && node.recovering();
+}
+
+// A majority must have recovered when the window ends. Any other node may still be replaying a long
+// backlog an entry at a time, but one that has applied nothing for a while is stuck.
+void Cluster::check_liveness() {
+  std::size_t past = 0;
+  for (std::size_t i = 0; i < machines_.size(); ++i) {
+    if (overdue_recovery(nodes_[i])) {
+      stats_.violations.push_back("liveness: node " + std::to_string(i + 1) +
+                                  " is still recovering");
+    }
+    if (machines_[i].applied() > heal_mark_) {
+      ++past;
+    } else if (progressed_at_[i] + kStuckAfter <= queue_.now()) {
+      stats_.violations.push_back("liveness: node " + std::to_string(i + 1) +
+                                  " is stuck at index " +
+                                  std::to_string(machines_[i].applied().value()) + " of " +
+                                  std::to_string(heal_mark_.value()) + " since " +
+                                  std::to_string(progressed_at_[i].value()));
+    }
+  }
+  if (past * 2 <= machines_.size()) {
+    stats_.violations.push_back("liveness: no majority applied past index " +
+                                std::to_string(heal_mark_.value()) + " within " +
+                                std::to_string(config_.heal_window.value()) + " after heal");
+  }
 }
 
 void Cluster::on_tick(const Tick& tick) {
@@ -200,7 +237,7 @@ void Cluster::on_delivery(const consensus::Message& message) {
   trace_.add(message.body.index());
   const std::size_t i = message.to.value() - 1;
   if (up_[i]) {
-    nodes_[i].step(message);
+    step(i, message);
     process(i);
   }
 }
@@ -224,6 +261,7 @@ void Cluster::maybe_compact(std::size_t i) {
   consensus::compact(nodes_[i], disks_[i], machines_[i].snapshot());
   ++stats_.snapshots;
   if (disks_[i].crashed()) {
+    note(Situation::kCrashWhileSavingSnapshot);
     ++stats_.sync_crashes;
     crash(i, Crash::kClean);
   }
@@ -240,7 +278,11 @@ bool Cluster::can_wipe() const {
 
 void Cluster::wipe(std::size_t i) {
   ++stats_.wipes;
-  disks_[i] = Disk(rng_.next());
+  if (nodes_[i].role() == consensus::Role::kLeader) {
+    note(Situation::kLeaderWiped);
+  }
+  checker_.on_wipe(nodes_[i].id());
+  lost_disks_[i] = std::exchange(disks_[i], Disk(rng_.next()));
   lost_[i] = true;
   crash(i, Crash::kClean);
 }
@@ -256,6 +298,9 @@ void Cluster::process(std::size_t i) {
                   &clients_,     nodes_[i].id(), nodes_[i].role() == consensus::Role::kLeader};
   consensus::process_ready(nodes_[i], disks_[i], wire, applier);
   stats_.applied += machines_[i].applied().value() - before;
+  if (machines_[i].applied().value() > before) {
+    progressed_at_[i] = queue_.now();
+  }
   if (disks_[i].crashed()) {
     ++stats_.sync_crashes;
     crash(i, Crash::kClean);
@@ -264,6 +309,10 @@ void Cluster::process(std::size_t i) {
   observe(i);
   if (lost_[i] && !nodes_[i].recovering()) {
     lost_[i] = false;
+    if (network_.partitioned()) {
+      note(Situation::kRecoveredDuringPartition);
+    }
+    checker_.on_recovered(nodes_[i].id(), nodes_[i].commit());
   }
   maybe_compact(i);
 }
@@ -274,10 +323,28 @@ void Cluster::observe(std::size_t i) {
   if (raft.role() == consensus::Role::kLeader) {
     if (roles_[i] != consensus::Role::kLeader) {
       checker_.on_leader(raft.id(), raft.term(), raft.log());
+      note_leader(i);
     }
     checker_.on_leader_commit(raft.term(), raft.commit(), raft.log());
+    if (raft.commit() > commits_[i] && roles_[i] == consensus::Role::kLeader) {
+      std::size_t holders = 0;
+      for (std::size_t n = 0; n < nodes_.size(); ++n) {
+        holders += voter_holds(n, raft.commit(), raft.term()) ? 1U : 0U;
+      }
+      checker_.on_quorum(raft.commit(), holders);
+    }
   }
   roles_[i] = raft.role();
+  commits_[i] = raft.commit();
+}
+
+bool Cluster::voter_holds(std::size_t i, consensus::Index index, consensus::Term term) const {
+  const Disk& disk = lost_[i] ? lost_disks_[i] : disks_[i];
+  if (const auto& snapshot = disk.snapshot(); snapshot && snapshot->index >= index) {
+    return true;
+  }
+  const auto& entries = disk.entries();
+  return index.value() <= entries.size() && entries[index.value() - 1].term == term;
 }
 
 void Cluster::check_logs() {
@@ -292,6 +359,7 @@ void Cluster::check_logs() {
 }
 
 void Cluster::crash(std::size_t i, Crash mode) {
+  note_crash(i);
   ++stats_.crashes;
   up_[i] = false;
   disks_[i].crash(mode);
@@ -311,6 +379,7 @@ void Cluster::restart(std::size_t i) {
   }
   configs_[i].seed = rng_.next();
   configs_[i].lost_state = lost_[i];
+  configs_[i].incarnation = consensus::Incarnation(configs_[i].seed);
   nodes_[i] =
       consensus::Raft(configs_[i], disks_[i].state(), disks_[i].log(), disks_[i].snapshot());
   roles_[i] = consensus::Role::kFollower;
@@ -319,6 +388,63 @@ void Cluster::restart(std::size_t i) {
 
 bool Cluster::roll(std::uint32_t one_in) {
   return one_in != 0 && rng_.chance(1, one_in);
+}
+
+void Cluster::note(Situation situation) noexcept {
+  ++stats_.reached.at(static_cast<std::size_t>(situation));
+}
+
+void Cluster::step(std::size_t i, const consensus::Message& message) {
+  consensus::Raft& node = nodes_[i];
+  const consensus::Index snapshot = node.log().snapshot_index();
+  const auto* append = std::get_if<consensus::AppendRequest>(&message.body);
+  const bool conflicts =
+      append != nullptr && std::ranges::any_of(append->entries, [&](const consensus::Entry& entry) {
+        return entry.index > snapshot && entry.index <= node.log().last_index() &&
+               !node.log().matches(entry.index, entry.term);
+      });
+  node.step(message);
+  if (conflicts && node.log().matches(append->entries.back().index, append->entries.back().term)) {
+    note(Situation::kConflictingEntriesReplaced);
+  }
+  if (node.log().snapshot_index() == snapshot) {
+    return;
+  }
+  if (node.recovering()) {
+    note(Situation::kSnapshotInstalledWhileRecovering);
+  }
+  for (std::size_t j = 0; j < nodes_.size(); ++j) {
+    const consensus::Role role = nodes_[j].role();
+    if (up_[j] && (role == consensus::Role::kCandidate || role == consensus::Role::kPreCandidate)) {
+      note(Situation::kSnapshotInstalledDuringElection);
+      return;
+    }
+  }
+}
+
+void Cluster::note_crash(std::size_t i) {
+  const consensus::Raft& raft = nodes_[i];
+  if (raft.role() == consensus::Role::kLeader && raft.log().last_index() > raft.commit()) {
+    note(Situation::kLeaderCrashedWithUncommittedEntries);
+  }
+  if (raft.recovering()) {
+    note(Situation::kCrashWhileRecovering);
+  }
+  const auto down = 1 + std::ranges::count(up_, false);
+  if (static_cast<std::size_t>(down) * 2 > nodes_.size()) {
+    note(Situation::kMajorityDown);
+  }
+}
+
+void Cluster::note_leader(std::size_t i) {
+  for (std::size_t j = 0; j < nodes_.size(); ++j) {
+    if (j != i && up_[j] && nodes_[j].role() == consensus::Role::kLeader) {
+      note(Situation::kTwoLeadersAtOnce);
+    }
+    if (j != i && lost_[j]) {
+      note(Situation::kLeaderElectedWhileANodeRecovers);
+    }
+  }
 }
 
 }  // namespace rme::sim

@@ -47,7 +47,8 @@ class Cluster {
                                     .max_inflight = options.max_inflight,
                                     .max_uncommitted_entries = options.max_uncommitted,
                                     .pre_vote = options.pre_vote,
-                                    .check_quorum = options.check_quorum});
+                                    .check_quorum = options.check_quorum,
+                                    .incarnation = Incarnation(++incarnations_)});
       nodes_.emplace_back(configs_.back());
     }
   }
@@ -57,6 +58,7 @@ class Cluster {
     const MemoryStorage& disk = storage_.at(id - 1);
     applied_.at(id - 1).restore(disk.snapshot());
     configs_.at(id - 1).seed += 7;
+    configs_.at(id - 1).incarnation = Incarnation(++incarnations_);
     nodes_.at(id - 1) = Raft(configs_.at(id - 1), disk.state(), disk.log(), disk.snapshot());
   }
 
@@ -67,6 +69,7 @@ class Cluster {
     RaftConfig config = configs_.at(id - 1);
     config.lost_state = true;
     config.seed += 13;
+    config.incarnation = Incarnation(++incarnations_);
     nodes_.at(id - 1) = Raft(config);
   }
 
@@ -289,6 +292,7 @@ class Cluster {
   std::size_t entries_sent_ = 0;
   int drop_every_ = 0;
   int sent_ = 0;
+  std::uint64_t incarnations_ = 0;
 };
 
 }  // namespace rme::consensus
