@@ -84,6 +84,7 @@ class LocalCluster {
     config.data_dir = dirs_[id - 1].path();
     config.listen_host = "127.0.0.1";
     config.tick = std::chrono::milliseconds(5);
+    config.publish_hash = true;
     // Half a second without a heartbeat. A busy machine pauses threads for longer than the default
     // 50 ms, and what a test sent to a leader that lost its place is dropped.
     config.raft.election_ticks = 100;
