@@ -104,11 +104,13 @@ void encode_body(Writer& writer, const VoteRequest& body) {
   writer.put(body.last_index.value());
   writer.put(body.last_term.value());
   put_flag(writer, body.pre_vote);
+  writer.put(body.from.value());
 }
 
 void encode_body(Writer& writer, const VoteResponse& body) {
   put_flag(writer, body.granted);
   put_flag(writer, body.pre_vote);
+  writer.put(body.to.value());
 }
 
 void encode_body(Writer& writer, const AppendRequest& body) {
@@ -122,6 +124,7 @@ void encode_body(Writer& writer, const AppendRequest& body) {
     writer.put(static_cast<std::uint8_t>(entry.type));
     writer.put_bytes(entry.data);
   }
+  writer.put(body.to.value());
 }
 
 void encode_body(Writer& writer, const AppendResponse& body) {
@@ -130,21 +133,25 @@ void encode_body(Writer& writer, const AppendResponse& body) {
   writer.put(body.conflict_index.value());
   writer.put(body.conflict_term.value());
   put_flag(writer, body.recovering);
+  writer.put(body.from.value());
+  writer.put(body.asked.value());
 }
 
 void encode_body(Writer& writer, const InstallSnapshot& body) {
   writer.put(body.snapshot.index.value());
   writer.put(body.snapshot.term.value());
   writer.put_bytes(body.snapshot.data);
+  writer.put(body.to.value());
 }
 
 bool decode_body(Reader& reader, VoteRequest& body) {
   return reader.get_strong(body.last_index) && reader.get_strong(body.last_term) &&
-         reader.get_flag(body.pre_vote);
+         reader.get_flag(body.pre_vote) && reader.get_strong(body.from);
 }
 
 bool decode_body(Reader& reader, VoteResponse& body) {
-  return reader.get_flag(body.granted) && reader.get_flag(body.pre_vote);
+  return reader.get_flag(body.granted) && reader.get_flag(body.pre_vote) &&
+         reader.get_strong(body.to);
 }
 
 bool decode_body(Reader& reader, AppendRequest& body) {
@@ -163,18 +170,19 @@ bool decode_body(Reader& reader, AppendRequest& body) {
     }
     entry.type = static_cast<EntryType>(type);
   }
-  return true;
+  return reader.get_strong(body.to);
 }
 
 bool decode_body(Reader& reader, AppendResponse& body) {
   return reader.get_flag(body.success) && reader.get_strong(body.match) &&
          reader.get_strong(body.conflict_index) && reader.get_strong(body.conflict_term) &&
-         reader.get_flag(body.recovering);
+         reader.get_flag(body.recovering) && reader.get_strong(body.from) &&
+         reader.get_strong(body.asked);
 }
 
 bool decode_body(Reader& reader, InstallSnapshot& body) {
   return reader.get_strong(body.snapshot.index) && reader.get_strong(body.snapshot.term) &&
-         reader.get_bytes(body.snapshot.data);
+         reader.get_bytes(body.snapshot.data) && reader.get_strong(body.to);
 }
 
 template <std::size_t I = 0>
@@ -198,6 +206,11 @@ void encode_message(const Message& message, std::vector<std::byte>& out) {
   writer.put(message.term.value());
   writer.put(static_cast<std::uint8_t>(message.body.index()));
   std::visit([&writer](const auto& body) { encode_body(writer, body); }, message.body);
+}
+
+std::optional<NodeId> message_sender(std::span<const std::byte> bytes) {
+  NodeId sender;
+  return Reader(bytes).get_strong(sender) ? std::optional(sender) : std::nullopt;
 }
 
 std::optional<Message> decode_message(std::span<const std::byte> bytes) {

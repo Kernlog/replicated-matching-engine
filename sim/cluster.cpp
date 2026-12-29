@@ -60,6 +60,8 @@ Cluster::Cluster(const SimConfig& config)
       up_(config.nodes, true),
       down_until_(config.nodes),
       lost_(config.nodes, false),
+      lost_disks_(config.nodes, Disk(0)),
+      commits_(config.nodes),
       roles_(config.nodes, consensus::Role::kFollower),
       checker_(config.nodes) {
   const auto members = member_ids(config.nodes);
@@ -76,6 +78,7 @@ Cluster::Cluster(const SimConfig& config)
                               .max_inflight = config.raft.max_inflight,
                               .pre_vote = config.raft.pre_vote,
                               .check_quorum = config.raft.check_quorum});
+    configs_.back().incarnation = consensus::Incarnation(configs_.back().seed);
     nodes_.emplace_back(configs_.back());
     disks_.emplace_back(rng_.next());
     clock_.start(id, Time(1 + rng_.below(config.tick_interval.value())));
@@ -244,7 +247,8 @@ void Cluster::wipe(std::size_t i) {
   if (nodes_[i].role() == consensus::Role::kLeader) {
     note(Situation::kLeaderWiped);
   }
-  disks_[i] = Disk(rng_.next());
+  checker_.on_wipe(nodes_[i].id());
+  lost_disks_[i] = std::exchange(disks_[i], Disk(rng_.next()));
   lost_[i] = true;
   crash(i, Crash::kClean);
 }
@@ -271,6 +275,7 @@ void Cluster::process(std::size_t i) {
     if (network_.partitioned()) {
       note(Situation::kRecoveredDuringPartition);
     }
+    checker_.on_recovered(nodes_[i].id(), nodes_[i].commit());
   }
   maybe_compact(i);
 }
@@ -284,8 +289,25 @@ void Cluster::observe(std::size_t i) {
       note_leader(i);
     }
     checker_.on_leader_commit(raft.term(), raft.commit(), raft.log());
+    if (raft.commit() > commits_[i] && roles_[i] == consensus::Role::kLeader) {
+      std::size_t holders = 0;
+      for (std::size_t n = 0; n < nodes_.size(); ++n) {
+        holders += voter_holds(n, raft.commit(), raft.term()) ? 1U : 0U;
+      }
+      checker_.on_quorum(raft.commit(), holders);
+    }
   }
   roles_[i] = raft.role();
+  commits_[i] = raft.commit();
+}
+
+bool Cluster::voter_holds(std::size_t i, consensus::Index index, consensus::Term term) const {
+  const Disk& disk = lost_[i] ? lost_disks_[i] : disks_[i];
+  if (const auto& snapshot = disk.snapshot(); snapshot && snapshot->index >= index) {
+    return true;
+  }
+  const auto& entries = disk.entries();
+  return index.value() <= entries.size() && entries[index.value() - 1].term == term;
 }
 
 void Cluster::check_logs() {
@@ -320,6 +342,7 @@ void Cluster::restart(std::size_t i) {
   }
   configs_[i].seed = rng_.next();
   configs_[i].lost_state = lost_[i];
+  configs_[i].incarnation = consensus::Incarnation(configs_[i].seed);
   nodes_[i] =
       consensus::Raft(configs_[i], disks_[i].state(), disks_[i].log(), disks_[i].snapshot());
   roles_[i] = consensus::Role::kFollower;

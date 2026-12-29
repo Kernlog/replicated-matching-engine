@@ -23,5 +23,7 @@ rme_cxx_tests(
         ":temp_dir",
         "//io:io",
         "//tests/consensus:cluster",
+        "//third_party:asio",
+        "//third_party:spdlog",
     ],
 )

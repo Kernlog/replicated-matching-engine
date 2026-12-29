@@ -89,7 +89,8 @@ void group_commit(benchmark::State& state) {
 rme::consensus::Message append(std::uint64_t index) {
   return rme::consensus::Message{
       rme::consensus::NodeId(1), rme::consensus::NodeId(2), Term(1),
-      rme::consensus::AppendRequest{Index(index - 1), Term(1), {entry(index)}, Index(0)}};
+      rme::consensus::AppendRequest{
+          Index(index - 1), Term(1), {entry(index)}, Index(0), rme::consensus::Incarnation(0)}};
 }
 
 // Frames from one node to another over loopback, flushed in batches of 64 as a Ready would be.

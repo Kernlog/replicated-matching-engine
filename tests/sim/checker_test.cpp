@@ -161,6 +161,25 @@ TEST(CheckerTest, AckedCommandHeldByAMajorityIsDurable) {
   expect_violation(checker, "durability");
 }
 
+TEST(CheckerTest, RecoveredNodeMissingWhatWasCommittedBeforeItsLoss) {
+  Checker checker(3);
+  checker.on_leader_commit(Term(1), Index(2), log_of({1, 1}));
+  checker.on_wipe(NodeId(3));
+  checker.on_leader_commit(Term(1), Index(3), log_of({1, 1, 1}));
+  checker.on_recovered(NodeId(3), Index(2));
+  EXPECT_TRUE(checker.ok());
+  checker.on_recovered(NodeId(3), Index(1));
+  expect_violation(checker, "recovery");
+}
+
+TEST(CheckerTest, CommitWithoutAMajorityOfHolders) {
+  Checker checker(3);
+  checker.on_quorum(Index(4), 2);
+  EXPECT_TRUE(checker.ok());
+  checker.on_quorum(Index(4), 1);
+  expect_violation(checker, "commit quorum");
+}
+
 TEST(CheckerTest, AckedCommandThatNeverTookEffect) {
   Checker checker(3);
   const RaftLog full = log_of({1});

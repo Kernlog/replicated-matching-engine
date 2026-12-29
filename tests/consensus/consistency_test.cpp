@@ -28,7 +28,7 @@ AppendResponse reject_from(std::initializer_list<std::uint64_t> follower_terms,
   Raft raft(RaftConfig{.id = NodeId(2), .members = {NodeId(1), NodeId(2), NodeId(3)}},
             HardState{Term(9), std::nullopt}, std::move(entries));
   raft.step({NodeId(1), NodeId(2), Term(9),
-             AppendRequest{Index(prev_index), Term(prev_term), {}, Index(0)}});
+             AppendRequest{Index(prev_index), Term(prev_term), {}, Index(0), Incarnation(0)}});
   const Ready ready = raft.ready();
   EXPECT_EQ(ready.messages.size(), 1U);
   return std::get<AppendResponse>(ready.messages.at(0).body);
