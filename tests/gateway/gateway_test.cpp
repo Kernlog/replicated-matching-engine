@@ -2,13 +2,21 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <asio/connect.hpp>
 #include <asio/read.hpp>
 #include <asio/write.hpp>
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
+#include <span>
+#include <system_error>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "io/frame.hpp"
@@ -31,6 +39,48 @@ class Wire {
     std::vector<std::byte> out;
     encode_submit(record, out);
     asio::write(socket_, asio::buffer(out));
+  }
+
+  // Returns how many were sent before the connection ended.
+  std::uint64_t submit_all(std::span<const codec::ClientRecordBytes> records) {
+    std::vector<std::byte> out;
+    for (std::uint64_t sent = 0; sent < records.size();) {
+      const std::size_t count = std::min<std::size_t>(256, records.size() - sent);
+      out.clear();
+      for (const codec::ClientRecordBytes& record : records.subspan(sent, count)) {
+        encode_submit(record, out);
+      }
+      asio::error_code error;
+      asio::write(socket_, asio::buffer(out), error);
+      if (error) {
+        return sent;
+      }
+      sent += count;
+    }
+    return records.size();
+  }
+
+  std::uint64_t open_session(std::uint64_t nonce) {
+    submit(codec::encode_register(nonce));
+    return next_ack().client;
+  }
+
+  void write(std::span<const std::byte> bytes) {
+    asio::write(socket_, asio::buffer(bytes.data(), bytes.size()));
+  }
+
+  // The gateway has read all that was sent before once this returns, committed or not. Only for a
+  // connection that is owed nothing else.
+  void await_snapshot() {
+    std::vector<std::byte> request;
+    io::encode_frame(static_cast<std::uint16_t>(FrameType::kSnapshotRequest), {}, request);
+    write(request);
+    EXPECT_EQ(next_frame().first, static_cast<std::uint16_t>(FrameType::kSnapshot));
+  }
+
+  void hang_up() {
+    asio::error_code ignored;
+    socket_.shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
   }
 
   Ack next_ack() {
@@ -135,13 +185,66 @@ TEST(Gateway, RefusesClientsUntilItsNodeIsStarted) {
 TEST(Gateway, StoppedGatewayDropsAcksInsteadOfBlockingTheCore) {
   Gateway gateway("127.0.0.1", 0);
   const node::Node::OutcomeHandler handler = gateway.outcome_handler();
-  constexpr std::uint64_t kOutcomes = 20'000;
+  constexpr std::uint64_t kOutcomes = 4 * Gateway::kMaxInFlight;
   for (std::uint64_t i = 1; i <= kOutcomes; ++i) {
     handler(i, engine::Outcome{
                    .client = 1, .seq = i, .result = engine::SessionResult::kApplied, .events = {}});
   }
   EXPECT_GT(gateway.dropped_acks(), 0U);
   EXPECT_LT(gateway.dropped_acks(), kOutcomes);
+}
+
+// The ring has room for thousands of acks, and one can hold a fill for every order of the book.
+TEST(Gateway, LargeAcksCannotFillTheRing) {
+  Gateway gateway("127.0.0.1", 0);
+  const node::Node::OutcomeHandler handler = gateway.outcome_handler();
+  constexpr std::uint64_t kLarge = 200;
+  const std::vector<engine::Event> fills(10'000, engine::Fill{});
+  for (std::uint64_t i = 1; i <= kLarge; ++i) {
+    handler(i,
+            engine::Outcome{
+                .client = 1, .seq = i, .result = engine::SessionResult::kApplied, .events = fills});
+  }
+  const std::uint64_t dropped = gateway.dropped_acks();
+  EXPECT_GE(dropped, kLarge - Gateway::kMaxUnsentBytes / (fills.size() * sizeof(engine::Event)));
+  EXPECT_LT(dropped, kLarge);
+  handler(kLarge + 1, engine::Outcome{.client = 2,
+                                      .seq = 1,
+                                      .result = engine::SessionResult::kApplied,
+                                      .events = {engine::Accepted{}}});
+  EXPECT_EQ(gateway.dropped_acks(), dropped);
+}
+
+// Acks refused for want of a slot, in all larger than the ring may get, leave it all its room.
+TEST(Gateway, AcksThatFindTheRingFullTakeNoneOfItsBytes) {
+  Gateway gateway("127.0.0.1", 0);
+  const node::Node::OutcomeHandler handler = gateway.outcome_handler();
+  const engine::Outcome outcome{.client = 1,
+                                .seq = 1,
+                                .result = engine::SessionResult::kApplied,
+                                .events = {engine::Accepted{}}};
+  engine::Outcome large = outcome;
+  large.events.resize(Gateway::kMaxUnsentBytes / sizeof(engine::Event));
+  constexpr std::size_t kRefused = Gateway::kMaxUnsentBytes / sizeof(engine::Event) + 1;
+  for (std::size_t i = 0; i < 2 * Gateway::kMaxInFlight + kRefused; ++i) {
+    handler(1, outcome);
+  }
+  EXPECT_EQ(gateway.dropped_acks(), kRefused);
+  const io::TempDir dir;
+  node::NodeConfig config;
+  config.id = consensus::NodeId(1);
+  config.data_dir = dir.path();
+  config.members = {{.id = config.id, .host = "127.0.0.1", .port = 0}};
+  node::Node node(config);
+  gateway.start(node);
+  EXPECT_TRUE(LocalCluster::eventually(
+      [&] {
+        const std::uint64_t before = gateway.dropped_acks();
+        handler(1, large);
+        return gateway.dropped_acks() == before;
+      },
+      std::chrono::seconds(20)));
+  gateway.stop();
 }
 
 TEST(Gateway, ClosedConnectionsLeaveNoRoutes) {
@@ -210,6 +313,335 @@ TEST(Gateway, ClosingTheOldConnectionKeepsAMovedSessionsRoute) {
   ASSERT_EQ(gateway->routes(), 1U);
   submit(2);
   EXPECT_EQ(wire.next_ack().seq, 2U);
+}
+
+codec::ClientRecordBytes command(std::uint64_t session, std::uint64_t seq,
+                                 const engine::Command& body) {
+  return codec::encode(engine::ClientCommand{.client = session, .seq = seq, .command = body});
+}
+
+// Cancels of an unknown order: each is acked with one event, so every ack has the same size.
+std::vector<codec::ClientRecordBytes> cancels(std::uint64_t session, std::uint64_t count) {
+  std::vector<codec::ClientRecordBytes> records;
+  records.reserve(count);
+  for (std::uint64_t seq = 1; seq <= count; ++seq) {
+    records.push_back(command(session, seq, engine::Cancel{OrderId(1)}));
+  }
+  return records;
+}
+
+std::size_t cancel_ack_size() {
+  std::vector<std::byte> out;
+  encode_ack(Ack{.events = {engine::Rejected{}}}, out);
+  return out.size();
+}
+
+// More acks than both kernel socket buffers hold, so the rest waits in the gateway or is not asked
+// for yet.
+constexpr std::uint64_t kFlood = 150'000;
+
+// Reads acks on its own thread, so that a test can wait for one with a limit. Hang up the wire
+// first.
+class Reader {
+ public:
+  explicit Reader(Wire& wire) : thread_([this, &wire] { run(wire); }) {}
+
+  // How many commands were answered, each counted once.
+  [[nodiscard]] std::size_t answered() {
+    const std::scoped_lock lock(mutex_);
+    return answered_.size();
+  }
+
+ private:
+  void run(Wire& wire) {
+    try {
+      for (;;) {
+        const Ack ack = wire.next_ack();
+        const std::scoped_lock lock(mutex_);
+        answered_.emplace(ack.client, ack.seq);
+      }
+    } catch (const std::system_error&) {
+      return;
+    }
+  }
+
+  std::mutex mutex_;
+  std::set<std::pair<std::uint64_t, std::uint64_t>> answered_;
+  std::jthread thread_;
+};
+
+struct GatewayBacklog : ::testing::Test {
+  GatewayBacklog()
+      : cluster(1, [this](std::uint32_t, node::Node& node, Gateway& started) {
+          gateway = &started;
+          node.on_entry([this](const consensus::Entry& entry, std::uint64_t) {
+            applied.fetch_add(entry.data.size() / codec::kClientRecordSize);
+          });
+          node.before_sync([this] {
+            if (disk_held.load()) {
+              waiting.store(true);
+              disk_held.wait(true);
+              waiting.store(false);
+            }
+          });
+        }) {
+    EXPECT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
+  }
+  void TearDown() override { release_disk(); }
+
+  void release_disk() {
+    disk_held.store(false);
+    disk_held.notify_all();
+  }
+
+  // The gateway has passed on every ack of what was applied before.
+  void await_acks() const { Wire(cluster.client_port(1)).await_snapshot(); }
+
+  // Sells for kHeld market orders of kFills each.
+  void fill_book() const {
+    Wire maker(cluster.client_port(1));
+    const std::uint64_t session = maker.open_session(999'999);
+    std::vector<codec::ClientRecordBytes> orders;
+    for (std::uint64_t seq = 1; seq <= kFills * kHeld; ++seq) {
+      orders.push_back(
+          command(session, seq, engine::LimitOrder{OrderId(seq), Side::kSell, Price(100), Qty(1)}));
+    }
+    Reader reader(maker);
+    EXPECT_EQ(maker.submit_all(orders), orders.size());
+    EXPECT_TRUE(LocalCluster::eventually([&] { return reader.answered() == orders.size(); }));
+    maker.hang_up();
+  }
+
+  static codec::ClientRecordBytes buy(std::uint64_t session, std::uint64_t seq, std::uint64_t id) {
+    return command(session, seq,
+                   engine::MarketOrder{OrderId(1'000'000 + id), Side::kBuy, Qty(kFills)});
+  }
+
+  // What a node with a held disk surely takes in: the ring to its core has 8,192 slots.
+  static constexpr std::uint64_t kHeld = 8000;
+  static constexpr std::uint64_t kFills = 3;
+  const Gateway* gateway = nullptr;
+  std::atomic<std::uint64_t> applied{0};
+  std::atomic<bool> disk_held{false};
+  std::atomic<bool> waiting{false};
+  LocalCluster cluster;
+};
+
+TEST_F(GatewayBacklog, StaysBoundedForAClientThatNeverReads) {
+  auto deaf = std::make_unique<Wire>(cluster.client_port(1));
+  const std::vector<codec::ClientRecordBytes> flood = cancels(deaf->open_session(1), kFlood);
+  std::atomic<bool> all_sent{false};
+  std::jthread sender([&] { all_sent.store(deaf->submit_all(flood) == kFlood); });
+  EXPECT_TRUE(LocalCluster::eventually([&] {
+    return all_sent.load() ||
+           (gateway->paused() == 1 && gateway->unsent_bytes() > Gateway::kPauseUnsentBytes);
+  }));
+  // Acks come in log order, so with the last of these the flood's own are all in.
+  Wire other(cluster.client_port(1));
+  const std::uint64_t session = other.open_session(2);
+  for (std::uint64_t seq = 1; seq <= 100; ++seq) {
+    other.submit(command(session, seq, engine::Cancel{OrderId(1)}));
+    EXPECT_EQ(other.next_ack().result, engine::SessionResult::kApplied);
+  }
+  EXPECT_LE(gateway->unsent_bytes(),
+            Gateway::kPauseUnsentBytes + (Gateway::kMaxInFlight + 1) * cancel_ack_size());
+  deaf->hang_up();
+  sender.join();
+  deaf.reset();
+  EXPECT_TRUE(LocalCluster::eventually([&] { return gateway->unsent_bytes() == 0; }));
+}
+
+TEST_F(GatewayBacklog, LosesNoAckOfASlowClientThatCatchesUp) {
+  Wire slow(cluster.client_port(1));
+  const std::vector<codec::ClientRecordBytes> flood = cancels(slow.open_session(1), kFlood);
+  const std::jthread sender([&] { EXPECT_EQ(slow.submit_all(flood), kFlood); });
+  EXPECT_TRUE(LocalCluster::eventually([&] {
+    return gateway->paused() == 1 && gateway->unsent_bytes() > Gateway::kPauseUnsentBytes;
+  }));
+  std::uint64_t in_order = 0;
+  for (std::uint64_t seq = 1; seq <= kFlood; ++seq) {
+    const Ack ack = slow.next_ack();
+    in_order += ack.seq == seq && ack.result == engine::SessionResult::kApplied ? 1U : 0U;
+  }
+  EXPECT_EQ(in_order, kFlood);
+  EXPECT_EQ(gateway->dropped_acks(), 0U);
+}
+
+// One ack can carry thousands of fills, and resending its command asks for all of them again.
+TEST_F(GatewayBacklog, DisconnectsAClientWhoseFewCommandsOweTooMuch) {
+  constexpr std::uint64_t kMakers = 10'000;
+  constexpr std::uint64_t kResends = 200;
+  Wire maker(cluster.client_port(1));
+  const std::uint64_t makers = maker.open_session(1);
+  for (std::uint64_t seq = 1; seq <= kMakers; ++seq) {
+    maker.submit(
+        command(makers, seq, engine::LimitOrder{OrderId(seq), Side::kSell, Price(100), Qty(1)}));
+    ASSERT_EQ(maker.next_ack().seq, seq);
+  }
+  Wire greedy(cluster.client_port(1));
+  const std::uint64_t session = greedy.open_session(2);
+  const codec::ClientRecordBytes sweep =
+      command(session, 1, engine::MarketOrder{OrderId(kMakers + 1), Side::kBuy, Qty(kMakers)});
+  greedy.submit_all(std::vector<codec::ClientRecordBytes>(kResends, sweep));
+  EXPECT_TRUE(LocalCluster::eventually(
+      [&] { return gateway->routes() == 1 && gateway->unsent_bytes() == 0; }));
+
+  // The acks still owed to the old connection follow the session, but must not cost it the new one.
+  Wire again(cluster.client_port(1));
+  again.submit(sweep);
+  const Ack ack = again.next_ack();
+  EXPECT_EQ(ack.result, engine::SessionResult::kDuplicate);
+  EXPECT_GE(ack.events.size(), kMakers);
+  again.submit(command(session, 2, engine::Cancel{OrderId(1)}));
+  while (again.next_ack().seq != 2) {
+  }
+}
+
+// One command of the second session is in the pipeline when the client reconnects. It sends many
+// commands of the first and then that one, whose late ack comes before the acks of all the others.
+TEST_F(GatewayBacklog, ReconnectLosesNoAckOfAnotherSession) {
+  fill_book();
+  auto old = std::make_unique<Wire>(cluster.client_port(1));
+  const std::uint64_t busy = old->open_session(1);
+  const std::uint64_t other = old->open_session(2);
+  const codec::ClientRecordBytes late = command(other, 1, engine::Cancel{OrderId(1)});
+  disk_held.store(true);
+  old->submit(late);
+  EXPECT_TRUE(LocalCluster::eventually([&] { return waiting.load(); }));
+  old.reset();
+  EXPECT_TRUE(LocalCluster::eventually([&] { return gateway->routes() == 0; }));
+
+  Wire wire(cluster.client_port(1));
+  std::vector<codec::ClientRecordBytes> window;
+  for (std::uint64_t seq = 1; seq < kHeld; ++seq) {
+    window.push_back(buy(busy, seq, seq));
+  }
+  window.push_back(late);
+  EXPECT_EQ(wire.submit_all(window), window.size());
+  wire.await_snapshot();
+  release_disk();
+  Reader reader(wire);
+  EXPECT_TRUE(LocalCluster::eventually([&] { return reader.answered() == window.size(); },
+                                       std::chrono::seconds(20)))
+      << reader.answered() << " of " << window.size() << " answered";
+  EXPECT_EQ(gateway->dropped_acks(), 0U);
+  wire.hang_up();
+}
+
+// Many sessions with one command each, as behind a proxy. Most were answered, but the client has
+// not read that; the rest are in the pipeline when it reconnects and sends all of them again.
+TEST_F(GatewayBacklog, ReconnectLosesNoAckOfManySessions) {
+  constexpr std::uint64_t kSessions = kHeld;
+  constexpr std::uint64_t kAnswered = kSessions - 1000;
+  fill_book();
+  auto old = std::make_unique<Wire>(cluster.client_port(1));
+  std::vector<codec::ClientRecordBytes> window;
+  for (std::uint64_t nonce = 1; nonce <= kSessions; ++nonce) {
+    window.push_back(buy(old->open_session(nonce), 1, nonce));
+  }
+  EXPECT_EQ(old->submit_all(std::span(window).first(kAnswered)), kAnswered);
+  // The maker's registration and orders, then this client's.
+  constexpr std::uint64_t kThrough = 1 + kFills * kHeld + kSessions + kAnswered;
+  EXPECT_TRUE(LocalCluster::eventually([&] { return applied.load() == kThrough; }));
+  disk_held.store(true);
+  EXPECT_EQ(old->submit_all(std::span(window).subspan(kAnswered)), kSessions - kAnswered);
+  EXPECT_TRUE(LocalCluster::eventually([&] { return waiting.load(); }));
+  old.reset();
+  EXPECT_TRUE(LocalCluster::eventually([&] { return gateway->routes() == 0; }));
+
+  Wire wire(cluster.client_port(1));
+  EXPECT_EQ(wire.submit_all(window), kSessions);
+  wire.await_snapshot();
+  release_disk();
+  Reader reader(wire);
+  EXPECT_TRUE(LocalCluster::eventually([&] { return reader.answered() == kSessions; },
+                                       std::chrono::seconds(20)))
+      << reader.answered() << " of " << kSessions << " answered";
+  EXPECT_EQ(gateway->dropped_acks(), 0U);
+  wire.hang_up();
+}
+
+// Other connections take a session over and get the acks this one waits for, until it waits for a
+// full window of them.
+TEST_F(GatewayBacklog, GoesOnAfterLostAcks) {
+  constexpr std::uint64_t kMore = 50'000;
+  Wire wire(cluster.client_port(1));
+  const std::uint64_t taken = wire.open_session(1);
+  const std::uint64_t kept = wire.open_session(2);
+  const std::vector<codec::ClientRecordBytes> lost = cancels(taken, Gateway::kMaxInFlight);
+  std::uint64_t through = 2;
+  for (std::uint64_t from = 0; from < lost.size(); from += kHeld) {
+    const auto part = std::span(lost).subspan(from).first(std::min(kHeld, lost.size() - from));
+    const bool full = from + part.size() == lost.size();
+    disk_held.store(true);
+    EXPECT_EQ(wire.submit_all(part), part.size());
+    if (full) {
+      EXPECT_TRUE(LocalCluster::eventually([&] { return gateway->paused() == 1; }));
+    } else {
+      wire.await_snapshot();
+    }
+    Wire thief(cluster.client_port(1));
+    thief.submit(lost.front());
+    thief.await_snapshot();
+    release_disk();
+    through += part.size() + 1;
+    EXPECT_TRUE(LocalCluster::eventually([&] { return applied.load() == through; }));
+    await_acks();
+  }
+  Reader reader(wire);
+  const std::vector<codec::ClientRecordBytes> more = cancels(kept, kMore);
+  const std::jthread sender([&] { wire.submit_all(more); });
+  EXPECT_TRUE(LocalCluster::eventually([&] { return reader.answered() == kMore; },
+                                       std::chrono::seconds(60)))
+      << reader.answered();
+  wire.hang_up();
+}
+
+TEST_F(GatewayBacklog, GoesOnAfterASnapshot) {
+  Wire wire(cluster.client_port(1));
+  const std::uint64_t session = wire.open_session(1);
+  wire.await_snapshot();
+  Reader reader(wire);
+  wire.submit(command(session, 1, engine::Cancel{OrderId(1)}));
+  EXPECT_TRUE(
+      LocalCluster::eventually([&] { return reader.answered() == 1; }, std::chrono::seconds(20)));
+  wire.hang_up();
+}
+
+// A leader that loses its place never answers what it had taken, and the client has to hear where
+// to go instead.
+TEST(Gateway, UnansweredCommandsDoNotKeepAClientFromItsRedirect) {
+  std::array<const Gateway*, 3> gateways{};
+  node::NodeConfig config;
+  config.raft.max_uncommitted_entries = Gateway::kMaxInFlight + 1;
+  LocalCluster cluster(
+      3, [&](std::uint32_t id, node::Node&, Gateway& started) { gateways.at(id - 1) = &started; },
+      config);
+  ASSERT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
+  const std::uint32_t leader = cluster.leader().value_or(1);
+  const Gateway& gateway = *gateways.at(leader - 1);
+  Wire wire(cluster.client_port(leader));
+  const std::vector<codec::ClientRecordBytes> records =
+      cancels(wire.open_session(1), Gateway::kMaxInFlight);
+  cluster.stop(leader % 3 + 1);
+  cluster.stop((leader + 1) % 3 + 1);
+  wire.submit_all(records);
+  EXPECT_TRUE(LocalCluster::eventually([&] { return gateway.paused() == 1; }));
+  EXPECT_TRUE(LocalCluster::eventually([&] {
+    return cluster.node(leader).status().role != consensus::Role::kLeader && gateway.paused() == 0;
+  }));
+  wire.submit(records.back());
+  EXPECT_EQ(wire.next_frame().first, static_cast<std::uint16_t>(FrameType::kRedirect));
+}
+
+TEST_F(GatewayBacklog, ClosesAConnectionThatAnnouncesAFrameNoClientSends) {
+  Wire wire(cluster.client_port(1));
+  std::vector<std::byte> frame;
+  io::encode_frame(static_cast<std::uint16_t>(FrameType::kSubmit),
+                   std::vector<std::byte>(std::size_t{1} << 20U), frame);
+  frame.resize(4096);
+  wire.write(frame);
+  EXPECT_THROW(wire.next_frame(), std::system_error);
 }
 
 TEST(Protocol, RedirectRoundTripsAndRejectsNonzeroPadding) {

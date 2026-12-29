@@ -162,3 +162,10 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Root cause: nothing kept two processes out of one directory, although open repairs files in place and both append to the same segment
 - Fix: open takes an exclusive lock on the directory before reading it, holds it until the storage closes, and refuses if another process has it. The kernel releases it when the owner dies
 - Regression: `DiskStorage.RefusesADirectoryThatIsOpen`, `DiskStorage.AKilledOwnerLeavesItsDirectoryFree`, `AuditTest.ARunningNodesDirectoryIsLeftAlone`
+
+## B-024: a client that does not read its acks fills the leader's memory
+- Found by: a load client that sent commands without reading; the leader grew from 17 MB to 1.4 GB in 10 seconds
+- Symptom: the leader's memory grows by the size of every ack the client leaves unread, until the node is killed
+- Root cause: the gateway kept reading and submitting a connection's commands whatever its client had yet to take, and queued every ack without a limit. Stopping to read is not enough on its own: commands already in the pipeline still owe their acks, and resending one 64-byte command can owe megabytes again. The ring that carries acks from the core was bounded by their number, not their size, on every node
+- Fix: each connection has a bound of its own. It is not read while more than 256 KB wait for its client or 16,384 of its commands are unanswered, and it is closed past 16 MB; acks that an earlier connection of its sessions is still owed may take up half of that. The core drops an ack that would take the ring past 16 MB, as it does when the ring is full. A connection also gets one snapshot at a time, and is closed for a frame longer than any client sends. Nothing bounds the number of connections, so the total is that many times a connection's share
+- Regression: `GatewayBacklog.*`, `Gateway.LargeAcksCannotFillTheRing`, `Gateway.AcksThatFindTheRingFullTakeNoneOfItsBytes`, `Gateway.UnansweredCommandsDoNotKeepAClientFromItsRedirect`
