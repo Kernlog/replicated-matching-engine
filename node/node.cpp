@@ -19,7 +19,7 @@ constexpr std::size_t kSpinsBeforeSleep = 20'000;
 constexpr auto kIdleSleep = std::chrono::microseconds(50);
 
 // Dropped by an operator (or --lost-state) after the node's disk was lost, and removed only once
-// recovery completes, so a crash partway through recovery cannot skip it.
+// recovery is durable, so a crash partway through recovery cannot skip it.
 std::filesystem::path lost_marker(const NodeConfig& config) {
   return config.data_dir / "LOST_STATE";
 }
@@ -75,6 +75,7 @@ Node::Node(NodeConfig config, OutcomeHandler on_outcome)
   }
   outcomes_.reserve(64);
   if (raft_.recovering()) {
+    recovering_ = true;
     io::write_atomic(lost_marker(config_), {});
     spdlog::warn("node {} lost its durable state; it will not vote until it recovers",
                  config_.id.value());
@@ -86,7 +87,7 @@ Node::~Node() {
 }
 
 void Node::start() {
-  storage_thread_.emplace(storage_, std::function<void()>{}, 1024, config_.storage_cpu);
+  storage_thread_.emplace(storage_, before_sync_, 1024, config_.storage_cpu);
   transport_.start(config_.network_cpu);
   core_ = std::jthread([this](const std::stop_token& stop) {
     io::pin_this_thread(config_.core_cpu);
@@ -238,15 +239,21 @@ void Node::maybe_compact() {
   storage_thread().submit(std::move(work));
 }
 
+// Raft leaves recovery as soon as it has stepped the entries and the vote that complete it, which
+// may still be queued for the disk. A crash before they are durable must find the marker.
 void Node::finish_recovery() {
-  if (recovered_marker_ || raft_.recovering()) {
+  if (!recovering_ || raft_.recovering()) {
     return;
   }
-  recovered_marker_ = true;
-  if (std::filesystem::remove(lost_marker(config_))) {
-    io::sync_dir(config_.data_dir);
-    spdlog::info("node {} recovered and votes again", config_.id.value());
+  const std::uint64_t needed = recovery_seq_.value_or(seq_);
+  recovery_seq_ = needed;
+  if (storage_thread().synced() < needed) {
+    return;
   }
+  std::filesystem::remove(lost_marker(config_));
+  io::sync_dir(config_.data_dir);
+  recovering_ = false;
+  spdlog::info("node {} recovered and votes again", config_.id.value());
 }
 
 bool Node::release() {
@@ -303,7 +310,7 @@ void Node::publish() {
   published_.term.store(raft_.term().value(), std::memory_order_relaxed);
   published_.commit.store(raft_.commit().value(), std::memory_order_relaxed);
   published_.applied.store(replica_.applied_index(), std::memory_order_relaxed);
-  published_.recovering.store(raft_.recovering(), std::memory_order_relaxed);
+  published_.recovering.store(recovering_, std::memory_order_relaxed);
   published_.snapshot_index.store(raft_.log().snapshot_index().value(), std::memory_order_relaxed);
 }
 
