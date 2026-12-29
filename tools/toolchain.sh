@@ -35,10 +35,14 @@ guarded() {
 }
 # The sanitizers bring their own runtimes, and nothing here needs to link for lld to list its inputs.
 linked() {
-  local mode
-  for mode in address,undefined,fuzzer thread; do
-    clean -fuse-ld=lld "-fsanitize=$mode" -Wl,--trace -o /dev/null -x c++ /dev/null 2>/dev/null || true
-  done | sed -n 's/^\(\/[^(]*\).*/\1/p' | grep -v '^/tmp/' | sort -u
+  local mode archive
+  {
+    for mode in address,undefined,fuzzer thread; do
+      clean -fuse-ld=lld "-fsanitize=$mode" -Wl,--trace -o /dev/null -x c++ /dev/null 2>/dev/null || true
+    done
+    # The linker names an archive only once it needs something from it.
+    for archive in libgcc.a libgcc_eh.a libc_nonshared.a; do clean "-print-file-name=$archive"; done
+  } | sed -n 's/^\(\/[^(]*\).*/\1/p' | grep -v '^/tmp/' | sort -u
 }
 # LLVM also loads what its Windows manifest merger, line editor and interpreter need. Nothing we run
 # calls into those, so another version of them must not cost a machine its cache.
