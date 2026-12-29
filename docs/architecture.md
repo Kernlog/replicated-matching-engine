@@ -106,6 +106,7 @@ with mixed versions has only as many voters as run the same one.
 | consensus | deterministic simulator: fake clock, network, disk; swarm fault schedules; invariant checker | `sim/`, 500 seeds plus every bug-log seed per PR, a new block of 100,000 nightly |
 | engine | replay of 10M commands built with clang and gcc must produce the same book hash | `replay-gate` |
 | wire | libFuzzer over record, frame and Raft message decoders | `fuzz/` |
+| real IO tests | every one run hundreds of times, also starved of CPU and of disk | `tools/stress.py`, nightly |
 | threads | TSan over the whole suite | `tsan` |
 | real IO | Docker chaos: kill, partition, latency, pause, disk wipe, each with whole logs and with nodes compacting every 1,000 entries; state audit and Porcupine | `chaos/`, nightly |
 
