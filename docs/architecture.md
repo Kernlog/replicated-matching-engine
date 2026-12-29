@@ -76,9 +76,11 @@ A node that restarts with an empty data directory would otherwise act as a new m
 vote again in a term it already voted in. After replacing a node's disk, start it with
 `--lost-state`, or create an empty `LOST_STATE` file in its data directory before it starts. The
 node then rejoins without voting and without counting toward any commit quorum until it has
-learned every peer's term and caught up to a leader of the current term; it removes the marker
-itself once recovered, so a crash during recovery keeps the protection. Recover one node at a
-time: with two of three nodes recovering, no leader can be elected, and recovery needs one.
+learned every peer's term and caught up to a leader of the current term. It removes the marker
+itself, but only once the term, vote and entries that ended recovery are durable, so a crash at any
+point before that keeps the protection. Recover one node at a time, and wait for the marker to go
+before the next: with two of three nodes recovering, no leader can be elected, and recovery needs
+one.
 
 A node that refuses to open a damaged data directory is brought back the same way: clear the
 directory, then start it with `--lost-state`.

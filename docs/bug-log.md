@@ -86,6 +86,13 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Fix: rolling syncs the full segment before creating the next one
 - Regression: `WalCrash.PowerLossDuringARollKeepsAWholePrefix`
 
+## B-014: the lost-state marker was removed before the recovered state was durable
+- Found by: reading the node's core loop; the simulator runs the synchronous `process_ready`, where a Ready is durable before the next step, so it cannot reach this
+- Symptom: `LOST_STATE` was gone while the term, vote and entries that ended recovery were still queued for the storage thread. A crash in that window restarts the node with neither the marker nor the state, free to vote in terms it already voted in and without entries it helped commit
+- Root cause: the core removed the marker as soon as `Raft::recovering()` turned false, which happens inside `step()`, before the Ready that carries that state is even handed to storage
+- Fix: when Raft leaves recovery the core notes the sequence number of the last storage work handed out, and removes the marker once storage reports it synced; `NodeStatus::recovering` stays true until then
+- Regression: `Node.LostStateMarkerOutlivesTheWritesRecoveryDependsOn` (holds the disk back while recovery completes; without the fix the marker is already gone)
+
 ## B-016: an old snapshot mark clears synced entries on replay
 - Found by: review of the fixes for B-011 to B-013; no crash is needed
 - Symptom: with 1..14 synced and snapshots taken at 1 and then 13, the node reopens at snapshot 13 with an empty log. With more entries after that it refuses to open instead
