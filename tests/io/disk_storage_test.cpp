@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "core/rng.hpp"
+#include "io/fs.hpp"
 #include "tests/consensus/memory_storage.hpp"
 #include "tests/io/crash_points.hpp"
 #include "tests/io/temp_dir.hpp"
@@ -506,6 +507,39 @@ TEST(DiskStorageCrash, AVoteTheNodeActsOnOutlivesALaterPowerLoss) {
     EXPECT_EQ(reopened(opening.back().worst_power_loss(), options).state, vote);
   }
   EXPECT_GT(unsynced_votes, 0U);
+}
+
+// A node rebuilding a lost disk is killed with entries written but not synced. The next open finds
+// them, so recovery can finish without another WAL write and remove the marker that kept the node
+// out of quorums. From then on it counts as holding those entries.
+TEST(DiskStorageCrash, EntriesOutliveTheMarkerOfAFinishedRecovery) {
+  const SkipSyncs skip;
+  const WalOptions options{.segment_bytes = 1024};
+  const TempDir root;
+  std::filesystem::create_directory(root.path() / "data");
+  std::ofstream(root.path() / "data" / "LOST_STATE").flush();
+  const std::vector<Entry> log = run(1, 1, 20);
+  std::size_t unsynced = 0;
+  for (const Disk& point : crash_points(root.path(), Disk::of(root.path()), [&] {
+         DiskStorage disk(root.path() / "data", options);
+         disk.append(log);
+         disk.sync();
+       })) {
+    const TempDir again;
+    point.write_to(again.path());
+    const std::filesystem::path marker = again.path() / "data" / "LOST_STATE";
+    Durable found;
+    const std::vector<Disk> points = crash_points(again.path(), point, [&] {
+      DiskStorage disk(again.path() / "data", options);
+      found = disk.take_recovered();
+      disk.sync();
+      std::filesystem::remove(marker);
+      sync_dir(marker.parent_path());
+    });
+    unsynced += found.log.size() > reopened(point.worst_power_loss(), options).log.size() ? 1U : 0U;
+    EXPECT_EQ(reopened(points.back().worst_power_loss(), options).log, found.log);
+  }
+  EXPECT_GT(unsynced, 0U);
 }
 
 // Kills the very first open at each of its writes. What the next one syncs must outlive a power

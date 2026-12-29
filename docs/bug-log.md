@@ -95,10 +95,10 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 
 ## B-017: a restarted node acts on state that a power loss can still take back
 - Found by: the same review
-- Symptom: a node killed between a write and its sync finds the write again on restart and acts on it. After a power loss it is gone: a vote in term 5 falls back to term 4, so the node can vote twice in term 5, and entries it acknowledged disappear
+- Symptom: a node killed between a write and its sync finds the write again on restart and acts on it. After a power loss it is gone: a vote in term 5 falls back to term 4, so the node can vote twice in term 5, and entries it acknowledged disappear. A node rebuilding a lost disk can finish recovery and drop its `LOST_STATE` marker on such entries, and then lose them with nothing left to keep it out of quorums
 - Root cause: open read the page cache and Raft took what it returned for durable, but nothing had synced it
 - Fix: open syncs the data directory, the WAL directory and every file in them before reading any of it; the first open also makes the new directories themselves durable
-- Regression: `DiskStorageCrash.AVoteTheNodeActsOnOutlivesALaterPowerLoss`, `DiskStorageCrash.TheFirstOpenMakesTheDirectoryItselfDurable`, `CrashFuzz.NothingActedOnIsEverLost`
+- Regression: `DiskStorageCrash.AVoteTheNodeActsOnOutlivesALaterPowerLoss`, `DiskStorageCrash.EntriesOutliveTheMarkerOfAFinishedRecovery`, `DiskStorageCrash.TheFirstOpenMakesTheDirectoryItselfDurable`, `CrashFuzz.NothingActedOnIsEverLost`
 
 ## B-018: open deletes synced entries when it misreads a damaged log
 - Found by: the same review
