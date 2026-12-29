@@ -77,6 +77,15 @@ on separate 128-byte lines, acquire/release only, batch push and pop.
    resends them still has each applied once, but of those applied before the resend only the last
    comes back with its events. The older ones are acked as `kStale`, without them.
 
+The replicated state is bounded too, by rules that depend on the log alone, so every node applies
+them alike. A session is forgotten once 2^20 entries pass without a command from it, or when it is
+the least recently used of more than 524,288. Of the stored results, the least recently used are
+dropped while they hold more than 524,288 events, but their sessions stay: resending such a command
+still does nothing, and is acked as a duplicate without events. So no snapshot is larger than 38 MB,
+and any fits in a frame, whose limit is 64 MB. A client that gets `kUnknownSession` for a command it
+had sent before cannot tell whether that was applied. This takes 524,288 newer sessions, which
+clients that open them as fast as they can manage within seconds.
+
 Rules 1 and 2 live in `ReadyQueue` (`consensus/node.hpp`). The node runs it over its storage thread,
 the simulator over a fake disk whose syncs take time, cover several writes and can be torn.
 
@@ -144,7 +153,12 @@ only that two starts of one node never draw the same number.
 
 The incarnation changed the peer protocol, and nodes speak only one version of it: a node cuts off a
 peer that speaks another and logs an error naming it. Upgrade all nodes together, since a cluster
-with mixed versions has only as many voters as run the same one.
+with mixed versions has only as many voters as run the same one. Its number also changes with what an
+entry does to the state, as it did for the limits on sessions and results. A node refuses to start
+from a snapshot that is past them. One whose state was past them and came back below starts, and may
+then disagree with the others for good, so such a cluster needs the steps in
+[release.md](release.md#upgrading-to-the-limits-on-sessions-and-results). Time alone does not bring a
+state below the limits: a session expires after 2^20 more entries, and an idle cluster writes none.
 
 ## Verification
 

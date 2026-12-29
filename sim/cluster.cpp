@@ -55,7 +55,7 @@ Cluster::Cluster(const SimConfig& config)
       clients_(config.workload.clients, rng_.next()),
       queues_(config.nodes),
       runs_(config.nodes),
-      machines_(config.nodes),
+      machines_(config.nodes, EngineMachine(config.replica)),
       up_(config.nodes, true),
       down_until_(config.nodes),
       lost_(config.nodes, false),
@@ -303,6 +303,8 @@ void Cluster::process(std::size_t i) {
   }
   observe(i);
   const std::uint64_t before = machines_[i].applied().value();
+  const std::uint64_t forgotten = machines_[i].forgotten();
+  const std::uint64_t without_result = machines_[i].without_result();
   Wire wire{&network_, &storage.disk(), &checker_, &raft};
   Applier applier{&machines_[i], &storage.disk(), &checker_,
                   &clients_,     raft.id(),       raft.role() == consensus::Role::kLeader};
@@ -314,6 +316,12 @@ void Cluster::process(std::size_t i) {
   }
   queues_[i].release(raft, storage, wire, applier);
   stats_.applied += machines_[i].applied().value() - before;
+  if (machines_[i].forgotten() != forgotten) {
+    note(Situation::kSessionForgotten);
+  }
+  if (machines_[i].without_result() != without_result) {
+    note(Situation::kResultDropped);
+  }
   if (machines_[i].applied().value() > before) {
     progressed_at_[i] = queue_.now();
   }
@@ -424,7 +432,7 @@ void Cluster::restart(std::size_t i) {
   up_[i] = true;
   storages_[i].restarted();
   queues_[i] = {};
-  machines_[i] = EngineMachine{};
+  machines_[i] = EngineMachine(config_.replica);
   const Disk& disk = storages_[i].disk();
   if (const auto& snapshot = disk.snapshot()) {
     machines_[i].restore(*snapshot);

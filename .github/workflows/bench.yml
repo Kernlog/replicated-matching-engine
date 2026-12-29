@@ -21,6 +21,7 @@ env:
 jobs:
   bench:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       CXX: clang++-18
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
