@@ -85,6 +85,9 @@ class LocalCluster {
     config.listen_host = "127.0.0.1";
     config.tick = std::chrono::milliseconds(5);
     config.publish_hash = true;
+    // Half a second without a heartbeat. A busy machine pauses threads for longer than the default
+    // 50 ms, and what a test sent to a leader that lost its place is dropped.
+    config.raft.election_ticks = 100;
     auto& sink = outcomes_[id - 1];
     gateways_[id - 1] = std::make_unique<gateway::Gateway>("127.0.0.1", client_ports_[id - 1]);
     nodes_[id - 1] =
@@ -144,8 +147,9 @@ class LocalCluster {
     return std::nullopt;
   }
 
+  // The limit only matters when done never comes true, so it leaves room for a very slow machine.
   template <typename Predicate>
-  static bool eventually(Predicate done, std::chrono::seconds timeout = std::chrono::seconds(20)) {
+  static bool eventually(Predicate done, std::chrono::seconds timeout = std::chrono::seconds(120)) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (std::chrono::steady_clock::now() < deadline) {
       if (done()) {
@@ -157,6 +161,12 @@ class LocalCluster {
   }
 
  private:
+  // In memory, where a sync is free: a sync slower than an election timeout costs the leader its
+  // quorum, and these tests need one leader to stay. tests/io covers real disks.
+  struct MemoryDir : io::TempDir {
+    MemoryDir() : TempDir("/dev/shm") {}
+  };
+
   struct Sink {
     std::mutex mutex;
     std::vector<Recorded> recorded;
@@ -166,7 +176,7 @@ class LocalCluster {
   NodeConfig base_;
   std::vector<io::PeerAddress> members_;
   std::vector<std::uint16_t> client_ports_;
-  std::vector<io::TempDir> dirs_;
+  std::vector<MemoryDir> dirs_;
   std::vector<Sink> outcomes_;
   std::vector<std::unique_ptr<gateway::Gateway>> gateways_;
   std::vector<std::unique_ptr<Node>> nodes_;

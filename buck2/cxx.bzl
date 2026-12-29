@@ -32,6 +32,10 @@ NO_SANITIZERS = select({
     "//buck2:mode-tsan": ["prelude//:none"],
 })
 
+# For actions that run what we built: it loads this machine's C and C++ libraries, so a result is only
+# good for the toolchain they came with.
+TOOLCHAIN_ID = attrs.default_only(attrs.string(default = read_config("rme", "toolchain_id", "")))
+
 def rme_cxx_library(name, **kwargs):
     native.cxx_library(name = name, archive_allow_cache_upload = True, **(_COMMON | kwargs))
 
@@ -48,6 +52,7 @@ def _gtest_impl(ctx: AnalysisContext) -> list[Provider]:
         ctx.actions.run(
             ["sh", "-c", '"$1" > "$2" 2>&1 || { cat "$2" >&2; exit 1; }', "--", binary, log.as_output()],
             category = "gtest",
+            env = {"RME_TOOLCHAIN_ID": ctx.attrs._toolchain_id},
             allow_cache_upload = True,
         )
         command = ["cat", log]
@@ -69,6 +74,7 @@ _gtest = rule(
         "binary": attrs.dep(providers = [RunInfo]),
         "deterministic": attrs.bool(),
         "labels": attrs.list(attrs.string()),
+        "_toolchain_id": TOOLCHAIN_ID,
     },
 )
 
