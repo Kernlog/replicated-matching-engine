@@ -13,6 +13,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "core/spsc.hpp"
 #include "gateway/protocol.hpp"
@@ -88,6 +89,7 @@ class Gateway {
  private:
   using Clock = std::chrono::steady_clock;
   struct Connection;
+  struct SnapshotFrame;
   using Routes = std::map<std::uint64_t, std::weak_ptr<Connection>>;
 
   asio::awaitable<void> accept();
@@ -97,6 +99,9 @@ class Gateway {
   template <typename Encode>
   void reply(Connection& connection, Encode encode);
   void on_snapshot_request(const std::shared_ptr<Connection>& connection);
+  void build_snapshot();
+  void send_snapshot(const std::vector<std::weak_ptr<Connection>>& waited,
+                     const FeedSnapshot& snapshot);
   void on_submit(const std::shared_ptr<Connection>& connection, std::span<const std::byte> body);
   void take_session(const std::shared_ptr<Connection>& connection, std::uint64_t session);
   void drain();
@@ -106,6 +111,8 @@ class Gateway {
   }
 
   GatewayLimits limits_;
+  // Before io_, whose connections still count their snapshots out as it is destroyed.
+  std::atomic<std::uint64_t> unsent_bytes_{0};
   asio::io_context io_{1};
   asio::ip::tcp::acceptor acceptor_;
   node::Node* node_ = nullptr;
@@ -118,13 +125,16 @@ class Gateway {
   // for, as on every follower; two sessions sharing a slot cost only a wasted copy.
   static constexpr unsigned kLiveBits = 12;
   std::array<std::atomic<std::uint32_t>, std::size_t{1} << kLiveBits> live_{};
-  std::atomic<std::uint64_t> unsent_bytes_{0};
   std::atomic<std::uint64_t> paused_{0};
   std::atomic<std::uint64_t> clients_{0};
   Clock::time_point next_accept_report_;
   Clock::time_point next_refusal_report_;
   Clock::time_point next_sessions_report_;
   Clock::time_point next_unsent_report_;
+  // One snapshot is built at a time, for all that asked before it was begun.
+  bool building_snapshot_ = false;
+  std::vector<std::weak_ptr<Connection>> want_snapshot_;
+  std::vector<std::weak_ptr<Connection>> taking_snapshot_;
   Routes registering_;
   Routes sessions_;
   std::jthread thread_;

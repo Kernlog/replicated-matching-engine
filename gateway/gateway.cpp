@@ -101,6 +101,23 @@ void drop_routes(Routes& routes, const std::set<std::uint64_t>& keys,
 
 }  // namespace
 
+// Shared by the connections it goes out on, and counted once for as long as any of them needs it.
+struct Gateway::SnapshotFrame {
+  SnapshotFrame(const FeedSnapshot& snapshot, std::atomic<std::uint64_t>& unsent)
+      : unsent_bytes(unsent) {
+    encode_snapshot(snapshot, bytes);
+    unsent_bytes.fetch_add(bytes.size(), std::memory_order_relaxed);
+  }
+  SnapshotFrame(const SnapshotFrame&) = delete;
+  SnapshotFrame& operator=(const SnapshotFrame&) = delete;
+  SnapshotFrame(SnapshotFrame&&) = delete;
+  SnapshotFrame& operator=(SnapshotFrame&&) = delete;
+  ~SnapshotFrame() { unsent_bytes.fetch_sub(bytes.size(), std::memory_order_relaxed); }
+
+  std::vector<std::byte> bytes;
+  std::atomic<std::uint64_t>& unsent_bytes;
+};
+
 struct Gateway::Connection {
   explicit Connection(asio::ip::tcp::socket s)
       : socket(std::move(s)), wake(socket.get_executor()), caught_up(socket.get_executor()) {}
@@ -120,12 +137,20 @@ struct Gateway::Connection {
     in_flight.erase(in_flight.begin(), found + 1);
     return true;
   }
+  void close() {
+    closed = true;
+    asio::error_code ignored;
+    socket.close(ignored);
+    caught_up.cancel();
+  }
 
   asio::ip::tcp::socket socket;
   asio::steady_timer wake;
   asio::steady_timer caught_up;
   std::deque<CommandKey> in_flight;
+  // Until the snapshot is written, so a client has one at a time.
   bool snapshot_requested = false;
+  std::shared_ptr<const SnapshotFrame> snapshot;
   std::vector<std::byte> queued;
   std::vector<std::byte> writing;
   // Keys this connection was routed under; a newer connection may since have taken one over.
@@ -299,10 +324,7 @@ void Gateway::reply(Connection& connection, Encode encode) {
   // Now, not once the connection has wound up: others would be closed for bytes already gone.
   unsent_bytes_.fetch_sub(before, std::memory_order_relaxed);
   connection.queued = std::vector<std::byte>();
-  connection.closed = true;
-  asio::error_code ignored;
-  connection.socket.close(ignored);
-  connection.caught_up.cancel();
+  connection.close();
 }
 
 // Before the session's command goes to the core, so the core finds it live once it has applied it.
@@ -318,17 +340,62 @@ void Gateway::count_routes() noexcept {
 
 void Gateway::on_snapshot_request(const std::shared_ptr<Connection>& connection) {
   connection->snapshot_requested = true;
-  node_->request_snapshot([this, weak = std::weak_ptr(connection)](std::uint64_t applied,
-                                                                   std::uint64_t next_seq,
-                                                                   std::vector<std::byte> image) {
-    FeedSnapshot snapshot{.applied = applied, .next_seq = next_seq, .image = std::move(image)};
-    asio::post(io_, [this, weak, snapshot = std::move(snapshot)] {
-      if (const std::shared_ptr<Connection> alive = weak.lock(); alive && !alive->closed) {
-        alive->snapshot_requested = false;
-        reply(*alive, [&](std::vector<std::byte>& out) { encode_snapshot(snapshot, out); });
-      }
-    });
+  want_snapshot_.push_back(connection);
+  if (!building_snapshot_) {
+    build_snapshot();
+  }
+}
+
+// For those that want one now. Whoever asks later waits for the next: a subscriber asks because it
+// missed messages, and a snapshot from before those would leave it with the same hole.
+void Gateway::build_snapshot() {
+  std::erase_if(want_snapshot_, [](const std::weak_ptr<Connection>& wants) {
+    const std::shared_ptr<Connection> connection = wants.lock();
+    return !connection || connection->closed;
   });
+  building_snapshot_ = !want_snapshot_.empty();
+  if (!building_snapshot_) {
+    return;
+  }
+  node_->request_snapshot(
+      [this, waited = std::exchange(want_snapshot_, {})](
+          std::uint64_t applied, std::uint64_t next_seq, std::vector<std::byte> image) mutable {
+        asio::post(io_, [this, waited = std::move(waited),
+                         snapshot = FeedSnapshot{
+                             .applied = applied, .next_seq = next_seq, .image = std::move(image)}] {
+          send_snapshot(waited, snapshot);
+          build_snapshot();
+        });
+      });
+}
+
+void Gateway::send_snapshot(const std::vector<std::weak_ptr<Connection>>& waited,
+                            const FeedSnapshot& snapshot) {
+  const auto frame = std::make_shared<const SnapshotFrame>(snapshot, unsent_bytes_);
+  // Each earlier snapshot is kept by the clients that have yet to take all of it.
+  const bool full = unsent_bytes_.load(std::memory_order_relaxed) > limits_.unsent_bytes;
+  std::erase_if(taking_snapshot_, [&](const std::weak_ptr<Connection>& taking) {
+    const std::shared_ptr<Connection> connection = taking.lock();
+    if (!connection || !connection->snapshot) {
+      return true;
+    }
+    if (full && !connection->closed) {
+      if (due(next_unsent_report_)) {
+        spdlog::warn("closed a client that had not taken all of an earlier snapshot; all have {}",
+                     unsent_bytes_.load(std::memory_order_relaxed));
+      }
+      connection->close();
+    }
+    return full;
+  });
+  for (const std::weak_ptr<Connection>& waiting : waited) {
+    if (const std::shared_ptr<Connection> connection = waiting.lock();
+        connection && !connection->closed) {
+      connection->snapshot = frame;
+      connection->wake.cancel();
+      taking_snapshot_.push_back(waiting);
+    }
+  }
 }
 
 void Gateway::on_submit(const std::shared_ptr<Connection>& connection,
@@ -401,14 +468,22 @@ void Gateway::drain() {
 
 asio::awaitable<void> Gateway::write_loop(std::shared_ptr<Connection> connection) {
   while (!connection->closed) {
-    if (connection->queued.empty()) {
+    const bool acks = !connection->queued.empty();
+    if (!acks && !connection->snapshot) {
       connection->wake.expires_at(asio::steady_timer::time_point::max());
       co_await connection->wake.async_wait(kNoThrow);
       continue;
     }
-    std::swap(connection->queued, connection->writing);
-    auto [error, written] =
-        co_await asio::async_write(connection->socket, asio::buffer(connection->writing), kNoThrow);
+    if (acks) {
+      std::swap(connection->queued, connection->writing);
+    }
+    const asio::const_buffer bytes =
+        asio::buffer(acks ? connection->writing : connection->snapshot->bytes);
+    auto [error, written] = co_await asio::async_write(connection->socket, bytes, kNoThrow);
+    if (!acks) {
+      connection->snapshot.reset();
+      connection->snapshot_requested = false;
+    }
     unsent_bytes_.fetch_sub(connection->writing.size(), std::memory_order_relaxed);
     connection->writing.clear();
     if (connection->writing.capacity() > kPauseUnsentBytes) {
