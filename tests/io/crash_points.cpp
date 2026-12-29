@@ -7,6 +7,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <fstream>
 #include <set>
@@ -19,9 +21,11 @@ namespace rme::io {
 namespace {
 
 constexpr std::size_t kSector = 512;
-constexpr off_t kPage = 4096;
+constexpr std::size_t kPage = 4096;
 
 thread_local bool skip_syncs = false;  // NOLINT(*-avoid-non-const-global-variables)
+// File syncs left until one fails; 0 once it has, negative when none is to fail.
+std::atomic<int> syncs_to_failure{-1};  // NOLINT(*-avoid-non-const-global-variables)
 
 ino_t inode_of(const std::filesystem::path& path) {
   struct stat info {};
@@ -38,6 +42,12 @@ F* libc(const char* name) {
 }
 
 }  // namespace
+
+struct Write {
+  ino_t inode = 0;
+  std::size_t from = 0;
+  std::size_t to = 0;
+};
 
 class Recorder {
  public:
@@ -56,7 +66,7 @@ class Recorder {
 
   // Only written files change content in place, so the others are read when they first appear or
   // when reopening one cut it short.
-  void look(ino_t written) {
+  void look(const Write& written) {
     std::map<std::string, Disk::Names> now{{"", {}}};
     std::map<ino_t, int> live;
     bool changed = false;
@@ -71,10 +81,14 @@ class Recorder {
         id = known == ids_.end() ? next_id_++ : known->second;
         live[inode] = id;
         const auto file = disk_.files_.find(id);
-        if (file == disk_.files_.end() || inode == written ||
+        const bool rewritten = inode == written.inode;
+        if (file == disk_.files_.end() || rewritten ||
             file->second.now->size() != item.file_size()) {
           read(id, item.path());
           changed = true;
+        }
+        if (rewritten) {
+          touch(disk_.files_.at(id), written.from, written.to);
         }
       }
       now[relative.parent_path().string()][relative.filename().string()] = id;
@@ -106,9 +120,28 @@ class Recorder {
       }
     } else if (const auto found = ids_.find(inode_of(path)); found != ids_.end()) {
       Disk::File& file = disk_.files_.at(found->second);
-      file.synced = file.now;
+      std::vector<std::byte> bytes = *file.synced;
+      bytes.resize(file.now->size());
+      for (const std::size_t page : file.dirty) {
+        const std::size_t from = page * kPage;
+        if (from < bytes.size()) {
+          std::copy_n(file.now->begin() + static_cast<std::ptrdiff_t>(from),
+                      std::min<std::size_t>(kPage, bytes.size() - from),
+                      bytes.begin() + static_cast<std::ptrdiff_t>(from));
+        }
+      }
+      file.synced = std::make_shared<const std::vector<std::byte>>(std::move(bytes));
+      file.dirty.clear();
     }
     points_.push_back(disk_);
+  }
+
+  void sync_failed(int fd) {
+    struct stat info {};
+    if (::fstat(fd, &info) == 0 && ids_.contains(info.st_ino)) {
+      disk_.files_.at(ids_.at(info.st_ino)).dirty.clear();
+      points_.push_back(disk_);
+    }
   }
 
   [[nodiscard]] std::vector<Disk> take() { return std::move(points_); }
@@ -116,9 +149,17 @@ class Recorder {
  private:
   void read(int id, const std::filesystem::path& path) {
     Disk::File& file = disk_.files_[id];
+    const std::size_t old_size = file.now ? file.now->size() : 0;
     file.now = std::make_shared<const std::vector<std::byte>>(read_file(path));
     if (!file.synced) {
       file.synced = std::make_shared<const std::vector<std::byte>>();
+    }
+    touch(file, old_size, file.now->size());
+  }
+
+  static void touch(Disk::File& file, std::size_t from, std::size_t to) {
+    for (std::size_t page = from / kPage; page * kPage < to; ++page) {
+      file.dirty.insert(page);
     }
   }
 
@@ -142,15 +183,37 @@ void recording(F use) {
   }
 }
 
-void look(int written = -1) {
-  recording([written](Recorder& active) {
+void look() {
+  recording([](Recorder& active) { active.look({}); });
+}
+
+void look(int fd, off_t offset, ssize_t length) {
+  recording([&](Recorder& active) {
     struct stat info {};
-    active.look(written >= 0 && ::fstat(written, &info) == 0 ? info.st_ino : 0);
+    const auto from = static_cast<std::size_t>(offset);
+    if (::fstat(fd, &info) == 0 && length > 0) {
+      active.look(
+          {.inode = info.st_ino, .from = from, .to = from + static_cast<std::size_t>(length)});
+    }
   });
+}
+
+bool fails(int fd) {
+  struct stat info {};
+  if (syncs_to_failure <= 0 || ::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
+    return false;
+  }
+  --syncs_to_failure;
+  return syncs_to_failure == 0;
 }
 
 int sync_with(int fd, const char* name) {
   look();
+  if (fails(fd)) {
+    recording([fd](Recorder& active) { active.sync_failed(fd); });
+    errno = EIO;
+    return -1;
+  }
   const int result = skip_syncs ? 0 : libc<int(int)>(name)(fd);
   recording([fd](Recorder& active) { active.synced(fd); });
   return result;
@@ -166,10 +229,11 @@ Disk Disk::empty() {
 
 Disk Disk::of(const std::filesystem::path& root) {
   Recorder active(root, empty());
-  active.look(0);
+  active.look({});
   Disk disk = active.take().back();
   for (auto& [id, file] : disk.files_) {
     file.synced = file.now;
+    file.dirty.clear();
   }
   for (auto& [dir, states] : disk.names_) {
     states = {states.back()};
@@ -255,7 +319,7 @@ Disk Disk::lose(Rng* rng) const {
         dirs.insert(join(dir, name));
       } else {
         const Bytes& bytes = left.at(found->second);
-        out.files_[next_id] = {.now = bytes, .synced = bytes};
+        out.files_[next_id] = {.now = bytes, .synced = bytes, .dirty = {}};
         kept[name] = next_id++;
       }
     }
@@ -272,6 +336,18 @@ std::vector<Disk> crash_points(const std::filesystem::path& root, const Disk& st
   look();
   recorder = nullptr;
   return active.take();
+}
+
+FailSync::FailSync(int nth) {
+  syncs_to_failure = nth;
+}
+
+FailSync::~FailSync() {
+  syncs_to_failure = -1;
+}
+
+bool FailSync::failed() {
+  return syncs_to_failure == 0;
 }
 
 SkipSyncs::SkipSyncs() {
@@ -295,7 +371,7 @@ ssize_t pwritev(int fd, const iovec* iov, int count, off_t offset) {
     return real(fd, iov, count, offset);
   }
   std::vector<iovec> part;
-  auto room = static_cast<std::size_t>(rme::io::kPage - offset % rme::io::kPage);
+  auto room = rme::io::kPage - static_cast<std::size_t>(offset) % rme::io::kPage;
   for (int i = 0; i < count && room != 0; ++i) {
     iovec piece = iov[i];  // NOLINT(*-pointer-arithmetic)
     piece.iov_len = std::min(piece.iov_len, room);
@@ -304,14 +380,14 @@ ssize_t pwritev(int fd, const iovec* iov, int count, off_t offset) {
   }
   rme::io::look();
   const ssize_t written = real(fd, part.data(), static_cast<int>(part.size()), offset);
-  rme::io::look(fd);
+  rme::io::look(fd, offset, written);
   return written;
 }
 
 int posix_fallocate(int fd, off_t offset, off_t length) {
   rme::io::look();
   const int error = rme::io::libc<decltype(posix_fallocate)>("posix_fallocate")(fd, offset, length);
-  rme::io::look(fd);
+  rme::io::look();
   return error;
 }
 

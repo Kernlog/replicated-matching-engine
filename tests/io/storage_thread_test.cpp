@@ -4,9 +4,12 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <iostream>
 #include <vector>
 
 #include "core/spsc.hpp"
+#include "tests/io/crash_points.hpp"
 #include "tests/io/temp_dir.hpp"
 
 namespace rme::io {
@@ -81,6 +84,26 @@ TEST(StorageThread, HardStateAndSnapshotArriveInOrder) {
   EXPECT_EQ(durable.snapshot.value_or(consensus::Snapshot{}).index, Index(2));
   ASSERT_EQ(durable.log.size(), 1U);
   EXPECT_EQ(durable.log.front().index, Index(3));
+}
+
+// Publishing the work would let the node acknowledge it, and trying again would succeed without
+// writing anything, so the process ends.
+TEST(StorageThreadDeathTest, AFailedSyncStopsTheProcess) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  const TempDir dir;
+  EXPECT_DEATH(
+      {
+        DiskStorage storage(dir.path());
+        const FailSync bad_disk(1);
+        StorageThread thread(storage);
+        thread.submit(work(1));
+        while (thread.synced() == 0) {
+          cpu_relax();
+        }
+        std::cerr << "published";
+        std::abort();
+      },
+      "fdatasync: Input/output error");
 }
 
 }  // namespace

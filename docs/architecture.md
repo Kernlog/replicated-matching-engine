@@ -60,6 +60,9 @@ on separate 128-byte lines, acquire/release only, batch push and pop.
 - Open syncs every file and directory it recovers from before reading them. A killed process can
   leave writes and renames in the page cache alone, and once Raft has acted on them a later power
   loss must not take them back.
+- A failed fsync ends the process before anything that depends on it is published. The kernel then
+  keeps the lost pages as if they were written, and syncs them without an error from then on, so
+  open also writes the last segment over itself. Earlier ones were synced before the next existed.
 - Anything a crash cannot explain (a missing segment, damage before the last segment, any other CRC
   failure, entries that follow a snapshot the WAL does not mark) makes open refuse, since going on
   could drop synced entries. A zeroed sector in the last segment cannot be told from a torn write.

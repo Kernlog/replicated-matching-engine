@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,9 @@ class Disk {
   struct File {
     Bytes now;
     Bytes synced;
+    // Pages the next fsync writes. A failed one leaves them clean though they never reached the
+    // disk, so only writing them again does.
+    std::set<std::size_t> dirty;
   };
   // A directory's children by name, each a file's id or kDirectory.
   using Names = std::map<std::string, int>;
@@ -55,6 +59,19 @@ class Disk {
 // calls in the test binary. Writes stop at page boundaries, as a kill can stop them.
 [[nodiscard]] std::vector<Disk> crash_points(const std::filesystem::path& root, const Disk& start,
                                              const std::function<void()>& action);
+
+// Fails the nth file sync from here on, in any thread, as a disk that cannot write would.
+class FailSync {
+ public:
+  explicit FailSync(int nth);
+  FailSync(const FailSync&) = delete;
+  FailSync& operator=(const FailSync&) = delete;
+  FailSync(FailSync&&) = delete;
+  FailSync& operator=(FailSync&&) = delete;
+  ~FailSync();
+
+  [[nodiscard]] static bool failed();
+};
 
 // Until it goes out of scope this thread's syncs do not reach the disk: these tests decide
 // themselves what a crash keeps, and thousands of real syncs would take minutes on a slow disk.
