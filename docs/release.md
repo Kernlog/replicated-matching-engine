@@ -92,9 +92,9 @@ can take over depends on what changed since, so look before deploying, not after
 | what nodes send each other | **not node by node**: the versions refuse each other. Stop every node, then start all of them on the old image |
 | the WAL, snapshot or hard state | **not possible**: the old version cannot read the data, nor a snapshot a newer leader sends it. Fix forward |
 
-The first release after [#135](https://github.com/Kernlog/replicated-matching-engine/pull/135) is in
-the second row, for the upgrade as well as the rollback: it changes the peer frame type, so all nodes
-have to switch together.
+[#135](https://github.com/Kernlog/replicated-matching-engine/pull/135) is in the second row, for the
+upgrade as well as the rollback: it changed the peer frame type, so all nodes have to move across it
+together.
 
 ## What is guaranteed
 
