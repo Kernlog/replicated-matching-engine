@@ -99,7 +99,9 @@ void Transport::flush() {
 }
 
 void Transport::drain() {
-  drain_posted_.store(false, std::memory_order_release);
+  // Not a store: the ring could be read before the store is visible, and then a push in between
+  // would find a drain already posted and wait for the next one.
+  drain_posted_.exchange(false, std::memory_order_acq_rel);
   while (std::optional<consensus::Message> message = outbox_.try_pop()) {
     const auto found = peers_.find(message->to);
     if (found == peers_.end() || !found->second->connected ||
