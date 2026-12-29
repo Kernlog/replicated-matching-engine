@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "io/frame.hpp"
+#include "io/raft_codec.hpp"
 #include "testing/command_stream.hpp"
 #include "tests/node/cluster.hpp"
 
@@ -991,6 +992,70 @@ TEST(GatewayLimits, LeavesFilesForTheNode) {
   EXPECT_TRUE(LocalCluster::eventually([&] { return limited.gateway.clients() == 64; }));
   Wire refused(limited.gateway.port());
   EXPECT_THROW(refused.next_frame(), std::system_error);
+}
+
+// Encoding a frame that is too long ends the process. The state is built from commands, so that one
+// which grows in a new way shows here too.
+TEST(Protocol, TheLargestStateFitsAFrame) {
+  constexpr engine::ReplicaConfig kConfig;
+  constexpr std::uint64_t kOrders = kConfig.book.max_orders;
+  engine::Replica replica;
+  std::uint64_t opened = 0;
+  std::vector<std::byte> entry;
+  const auto apply = [&] {
+    replica.apply(replica.applied_index() + 1, entry,
+                  [&](const engine::LentOutcome& outcome) { opened = outcome.client; });
+    entry.clear();
+  };
+  const auto add = [&](const codec::ClientRecordBytes& record) {
+    entry.insert(entry.end(), record.begin(), record.end());
+    if (entry.size() >= 1000 * codec::kClientRecordSize) {
+      apply();
+    }
+  };
+  const auto open_session = [&] {
+    apply();
+    add(codec::encode_register());
+    apply();
+    return opened;
+  };
+  for (std::uint64_t i = 0; i < kConfig.max_sessions; ++i) {
+    add(codec::encode_register());
+  }
+  const std::uint64_t maker = open_session();
+  std::uint64_t seq = 0;
+  std::uint64_t order = 0;
+  const auto rest = [&](std::uint64_t orders) {
+    for (std::uint64_t i = 0; i < orders; ++i) {
+      add(command(maker, ++seq,
+                  engine::LimitOrder{OrderId(++order), Side::kSell, Price(100), Qty(1)}));
+    }
+  };
+  // The maker's result is one event, and a sweep's one for each order and one more.
+  for (std::uint64_t left = kConfig.max_result_events - 1; left > 1;) {
+    const std::uint64_t swept = std::min(kOrders, left - 1);
+    rest(swept);
+    add(command(
+        open_session(), 1,
+        engine::MarketOrder{OrderId(++order), Side::kBuy, Qty(static_cast<std::int64_t>(swept))}));
+    left -= swept + 1;
+  }
+  rest(kOrders);
+  apply();
+
+  const std::vector<std::byte> image = replica.snapshot();
+  EXPECT_EQ(image.size(), engine::max_snapshot_bytes(kConfig));
+  EXPECT_TRUE(engine::Replica::restore(image).has_value());
+  std::vector<std::byte> feed;
+  encode_snapshot({.applied = replica.applied_index(), .next_seq = 1, .image = image}, feed);
+  std::vector<std::byte> body;
+  io::encode_message({consensus::NodeId(1), consensus::NodeId(2), consensus::Term(1),
+                      consensus::InstallSnapshot{
+                          {consensus::Index(replica.applied_index()), consensus::Term(1), image},
+                          consensus::Incarnation(0)}},
+                     body);
+  std::vector<std::byte> peers;
+  io::encode_frame(io::kRaftFrame, body, peers);
 }
 
 TEST(Protocol, RedirectRoundTripsAndRejectsNonzeroPadding) {

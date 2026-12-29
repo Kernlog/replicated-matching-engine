@@ -213,7 +213,7 @@ TEST(Transport, PeerOnAnOlderVersionIsRefusedAndNamedOnce) {
   receiver.stop();
   EXPECT_TRUE(inbox.take().empty());
   const std::string text = log.text();
-  EXPECT_NE(text.find("[error] node 2 refuses node 1: it sent Raft frame type 1, not 2"),
+  EXPECT_NE(text.find("[error] node 2 refuses node 1: it sent Raft frame type 1, not 3"),
             std::string::npos)
       << text;
   EXPECT_EQ(std::ranges::count(text, '\n'), 1) << text;

@@ -79,6 +79,12 @@ SimConfig swarm(std::uint64_t seed) {
   if (size.chance(1, 4) && config.workload.snapshot_every != 0) {
     config.workload.snapshot_every_bytes = 1024 + size.below(32'768);
   }
+  // Likewise. Fewer sessions than clients, or fewer results, so that some are lost all the time.
+  Rng limits(seed ^ 0x13CA13CA13CA13CAULL);
+  if (limits.chance(1, 4)) {
+    config.replica.max_sessions = 1 + limits.below(24);
+    config.replica.max_result_events = 1 + limits.below(24);
+  }
   return config;
 }
 
@@ -107,6 +113,8 @@ std::string describe(const SimConfig& config) {
          " election=" + std::to_string(config.raft.election_ticks) +
          " per_append=" + std::to_string(config.raft.max_entries_per_append) +
          " inflight=" + std::to_string(config.raft.max_inflight) +
+         " sessions=" + std::to_string(config.replica.max_sessions) +
+         " results=" + std::to_string(config.replica.max_result_events) +
          " prevote=" + (config.raft.pre_vote ? "on" : "off") +
          " checkquorum=" + (config.raft.check_quorum ? "on" : "off");
 }

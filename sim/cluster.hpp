@@ -80,6 +80,7 @@ struct SimConfig {
   StorageConfig storage;
   WorkloadConfig workload;
   RaftKnobs raft;
+  engine::ReplicaConfig replica = EngineMachine::replica_config();
 };
 
 struct SimStats {

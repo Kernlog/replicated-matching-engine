@@ -62,7 +62,16 @@ class LentOutcome {
 struct ReplicaConfig {
   BookConfig book;
   std::uint64_t session_ttl_entries = 1U << 20U;
+  // One entry can open a thousand sessions and one command leave 65,000 events, so the TTL alone
+  // bounds neither. Past these limits the least recently used go first: a session is forgotten, a
+  // stored result only dropped, which leaves its session's commands applied once.
+  // Every replica has to use the same limits, and a snapshot at them has to fit a frame.
+  std::uint64_t max_sessions = 1U << 19U;
+  std::uint64_t max_result_events = 1U << 20U;
 };
+
+// The largest Replica::snapshot() with this config.
+[[nodiscard]] std::uint64_t max_snapshot_bytes(const ReplicaConfig& config);
 
 struct Session {
   std::uint64_t last_seq = 0;
@@ -97,6 +106,8 @@ class Replica {
   Replica(ReplicaConfig config, OrderBook book);
 
   void expire(std::uint64_t log_index);
+  void forget_oldest();
+  void drop_results();
   void touch(std::uint64_t id, Session& session, std::uint64_t log_index);
   [[nodiscard]] std::uint64_t open_session(std::uint64_t log_index, std::uint64_t position);
   void execute(std::uint64_t log_index, const ClientCommand& command, const Sink& sink);
@@ -104,7 +115,11 @@ class Replica {
   ReplicaConfig config_;
   OrderBook book_;
   std::map<std::uint64_t, Session> sessions_;
-  std::set<std::pair<std::uint64_t, std::uint64_t>> by_last_index_;
+  using Used = std::pair<std::uint64_t, std::uint64_t>;
+  std::set<Used> by_last_index_;
+  std::uint64_t result_events_ = 0;
+  // No session up to here has a result left.
+  Used dropped_;
   std::uint64_t applied_index_ = 0;
   std::uint64_t sequenced_ = 0;
 };
