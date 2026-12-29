@@ -21,7 +21,7 @@ and signed. `.github/workflows/release.yml` does all of it except publishing.
 2. Tag a commit that is on `main`, as `v1.2.3` or `v1.2.3-rc.1`, and push the tag.
 3. The workflow builds on two machines and stops unless every byte matches. It then runs all tests in
    `lto`, replays 10M commands against a gcc build of the same commit, and kills, partitions and wipes
-   a cluster of the image. Only then does it sign.
+   a cluster of the image, with log compaction and without. Only then does it sign.
 4. Verify the `release` artifact as below. Workflow artifacts expire, so publish it soon.
 
 **Publishing is a manual step for the owner**, and nothing in the repository does it:
@@ -103,6 +103,8 @@ did, clear the directory and rejoin with `--lost-state`, one node at a time ([lo
   create them with a repository ruleset, and check that the signed commit is on `main`.
 - **Reproducible does not mean trustworthy.** Two builds agree even if the pinned compiler is
   malicious.
+- **Build actions can reach the network** inside the container, which has no user namespaces to take it
+  away. Two builds that fetched something different would not match; two that fetched the same would.
 - **The chaos runs are short** and use random timing. They catch a broken build, not a rare race; the
   nightly runs and the simulator look for those.
 - **Performance is not checked** by the release.
