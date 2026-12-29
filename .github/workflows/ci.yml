@@ -19,6 +19,7 @@ jobs:
   build-test:
     name: build-test (${{ matrix.compiler }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -50,6 +51,7 @@ jobs:
   replay-gate:
     needs: build-test
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -122,6 +124,7 @@ jobs:
   buck2-parity:
     needs: [build-test, buck2]
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -146,6 +149,7 @@ jobs:
   asan:
     name: asan-ubsan
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       CXX: clang++-18
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
@@ -160,6 +164,7 @@ jobs:
 
   tsan:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       CXX: clang++-18
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
@@ -174,6 +179,7 @@ jobs:
 
   fuzz:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       CXX: clang++-18
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
@@ -189,6 +195,7 @@ jobs:
 
   tidy:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       CXX: clang++-18
     steps:
@@ -201,6 +208,7 @@ jobs:
 
   format:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - run: sudo apt-get update -q && sudo apt-get install -y -q clang-format-18

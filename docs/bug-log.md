@@ -198,6 +198,13 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Fix: one snapshot is built at a time, for all that asked before it was begun, and the core then does other work for nine times as long. Its bytes are shared by the clients and count once among the replies not taken. When a new one takes those past their limit, clients that have not taken all of an earlier one are disconnected
 - Regression: `GatewaySnapshots.*`
 
+## B-029: a large replicated state ends every node, for good
+- Found by: an attack on B-028 with 2,200,000 sessions
+- Symptom: a node aborts in `encode_frame` as soon as its snapshot has to be sent, to a client or to a follower that was away. The next leader sends the same follower the same snapshot and aborts as well, and starting the nodes again repeats it, so the cluster does not come back
+- Root cause: a frame holds 64 MB and nothing kept a snapshot below that. One entry can register over a thousand sessions, so the TTL of 2^20 entries does not bound their number, and each session stores its last result, which can hold an event for every order of the book: 26 sessions that each swept a full one are enough
+- Fix: the replica forgets the least recently used session past 524,288 of them, and drops the least recently used results past 524,288 events, which keeps the largest snapshot at 38 MB. The rule changes what an entry does, so the Raft frame type is now 3 and all nodes must be upgraded together
+- Regression: `StateLimits.*`, `Protocol.TheLargestStateFitsAFrame`, `ClusterTest.ReplicasAgreeOnWhatTheyForgetAtTheirLimits`, and a quarter of the simulator's seeds
+
 ## B-030: one gap in a follower's log makes the leader send a window again for every request behind it
 - Found by: review of the fix for B-027, on three real nodes with a link of 30 ms that drops five times: up to 147 MB of 64 KB entries sent again
 - Symptom: after a dropped connection the leader repeats entries the follower already has, and the queue grows with every request that was on its way

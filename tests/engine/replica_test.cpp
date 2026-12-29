@@ -63,6 +63,13 @@ constexpr ReplicaConfig ttl(std::uint64_t entries) {
   return config;
 }
 
+constexpr ReplicaConfig limits(std::uint64_t sessions, std::uint64_t events) {
+  ReplicaConfig config;
+  config.max_sessions = sessions;
+  config.max_result_events = events;
+  return config;
+}
+
 constexpr std::uint64_t kFakeClientBit = std::uint64_t{1} << 40U;
 
 Replica round_trip(const Replica& replica, ReplicaConfig config = {}) {
@@ -274,7 +281,8 @@ TEST(ReplicaTest, RegistrationIdsAreUniqueAndDeterministic) {
 }
 
 TEST(ReplicaTest, SnapshotRoundTripsHashAndLaterAppliesStayIdentical) {
-  for (const ReplicaConfig config : {ReplicaConfig{}, ttl(6)}) {
+  for (const ReplicaConfig config :
+       {ReplicaConfig{}, ttl(6), limits(8, 1U << 20U), limits(1U << 19U, 5), limits(5, 3)}) {
     const std::vector<Bytes> log = Workload(21, config).log(800);
     for (const std::size_t prefix : std::array<std::size_t, 4>{1, 2, 200, 600}) {
       Replica original(config);
