@@ -49,7 +49,7 @@ TEST(InstallSnapshotTest, LogDropsSuffixThatConflictsWithTheSnapshot) {
 TEST(InstallSnapshotTest, FollowerInstallsAndHandsTheSnapshotToTheStateMachine) {
   Raft raft = follower_with({1, 1});
   const Snapshot snapshot{Index(10), Term(4), {std::byte{7}}};
-  raft.step({NodeId(1), NodeId(2), Term(5), InstallSnapshot{snapshot}});
+  raft.step({NodeId(1), NodeId(2), Term(5), InstallSnapshot{snapshot, Incarnation(0)}});
   EXPECT_EQ(raft.commit(), Index(10));
   EXPECT_EQ(raft.applied(), Index(10));
   const Ready ready = raft.ready();
@@ -61,16 +61,18 @@ TEST(InstallSnapshotTest, FollowerInstallsAndHandsTheSnapshotToTheStateMachine) 
   EXPECT_EQ(reply.match, Index(10));
 
   raft.step({NodeId(1), NodeId(2), Term(5),
-             AppendRequest{Index(10), Term(4), entries(11, {5}), Index(11)}});
+             AppendRequest{Index(10), Term(4), entries(11, {5}), Index(11), Incarnation(0)}});
   EXPECT_EQ(raft.log().last_index(), Index(11));
   EXPECT_EQ(raft.ready().committed.size(), 1U);
 }
 
 TEST(InstallSnapshotTest, SnapshotBehindCommitIsAcknowledgedButIgnored) {
   Raft raft = follower_with({1, 1, 1, 1});
-  raft.step({NodeId(1), NodeId(2), Term(5), AppendRequest{Index(4), Term(1), {}, Index(4)}});
+  raft.step({NodeId(1), NodeId(2), Term(5),
+             AppendRequest{Index(4), Term(1), {}, Index(4), Incarnation(0)}});
   raft.ready();
-  raft.step({NodeId(1), NodeId(2), Term(5), InstallSnapshot{Snapshot{Index(2), Term(1), {}}}});
+  raft.step({NodeId(1), NodeId(2), Term(5),
+             InstallSnapshot{Snapshot{Index(2), Term(1), {}}, Incarnation(0)}});
   const Ready ready = raft.ready();
   EXPECT_FALSE(ready.snapshot.has_value());
   EXPECT_EQ(raft.log().snapshot_index(), Index(0));
@@ -110,7 +112,8 @@ TEST(InstallSnapshotTest, FollowerBehindCompactionCatchesUp) {
 // the request itself proves.
 TEST(InstallSnapshotTest, HeartbeatAtIndexZeroDoesNotCommitADivergentLog) {
   Raft raft = follower_with({1, 1, 1, 1, 1});
-  raft.step({NodeId(1), NodeId(2), Term(5), AppendRequest{Index(0), Term(0), {}, Index(5)}});
+  raft.step({NodeId(1), NodeId(2), Term(5),
+             AppendRequest{Index(0), Term(0), {}, Index(5), Incarnation(0)}});
   EXPECT_EQ(raft.commit(), Index(0));
   const Ready ready = raft.ready();
   EXPECT_TRUE(ready.committed.empty());
@@ -138,16 +141,22 @@ struct SnapshotTransfer {
   bool other_alive = false;
 
   SnapshotTransfer() {
+    const Incarnation leader_run = config(1).incarnation;
     while (leader.role() == Role::kFollower) {
       leader.tick();
     }
-    leader.step({NodeId(2), NodeId(1), leader.term() + Term(1), VoteResponse{true, true}});
-    leader.step({NodeId(2), NodeId(1), leader.term(), VoteResponse{true, false}});
+    leader.step(
+        {NodeId(2), NodeId(1), leader.term() + Term(1), VoteResponse{true, true, leader_run}});
+    leader.step({NodeId(2), NodeId(1), leader.term(), VoteResponse{true, false, leader_run}});
+    leader.step({NodeId(2), NodeId(1), leader.term(),
+                 AppendResponse{true, Index(0), Index(0), Term(0), false, Incarnation(2)}});
     commit_and_compact();
   }
 
   static RaftConfig config(std::uint32_t id) {
-    return {.id = NodeId(id), .members = {NodeId(1), NodeId(2), NodeId(3)}};
+    return {.id = NodeId(id),
+            .members = {NodeId(1), NodeId(2), NodeId(3)},
+            .incarnation = Incarnation(id)};
   }
 
   static bool is_snapshot(const Message& message) {
@@ -155,6 +164,8 @@ struct SnapshotTransfer {
   }
 
   [[nodiscard]] Message reply(std::uint32_t from, AppendResponse response) const {
+    response.from = Incarnation(from);
+    response.asked = response.from;
     return {NodeId(from), leader.id(), leader.term(), response};
   }
 
@@ -369,8 +380,24 @@ TEST(SnapshotTransferTest, FollowerWipedMidTransferStillGetsTheSnapshot) {
   transfer.in_flight.clear();
   RaftConfig config = SnapshotTransfer::config(3);
   config.lost_state = true;
+  config.incarnation = Incarnation(30);
   transfer.follower = Raft(config);
   transfer.run(kElectionTicks + 1);
+  EXPECT_EQ(transfer.sent, 2);
+  transfer.land();
+  transfer.run(1);
+  EXPECT_TRUE(transfer.caught_up());
+}
+
+// Its first answer names a new run, so the copy sent to the earlier one is known to be lost.
+TEST(SnapshotTransferTest, FollowerRestartedMidTransferGetsTheSnapshotAtOnce) {
+  SnapshotTransfer transfer;
+  transfer.run(1);
+  transfer.in_flight.clear();
+  RaftConfig config = SnapshotTransfer::config(3);
+  config.incarnation = Incarnation(31);
+  transfer.follower = Raft(config, HardState{transfer.leader.term(), std::nullopt});
+  transfer.run(1);
   EXPECT_EQ(transfer.sent, 2);
   transfer.land();
   transfer.run(1);

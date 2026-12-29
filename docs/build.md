@@ -15,9 +15,10 @@ instead of most of a minute. `lto` adds it, for binaries that ship or are benchm
 The image and every [release](release.md) are `lto`, built without the cache on the toolchain the
 `Dockerfile` pins.
 
-`tools/buck2` downloads a pinned Buck2, checked by hash. It needs clang 18, lld 18, zstd and
-python3 on Linux (`clang-18 clang-tidy-18 lld-18 llvm-18 zstd`). On macOS `//...` covers the engine,
-consensus and the simulator, and skips what uses Linux system calls.
+`tools/buck2` downloads a pinned Buck2 and, on Linux, a pinned clang, both checked by hash. There it
+also needs zstd and the packages `tools/llvm.py packages` prints, for Ubuntu 24.04, and clang-tidy-18
+for `tidy`. On macOS it uses the system's clang; `//...` covers the engine, consensus and the
+simulator, and skips what uses Linux system calls.
 
 ## Layout
 
@@ -29,6 +30,22 @@ consensus and the simulator, and skips what uses Linux system calls.
 | `tools/tidy.bxl` | the clang-tidy action of each source file |
 | `third_party/BUCK` | the releases vcpkg's baseline uses, pinned by content, without its patches |
 | `*/BUCK` | targets; a header is visible only to targets that depend on the one that owns it |
+
+## The compiler
+
+`tools/llvm.py` is the one place that names the Linux compiler: LLVM's own release of clang, which
+LLVM builds with profile feedback, so it compiles faster than the distribution's build. It fetches the
+6% of the archive we need into `~/.cache/rme-llvm`, once, and prints where that is. The C and C++
+libraries stay the system's.
+
+- `RME_CXX=clang++-18 tools/buck2 ...` builds with the distribution's clang instead
+  (`clang-18 libclang-rt-18-dev lld-18 llvm-18`), for example when LLVM's cannot be fetched.
+- To move to another release, download its `LLVM-VERSION-Linux-X64.tar.xz` and the `.jsonl` beside it
+  from LLVM's GitHub releases and run `tools/llvm_pin.py VERSION ARCHIVE`, which checks that LLVM built
+  the archive and prints four values. Put them into `tools/llvm.py`, and correct `PACKAGES` there if
+  the new tools load other libraries.
+- CMake builds and clang-tidy stay on clang 18, and CMake builds with gcc 13 too, so the code has to
+  compile without warnings on all three.
 
 ## The cache
 
@@ -54,10 +71,12 @@ bazel-remote --dir ~/.cache/rme-build-cache --max_size 5 --grpc_address 127.0.0.
   `tools/buck2` greets it first and builds without a cache if it stays silent. If the server dies
   during a build, interrupt it and set `RME_CACHE=off`.
 - **Only `main` writes in CI.** Pull requests read what `main` built.
-- **Keys are checked every night.** `tools/check_reproducible.sh MODE` builds `//...` twice, in two
-  directories, and compares every target's output byte for byte. It also fails if a compile or a link
-  read a file outside the tree that `tools/toolchain.sh` does not list. It runs in every mode, since
-  the sanitizers bring files of their own.
+- **Keys are checked every night, in every mode.** `tools/check_reproducible.sh MODE` builds `//...`
+  here and again through remote execution, in a container that holds the toolchain and nothing else
+  (`buck2/worker`). An action that uses something it does not declare fails there, or gives another
+  output. The check also fails if a compile or a link read a file outside the tree that
+  `tools/toolchain.sh` does not list. It needs Linux and docker; with `--local` the second build runs
+  in another directory of the same machine, which finds less.
 
 ## Tests
 
