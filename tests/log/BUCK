@@ -7,5 +7,6 @@ rme_cxx_tests(
         "//codec:codec",
         "//log:log",
         "//testing:testing",
+        "//tests/io:temp_dir",
     ],
 )

@@ -14,6 +14,15 @@ hashes() {
     while read -r file; do [ ! -f "$file" ] || printf '%s %s\n' "$(git hash-object --no-filters "$file")" "$file"; done | sort -k2
 }
 here=$(hashes)
+
+# Everything the compiles just read outside the tree must be in the cache's key.
+if [ "$(uname -s)" = Linux ]; then
+  unlisted=$(comm -23 \
+    <(find buck-out/rme -path '*__dep_files_intermediaries__*' -type f -exec cat {} + | tr -s ' \\' '\n' |
+      grep '^/' | grep -v "^$PWD/" | xargs realpath -s | sort -u) \
+    <(tools/toolchain.sh /usr/bin/clang++-18 /usr/bin/llvm-ar-18 | sed -n 's|^[0-9a-f]\{64\}  ||p' | xargs realpath -s | sort -u))
+  [ -z "$unlisted" ] || { echo "compiles read files that tools/toolchain.sh does not list:"; echo "$unlisted"; exit 1; }
+fi
 there=$(cd "$other" && hashes)
 [ -n "$here" ] || { echo "nothing was built"; exit 1; }
 diff <(echo "$here") <(echo "$there") || { echo "not reproducible"; exit 1; }

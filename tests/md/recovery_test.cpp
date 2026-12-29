@@ -115,9 +115,14 @@ TEST(Recovery, SubscriberRebuildsTheLeadersBookThroughFivePercentLoss) {
   std::uint64_t target = 0;
   ASSERT_TRUE(LocalCluster::eventually([&] {
     target = cluster.node(1).status().applied;
-    return subscriber->run_until(target, std::chrono::milliseconds(500)) &&
-           cluster.node(1).status().applied == subscriber->applied() &&
-           cluster.node(1).status().replica_hash == subscriber->hash();
+    if (subscriber->run_until(target, std::chrono::milliseconds(500)) &&
+        cluster.node(1).status().applied == subscriber->applied() &&
+        cluster.node(1).status().replica_hash == subscriber->hash()) {
+      return true;
+    }
+    // A subscriber learns that it lost the newest message only when another one arrives.
+    client.submit(stream.next());
+    return false;
   }));
   EXPECT_GT(relay->dropped(), 0U);
   EXPECT_GE(subscriber->stats().recoveries, 1U);
