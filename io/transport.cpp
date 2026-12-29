@@ -9,6 +9,7 @@
 #include <asio/connect.hpp>
 #include <asio/detached.hpp>
 #include <asio/post.hpp>
+#include <asio/steady_timer.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
 #include <chrono>
@@ -27,6 +28,7 @@ constexpr auto kFirstRetry = std::chrono::milliseconds(20);
 constexpr auto kMaxRetry = std::chrono::milliseconds(500);
 constexpr std::size_t kMaxQueuedFrames = 4096;
 constexpr auto kReportEvery = std::chrono::seconds(5);
+constexpr auto kAcceptRetry = std::chrono::milliseconds(100);
 
 void configure(asio::ip::tcp::socket& socket) {
   asio::error_code ignored;
@@ -125,14 +127,25 @@ void Transport::drain() {
 }
 
 asio::awaitable<void> Transport::accept() {
+  asio::steady_timer retry(io_);
+  std::chrono::steady_clock::time_point next_report;
   for (;;) {
     auto [error, socket] = co_await acceptor_.async_accept(kNoThrow);
     if (error == asio::error::operation_aborted) {
       co_return;
     }
-    if (!error) {
-      asio::co_spawn(io_, serve(std::move(socket)), asio::detached);
+    if (error) {
+      // Out of files or memory: the peer stays in the backlog, so accepting it again at once would
+      // fail again.
+      if (const auto now = std::chrono::steady_clock::now(); now >= next_report) {
+        spdlog::error("node {} cannot accept peers: {}", self_.value(), error.message());
+        next_report = now + kReportEvery;
+      }
+      retry.expires_after(kAcceptRetry);
+      co_await retry.async_wait(kNoThrow);
+      continue;
     }
+    asio::co_spawn(io_, serve(std::move(socket)), asio::detached);
   }
 }
 
