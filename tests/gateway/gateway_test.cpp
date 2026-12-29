@@ -899,19 +899,21 @@ class Hoarders {
  public:
   Hoarders(const Limited& limited, codec::ClientRecordBytes ask) : limited_(&limited), ask_(ask) {}
 
-  // Returns what the gateway holds once the kernel takes no more.
+  // One request after the other, so that the kernel has taken what it takes of the first before the
+  // second counts. Returns what the gateway then holds.
   std::uint64_t add(std::size_t times) {
     wires_.push_back(Wire::slow(limited_->gateway.port()));
-    const std::uint64_t applied = limited_->applied.load();
-    wires_.back()->submit_all(std::vector<codec::ClientRecordBytes>(times, ask_));
-    EXPECT_TRUE(
-        LocalCluster::eventually([&] { return limited_->applied.load() >= applied + times; }));
     std::uint64_t held = 0;
-    for (int same = 0; same < 5;) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
-      const std::uint64_t now = limited_->gateway.unsent_bytes();
-      same = now == held ? same + 1 : 0;
-      held = now;
+    for (std::size_t asked = 0; asked < times; ++asked) {
+      const std::uint64_t applied = limited_->applied.load();
+      wires_.back()->submit_all(std::span(&ask_, 1));
+      EXPECT_TRUE(LocalCluster::eventually([&] { return limited_->applied.load() > applied; }));
+      for (int same = 0; same < 3;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const std::uint64_t now = limited_->gateway.unsent_bytes();
+        same = now == held ? same + 1 : 0;
+        held = now;
+      }
     }
     return held;
   }
