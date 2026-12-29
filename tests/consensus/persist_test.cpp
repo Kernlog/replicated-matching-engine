@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <span>
 #include <string>
 #include <utility>
@@ -157,6 +158,97 @@ TEST(ReadyQueueTest, RepliesWaitForTheirOwnWriteAndEveryEarlierOne) {
   storage.durable = 1;
   EXPECT_TRUE(queue.release(raft, storage, recorder, recorder));
   EXPECT_EQ(recorder.events, (std::vector<std::string>{"send", "send", "apply"}));
+}
+
+std::uint64_t log_bytes(const Raft& raft) {
+  std::uint64_t bytes = 0;
+  for (Index at = raft.log().snapshot_index() + Index(1); at <= raft.log().last_index();
+       at += Index(1)) {
+    bytes += sizeof(Entry) + raft.log().at(at).data.size();
+  }
+  return bytes;
+}
+
+constexpr std::size_t kLarge = 1000;
+constexpr std::uint64_t kLargeEntry = sizeof(Entry) + kLarge;
+
+TEST(ReadyQueueTest, FollowerCutsByBytesLongBeforeTheEntryLimit) {
+  constexpr SnapshotEvery kEvery{.entries = 100'000, .bytes = 10 * kLargeEntry};
+  Raft raft(RaftConfig{.id = NodeId(1), .members = {NodeId(1), NodeId(2), NodeId(3)}});
+  ManualStorage storage;
+  Recorder recorder;
+  ReadyQueue queue;
+  int cuts = 0;
+  for (std::uint64_t i = 1; i <= 100; ++i) {
+    const std::vector<Entry> one = {
+        Entry{Term(1), Index(i), EntryType::kCommand, std::vector<std::byte>(kLarge)}};
+    raft.step({NodeId(2), NodeId(1), Term(1),
+               AppendRequest{Index(i - 1), Term(i == 1 ? 0 : 1), one, Index(i), Incarnation(0)}});
+    queue.take(raft, storage, recorder);
+    storage.durable = storage.writes.back().seq;
+    queue.release(raft, storage, recorder, recorder);
+    cuts += queue.compact(raft, storage, Index(i), kEvery, [] { return std::vector<std::byte>{}; })
+                ? 1
+                : 0;
+    ASSERT_LT(log_bytes(raft), kEvery.bytes) << i;
+  }
+  EXPECT_EQ(cuts, 10);
+}
+
+TEST(ReadyQueueTest, BothLimitsCanBeTurnedOff) {
+  Raft raft(RaftConfig{.id = NodeId(1), .members = {NodeId(1), NodeId(2), NodeId(3)}});
+  ManualStorage storage;
+  Recorder recorder;
+  ReadyQueue queue;
+  const std::vector<Entry> one = {Entry{Term(1), Index(1), EntryType::kCommand, {}}};
+  raft.step({NodeId(2), NodeId(1), Term(1),
+             AppendRequest{Index(0), Term(0), one, Index(1), Incarnation(0)}});
+  queue.take(raft, storage, recorder);
+  storage.durable = 1;
+  queue.release(raft, storage, recorder, recorder);
+  const auto image = [] { return std::vector<std::byte>{}; };
+  EXPECT_FALSE(queue.compact(raft, storage, Index(1), {.entries = 0, .bytes = 1}, image));
+  EXPECT_FALSE(queue.compact(raft, storage, Index(1), {.entries = 2, .bytes = 0}, image));
+  EXPECT_TRUE(queue.compact(raft, storage, Index(1), {.entries = 2, .bytes = 1}, image));
+}
+
+// Node 3 takes one entry and falls silent, so what follows is still to be sent to it.
+TEST(ReadyQueueTest, UnsentFollowerHoldsAByteCutBackOneIntervalAtMost) {
+  constexpr SnapshotEvery kEvery{.entries = 100'000, .bytes = 10 * kLargeEntry};
+  Raft raft(RaftConfig{.id = NodeId(1),
+                       .members = {NodeId(1), NodeId(2), NodeId(3)},
+                       .max_entries_per_append = 1,
+                       .max_inflight = 1,
+                       .pre_vote = false});
+  while (raft.role() != Role::kCandidate) {
+    raft.tick();
+  }
+  raft.step({NodeId(2), NodeId(1), raft.term(), VoteResponse{true, false}});
+  ManualStorage storage;
+  Recorder recorder;
+  ReadyQueue queue;
+  const auto run = [&](std::initializer_list<std::uint32_t> followers) {
+    queue.take(raft, storage, recorder);
+    storage.durable = storage.writes.back().seq;
+    queue.release(raft, storage, recorder, recorder);
+    for (const std::uint32_t follower : followers) {
+      raft.step({NodeId(follower), NodeId(1), raft.term(),
+                 AppendResponse{true, raft.log().last_index(), Index(0), Term(0), false}});
+    }
+    queue.take(raft, storage, recorder);
+    queue.release(raft, storage, recorder, recorder);
+  };
+  run({2, 3});
+  std::uint64_t applied = sizeof(Entry);
+  const std::vector<std::byte> payload(kLarge);
+  for (bool cut = false; !cut;) {
+    ASSERT_TRUE(raft.propose(payload));
+    run({2});
+    applied += kLargeEntry;
+    cut = queue.compact(raft, storage, raft.applied(), kEvery,
+                        [] { return std::vector<std::byte>{}; });
+    ASSERT_EQ(cut, applied >= 2 * kEvery.bytes) << applied;
+  }
 }
 
 // The write of entries another leader replaced meanwhile completes after this node leads again.

@@ -316,7 +316,9 @@ void Cluster::process(std::size_t i) {
     lost_[i] = false;
     checker_.on_unmarked(raft.id(), storage.disk());
   }
-  if (queues_[i].compact(raft, storage, machines_[i].applied(), config_.workload.snapshot_every,
+  if (queues_[i].compact(raft, storage, machines_[i].applied(),
+                         {.entries = config_.workload.snapshot_every,
+                          .bytes = config_.workload.snapshot_every_bytes},
                          [&] { return machines_[i].snapshot(); })) {
     ++stats_.snapshots;
     sync(i);

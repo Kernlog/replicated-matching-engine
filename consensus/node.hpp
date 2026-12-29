@@ -21,6 +21,14 @@ struct Write {
   std::vector<Entry> entries;
 };
 
+// When to cut the log: once this many entries, or this many bytes of them, were applied since the
+// last cut. Entries differ in size a thousandfold, so only the bytes bound memory and replay. No
+// cuts at all without an entry limit; no byte limit if that is 0.
+struct SnapshotEvery {
+  std::uint64_t entries = 0;
+  std::uint64_t bytes = 0;
+};
+
 // Completes writes later, in order and possibly many at once. Everything up to synced() is durable.
 template <typename S>
 concept AsyncStorage = requires(S& storage, const S& reader, Write write) {
@@ -74,9 +82,11 @@ class ReadyQueue {
       }
       if (held.snapshot) {
         machine.restore(*held.snapshot);
+        bytes_ = 0;
       }
       for (const Entry& entry : held.committed) {
         machine.apply(entry);
+        bytes_ += sizeof(Entry) + entry.data.size();
       }
       held_.pop_front();
       released = true;
@@ -89,18 +99,24 @@ class ReadyQueue {
   // where the machine is: its image matches that index, and every entry dropped is already durable.
   // Until the snapshot is durable too, a restart replays the log it replaces.
   template <AsyncStorage S, typename Image>
-  bool compact(Raft& raft, S& storage, Index applied, std::uint64_t every, Image image) {
+  bool compact(Raft& raft, S& storage, Index applied, SnapshotEvery every, Image image) {
     const Index compacted = raft.log().snapshot_index();
     // The machine is behind the log's snapshot point while an installed snapshot is held.
-    if (every == 0 || applied <= compacted || (applied - compacted).value() < every) {
+    if (every.entries == 0 || applied <= compacted) {
       return false;
     }
+    const std::uint64_t entries = (applied - compacted).value();
+    const auto due = [&](std::uint64_t intervals) {
+      return entries >= intervals * every.entries ||
+             (every.bytes != 0 && bytes_ >= intervals * every.bytes);
+    };
     // Cutting entries a live follower is about to be sent would cost it a snapshot; one that is
     // down or slow holds the cut back for one more interval at most.
-    if (!raft.sent_to_all(applied) && (applied - compacted).value() < 2 * every) {
+    if (!due(1) || (!raft.sent_to_all(applied) && !due(2))) {
       return false;
     }
     storage.submit(Write{++seq_, std::nullopt, raft.compact(applied, image()), {}});
+    bytes_ = 0;
     return true;
   }
 
@@ -127,6 +143,8 @@ class ReadyQueue {
 
   std::deque<Held> held_;
   std::uint64_t seq_ = 0;
+  // Size of the entries applied since the last cut.
+  std::uint64_t bytes_ = 0;
   // The last write recovery depended on, once Raft has left it.
   std::optional<std::uint64_t> recovery_seq_;
 };

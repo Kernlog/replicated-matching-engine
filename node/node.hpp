@@ -39,6 +39,8 @@ struct NodeConfig {
   bool busy_poll = false;
   // Snapshot the replica and drop the log behind it every this many applied entries; 0 never.
   std::uint64_t snapshot_every = 100'000;
+  // DEFAULT
+  std::uint64_t snapshot_every_bytes = std::uint64_t{64} << 20U;
   // Publish NodeStatus::replica_hash whenever the core goes idle, so tests can compare nodes. It
   // walks the whole book and every session, and a command arriving meanwhile waits for it.
   bool publish_hash = false;

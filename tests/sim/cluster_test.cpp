@@ -156,6 +156,20 @@ TEST(ClusterTest, WipedNodesRejoinThroughRecovery) {
   }
 }
 
+TEST(ClusterTest, CompactsByBytesWithTheEntryLimitOutOfReach) {
+  for (std::uint64_t seed = 1; seed <= 10; ++seed) {
+    SimConfig config;
+    config.seed = seed;
+    config.faults.crash_one_in = 500;
+    config.workload.snapshot_every = 1'000'000;
+    EXPECT_EQ(Cluster(config).run().snapshots, 0U) << seed;
+    config.workload.snapshot_every_bytes = 8192;
+    const SimStats stats = Cluster(config).run();
+    EXPECT_TRUE(stats.violations.empty()) << "seed " << seed << ": " << stats.violations.front();
+    EXPECT_GT(stats.snapshots, 3U) << seed;
+  }
+}
+
 TEST(ClusterTest, ClientsRetryThroughLeaderChanges) {
   SimConfig config;
   config.duration = Time(60'000);

@@ -195,6 +195,25 @@ TEST(Node, CompactsTheLogAndKeepsAgreeing) {
   }
 }
 
+TEST(Node, CompactsByBytesWithTheEntryLimitOutOfReach) {
+  NodeConfig base = compacting();
+  base.snapshot_every = 1'000'000;
+  base.snapshot_every_bytes = 4096;
+  LocalCluster cluster(3, {}, base);
+  ASSERT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
+  const std::uint32_t leader = cluster.leader().value_or(1);
+  const std::uint64_t session = register_client(cluster, leader, 26);
+  testing::CommandStream stream(13);
+  submit_commands(cluster, leader, session, 1, 600, stream);
+  ASSERT_TRUE(LocalCluster::eventually(
+      [&] { return applied_commands(cluster, leader, session) == 600 && converged(cluster, 3); }));
+  for (std::uint32_t id = 1; id <= 3; ++id) {
+    EXPECT_TRUE(LocalCluster::eventually([&] {
+      return cluster.node(id).status().snapshot_index != 0;
+    })) << id;
+  }
+}
+
 // Under steady load the next write is queued before the last one syncs, so the core always holds
 // something. Here the disk never syncs a batch until later entries are already waiting behind it.
 TEST(Node, CompactsWhileWritesAreAlwaysInFlight) {

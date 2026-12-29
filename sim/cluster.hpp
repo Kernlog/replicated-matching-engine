@@ -51,6 +51,8 @@ struct WorkloadConfig {
   ClientConfig clients;
   // Every node compacts its log once this many entries are applied past its snapshot; 0 never.
   std::uint64_t snapshot_every = 256;
+  // Or once those entries hold this many bytes; 0 for no such limit.
+  std::uint64_t snapshot_every_bytes = 0;
   Time stop_at = Time(~std::uint64_t{0});
 };
 
