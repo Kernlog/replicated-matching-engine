@@ -103,7 +103,7 @@ TEST(StorageThreadDeathTest, AFailedSyncStopsTheProcess) {
         std::cerr << "published";
         std::abort();
       },
-      "fdatasync: Input/output error");
+      "sync: Input/output error");
 }
 
 }  // namespace
