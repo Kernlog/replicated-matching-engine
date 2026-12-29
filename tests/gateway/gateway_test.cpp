@@ -263,6 +263,67 @@ TEST(Gateway, ClosedConnectionsLeaveNoRoutes) {
       << gateway->routes();
 }
 
+// Enough sessions to share every slot of the table the core reads.
+TEST(Gateway, ClosingOtherSessionsConnectionsKeepsASessionsAcks) {
+  const Gateway* gateway = nullptr;
+  LocalCluster cluster(1,
+                       [&](std::uint32_t, node::Node&, Gateway& started) { gateway = &started; });
+  ASSERT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
+  Wire wire(cluster.client_port(1));
+  const std::uint64_t session = wire.open_session(1);
+  constexpr std::uint64_t kOthers = 60'000;
+  {
+    Wire other(cluster.client_port(1));
+    for (std::uint64_t first = 1; first <= kOthers; first += 1000) {
+      std::vector<codec::ClientRecordBytes> records;
+      for (std::uint64_t id = first; id < first + 1000; ++id) {
+        records.push_back(codec::encode(
+            engine::ClientCommand{.client = id, .seq = 1, .command = engine::Cancel{OrderId(1)}}));
+      }
+      other.submit_all(records);
+      for (std::size_t i = 0; i < records.size(); ++i) {
+        other.next_ack();
+      }
+    }
+    EXPECT_EQ(gateway->routes(), kOthers + 1);
+  }
+  ASSERT_TRUE(LocalCluster::eventually([&] { return gateway->routes() == 1; }));
+  wire.submit(codec::encode(
+      engine::ClientCommand{.client = session, .seq = 1, .command = engine::Cancel{OrderId(1)}}));
+  EXPECT_EQ(wire.next_ack().result, engine::SessionResult::kApplied);
+}
+
+TEST(Gateway, QueuesNothingForASessionWhoseConnectionClosed) {
+  const io::TempDir dir;
+  Gateway gateway("127.0.0.1", 0);
+  node::NodeConfig config;
+  config.id = consensus::NodeId(1);
+  config.data_dir = dir.path();
+  config.members = {{.id = config.id, .host = "127.0.0.1", .port = 0}};
+  node::Node node(config, gateway.outcome_handler());
+  node.start();
+  gateway.start(node);
+  ASSERT_TRUE(LocalCluster::eventually(
+      [&] { return node.status().role == consensus::Role::kLeader && node.status().applied > 0; }));
+  std::uint64_t session = 0;
+  {
+    Wire old(gateway.port());
+    session = old.open_session(1);
+    Wire wire(gateway.port());
+    wire.submit(codec::encode(
+        engine::ClientCommand{.client = session, .seq = 1, .command = engine::Cancel{OrderId(1)}}));
+    wire.next_ack();
+  }
+  ASSERT_TRUE(LocalCluster::eventually([&] { return gateway.routes() == 0; }));
+  gateway.stop();
+  node.stop();
+  for (std::uint64_t seq = 1; seq <= 4 * Gateway::kMaxInFlight; ++seq) {
+    gateway.outcome_handler()(
+        seq, engine::LentOutcome(session, seq, engine::SessionResult::kApplied, {}));
+  }
+  EXPECT_EQ(gateway.dropped_acks(), 0U);
+}
+
 TEST(Gateway, RegistrationThatNeverCommitsIsFreedWithItsConnection) {
   std::array<const Gateway*, 3> gateways{};
   node::NodeConfig config;

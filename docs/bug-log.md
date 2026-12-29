@@ -63,7 +63,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: the core thread spun forever inside the ack hand-off, so stopping the node never returned; the test harness had also already destroyed the gateway, and TSan reported the core writing into its freed queue
 - Root cause: the core pushed every outcome into the gateway's SPSC ring with a blocking push. Shutdown stops the gateway before the node, so after 8,192 queued acks nothing drained the ring
 - Fix: the core drops an ack the ring cannot take (the client's resend of that seq returns the cached result); the test cluster stops the gateway thread, then the node, and frees the gateway last
-- Regression: `Gateway.StoppedGatewayDropsAcksInsteadOfBlockingTheCore`
+- Regression: `StalledGateway.DropsAcksInsteadOfBlockingTheCore`
 
 ## B-010: the chaos audit aborted on any run fast enough to snapshot (checker bug)
 - Found by: 11 chaos nightlies on faster hosted runners
