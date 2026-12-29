@@ -66,6 +66,9 @@ on separate 128-byte lines, acquire/release only, batch push and pop.
 - Anything a crash cannot explain (a missing segment, damage before the last segment, any other CRC
   failure, entries that follow a snapshot the WAL does not mark) makes open refuse, since going on
   could drop synced entries. A zeroed sector in the last segment cannot be told from a torn write.
+- The hard state is durable before any record of its term, so open also refuses a hard state older
+  than the newest term in the WAL or snapshot: that file was lost or put back, and the node may have
+  voted since. A vote in a term the log never reached leaves no such trace.
 - Hard state and snapshot files are replaced with write, fsync, rename, fsync directory.
 - Every `--snapshot-every` applied entries (default 100,000) the core snapshots the replica and
   compacts the log behind it. The cut is the replica's applied index, which trails Raft's while

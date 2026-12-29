@@ -135,6 +135,13 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Fix: every start of a node draws a unique incarnation. A request names the run it is meant for and the answer repeats it, so the leader drops acks that answer an earlier run and starts over for a new one, votes count only for the run that asked, and recovery ends only on terms and a commit index sent to this run. The Raft frame type is now 2, so all nodes must be upgraded together
 - Regression: `RecoveryTest.LateAckFromAnEarlierRun*`, `RecoveryTest.TrafficMeantForAnEarlierRunCannotEndRecovery`, `RecoveryTest.TermsToldToAnEarlierRunCannotEndRecovery`, `RecoveryTest.VoteForAnEarlierRunDoesNotElectThisOne`; the four seeds in the sim suite
 
+## B-020: a node that lost its hard state file starts over at term 0 and can vote twice
+- Found by: review of B-016 to B-018
+- Symptom: with `hard_state` deleted, or an older copy put back, the node opens its log as usual and forgets the vote it cast in a newer term
+- Root cause: open took a missing file for a new node's and never compared the term with the log, although the hard state is always durable before any entry of its term
+- Fix: open refuses a hard state older than the newest term of any WAL record or of the snapshot, counting records that were replaced or compacted since. A vote in a term the log never reached, and a stale file of the right term with another vote, still go unnoticed
+- Regression: `DiskStorage.RefusesAHardStateOlderThanTheLog`, `DiskStorage.RefusesAHardStateOlderThanWhatTheLogDropped`, `DiskStorage.RefusesAHardStateOlderThanAnUnmarkedSnapshot`
+
 ## B-023: a second process on a data directory can erase synced entries
 - Found by: review of B-021, whose fix writes the last segment over itself on open
 - Symptom: a second node or an audit opens a directory that a node is using. With the node at 1..5 when the other one reads the last segment, and at 1..9 when it writes that back, the log is 1..5 again

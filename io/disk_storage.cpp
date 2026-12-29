@@ -166,6 +166,15 @@ DiskStorage::DiskStorage(const std::filesystem::path& dir, WalOptions wal)
   if (recovered_.snapshot && recovered_.snapshot->index > wal_.mark_index()) {
     adopt(*recovered_.snapshot);
   }
+  // The hard state is durable before any record of its term, so a newer record means that file was
+  // lost or put back, and with it possibly a vote.
+  const consensus::Term newest = std::max(
+      wal_.newest_term(), recovered_.snapshot ? recovered_.snapshot->term : consensus::Term(0));
+  if (recovered_.state.term < newest) {
+    refuse_damaged(hard_state_path_.string() + " is at term " +
+                   std::to_string(recovered_.state.term.value()) + " but the log reached term " +
+                   std::to_string(newest.value()));
+  }
   state_ = recovered_.state;
 }
 
