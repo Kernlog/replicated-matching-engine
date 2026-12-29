@@ -142,6 +142,13 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Fix: open refuses a hard state older than the newest term of any WAL record or of the snapshot, counting records that were replaced or compacted since. A vote in a term the log never reached, and a stale file of the right term with another vote, still go unnoticed
 - Regression: `DiskStorage.RefusesAHardStateOlderThanTheLog`, `DiskStorage.RefusesAHardStateOlderThanWhatTheLogDropped`, `DiskStorage.RefusesAHardStateOlderThanAnUnmarkedSnapshot`
 
+## B-021: entries whose fsync failed come back as durable after a restart
+- Found by: review of B-017, then reproduced on Linux 6.8 with ext4 on a disk that fails writes to the WAL
+- Symptom: `fdatasync: Input/output error` ends the process, and after a restart the node opens with the entries that failed to sync and acts on them. Once the page cache is dropped they are gone: 1..120 reads back as 1..100
+- Root cause: the kernel reports a failed write once and marks its pages clean. Open synced the files again and took success for proof, though nothing was written
+- Fix: open writes the last segment over itself before syncing it, zeroes past the end included. Earlier segments cannot be affected, since the next one is only created after a successful sync, and neither can the hard state or snapshot, which are renamed into place only after theirs
+- Regression: `DiskStorageCrash.EntriesOfAFailedSyncAreWrittenAgainAfterARestart`, `DiskStorageCrash.TornTailWhoseZeroesFailedToSyncStaysGone`, `StorageThreadDeathTest.AFailedSyncStopsTheProcess`, and `CrashFuzz.NothingActedOnIsEverLost`, which now fails syncs too
+
 ## B-023: a second process on a data directory can erase synced entries
 - Found by: review of B-021, whose fix writes the last segment over itself on open
 - Symptom: a second node or an audit opens a directory that a node is using. With the node at 1..5 when the other one reads the last segment, and at 1..9 when it writes that back, the log is 1..5 again
