@@ -1049,7 +1049,10 @@ TEST_F(GatewaySnapshots, ThoseLeftUnreadStayWithinTheLimit) {
   std::uint64_t most = 0;
   while (deaf.size() < 12) {
     deaf.push_back(deaf_client());
-    most = std::max(most, settled());
+    const std::uint64_t kept = settled();
+    // Whoever is closed for it, the last to ask has its snapshot.
+    EXPECT_GE(kept, image.size());
+    most = std::max(most, kept);
   }
   EXPECT_GT(most, kUnsent / 2);
   EXPECT_LE(most, kUnsent + image.size() + 1024);
