@@ -73,17 +73,13 @@ bool next_would_fit(const std::filesystem::path& next, std::uint64_t space) {
   return !all_zero(std::as_bytes(std::span(&header, 1))) && record_bytes(header.length) <= space;
 }
 
-void zero_from(const std::filesystem::path& path, std::uint64_t from, std::uint64_t to) {
+// Writes a whole segment over itself. After a failed fsync the kernel keeps the pages that never
+// reached the disk as if they had, so a later fsync succeeds without writing them.
+void write_over(const std::filesystem::path& path, std::vector<std::byte>& data) {
   const log::File file(path, O_RDWR);
-  const std::vector<std::byte> zeros(std::min<std::uint64_t>(to - from, std::uint64_t{1} << 20U));
-  while (from < to) {
-    std::array<iovec, 1> iov{{{const_cast<std::byte*>(zeros.data()),  // NOLINT(*-const-cast)
-                               std::min<std::size_t>(zeros.size(), to - from)}}};
-    const std::size_t bytes = iov[0].iov_len;
-    pwritev_all(file.fd(), iov, static_cast<off_t>(from));
-    from += bytes;
-  }
-  sync_data(file.fd());
+  std::array<iovec, 1> iov{{{data.data(), data.size()}}};
+  pwritev_all(file.fd(), iov, 0);
+  sync_file(file.fd());
 }
 
 std::uint64_t sequence_of(const std::filesystem::path& segment) {
@@ -196,7 +192,7 @@ void Wal::replay() {
   released_ = !paths.empty() && sequence_of(paths.front()) > 1;
   for (std::size_t i = 0; i < paths.size(); ++i) {
     const bool last = i + 1 == paths.size();
-    const std::vector<std::byte> data = read_file(paths[i]);
+    std::vector<std::byte> data = read_file(paths[i]);
     if (i != 0) {
       // A crash right after a roll leaves a segment without a whole record. The next record may be
       // smaller than the one that caused the roll and belong in the segment before.
@@ -222,8 +218,11 @@ void Wal::replay() {
     if (torn) {
       check_unsynced(paths[i], data, offset_);
       // Unsynced, so dropped, and zeroed so that later appends cannot run into stale bytes.
-      zero_from(paths[i], offset_, data.size());
       truncated_ += rest.size();
+      std::ranges::fill(rest, std::byte{0});
+    }
+    if (last && !data.empty()) {
+      write_over(paths[i], data);
     }
   }
   if ((released_ && mark_index_ == consensus::Index(0)) ||
@@ -257,6 +256,7 @@ std::uint64_t Wal::replay_segment(const std::filesystem::path& path,
 void Wal::apply(const RecordHeader& header, std::span<const std::byte> body) {
   const consensus::Index index(header.index);
   const consensus::Term term(header.term);
+  newest_term_ = std::max(newest_term_, term);
   const consensus::Index first =
       entries_.empty() ? mark_index_ + consensus::Index(1) : entries_.front().index;
   if (header.kind == RecordKind::kSnapshot) {

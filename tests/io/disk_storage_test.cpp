@@ -1,9 +1,12 @@
 #include "io/disk_storage.hpp"
 
 #include <gtest/gtest.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -14,6 +17,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -103,6 +107,11 @@ TEST(DiskStorage, MatchesMemoryStorageAcrossRandomReopens) {
     std::uint64_t base = 0;
     std::uint64_t last = 0;
     std::vector<std::uint64_t> terms{0};
+    const auto save = [&](const HardState& state) {
+      memory.save(state);
+      disk->save(state);
+    };
+    save(HardState{.term = Term(term), .vote = {}});
     for (int step = 0; step < 300; ++step) {
       const std::uint64_t roll = rng.below(10);
       if (roll < 2) {
@@ -112,8 +121,7 @@ TEST(DiskStorage, MatchesMemoryStorageAcrossRandomReopens) {
             .vote = rng.below(2) == 0
                         ? std::nullopt
                         : std::optional(NodeId(static_cast<std::uint32_t>(1 + rng.below(3))))};
-        memory.save(state);
-        disk->save(state);
+        save(state);
       } else if (roll < 7) {
         const std::uint64_t from = base + 1 + rng.below(last - base + 1);
         std::vector<Entry> entries;
@@ -129,8 +137,11 @@ TEST(DiskStorage, MatchesMemoryStorageAcrossRandomReopens) {
       } else if (roll < 8) {
         const std::uint64_t at = base + 1 + rng.below(last - base + 3);
         const bool matches = at <= last && rng.below(2) == 0;
+        if (!matches) {
+          save(HardState{.term = Term(++term), .vote = {}});
+        }
         const Snapshot snapshot{.index = Index(at),
-                                .term = Term(matches ? terms[at] : term + 1),
+                                .term = Term(matches ? terms[at] : term),
                                 .data = std::vector<std::byte>(rng.below(64), std::byte{7})};
         memory.sync();
         disk->sync();
@@ -162,6 +173,9 @@ TEST(DiskStorage, MatchesMemoryStorageAcrossRandomReopens) {
     expect_same(disk->take_recovered(), memory);
   }
 }
+
+// At least as new as any entry here, as a node's hard state always is.
+const HardState kState{.term = Term(9), .vote = std::nullopt};
 
 std::vector<Entry> run(std::uint64_t term, std::uint64_t from, std::uint64_t to,
                        std::size_t size = 48) {
@@ -289,6 +303,7 @@ std::vector<Disk> crash_everywhere(const std::filesystem::path& root, const Snap
 
 void fill(const std::filesystem::path& root, const std::vector<Entry>& log, WalOptions options) {
   DiskStorage disk(root / "data", options);
+  disk.save(kState);
   disk.append(log);
   disk.sync();
 }
@@ -298,8 +313,8 @@ TEST(DiskStorageCrash, InstalledSnapshotAheadOfTheLog) {
   const WalOptions options{.segment_bytes = 4096};
   fill(dir.path(), run(1, 1, 3), options);
   Rng rng(1);
-  const SnapshotSync sync{.before = {.state = {}, .log = run(1, 1, 3), .snapshot = {}},
-                          .state = HardState{.term = Term(2), .vote = std::nullopt},
+  const SnapshotSync sync{.before = {.state = kState, .log = run(1, 1, 3), .snapshot = {}},
+                          .state = HardState{.term = Term(10), .vote = std::nullopt},
                           .snapshot = snapshot_at(10, 2),
                           .kept = {},
                           .appended = run(2, 11, 13)};
@@ -311,7 +326,7 @@ TEST(DiskStorageCrash, LocalCompactionKeepsTheEntriesAfterIt) {
   const WalOptions options{.segment_bytes = 4096};
   fill(dir.path(), run(1, 1, 20), options);
   Rng rng(2);
-  const SnapshotSync sync{.before = {.state = {}, .log = run(1, 1, 20), .snapshot = {}},
+  const SnapshotSync sync{.before = {.state = kState, .log = run(1, 1, 20), .snapshot = {}},
                           .state = {},
                           .snapshot = snapshot_at(12, 1),
                           .kept = run(1, 13, 20),
@@ -326,7 +341,7 @@ TEST(DiskStorageCrash, InstalledSnapshotOverAConflictingLog) {
   const WalOptions options{.segment_bytes = 4096};
   fill(dir.path(), run(1, 1, 20), options);
   Rng rng(4);
-  const SnapshotSync sync{.before = {.state = {}, .log = run(1, 1, 20), .snapshot = {}},
+  const SnapshotSync sync{.before = {.state = kState, .log = run(1, 1, 20), .snapshot = {}},
                           .state = {},
                           .snapshot = snapshot_at(12, 2),
                           .kept = {},
@@ -340,7 +355,7 @@ TEST(DiskStorageCrash, SegmentsOutliveAMarkThatIsNotSyncedYet) {
   const WalOptions options{.segment_bytes = 1024};
   fill(dir.path(), run(1, 1, 40), options);
   Rng rng(5);
-  const SnapshotSync sync{.before = {.state = {}, .log = run(1, 1, 40), .snapshot = {}},
+  const SnapshotSync sync{.before = {.state = kState, .log = run(1, 1, 40), .snapshot = {}},
                           .state = {},
                           .snapshot = snapshot_at(39, 1),
                           .kept = run(1, 40, 40),
@@ -364,7 +379,7 @@ TEST(DiskStorageCrash, SegmentRollsAnywhereAroundTheMark) {
       fill(dir.path(), log, options);
       const std::uint64_t next = std::max<std::uint64_t>(at, 12) + 1;
       const SnapshotSync sync{
-          .before = {.state = {}, .log = log, .snapshot = {}},
+          .before = {.state = kState, .log = log, .snapshot = {}},
           .state = {},
           .snapshot = snapshot_at(at, 1),
           .kept = {log.begin() + static_cast<std::ptrdiff_t>(std::min<std::uint64_t>(at, 12)),
@@ -392,17 +407,20 @@ class UnmarkedSnapshot : public ::testing::Test {
     const TempDir other;
     {
       DiskStorage storage(other.path());
+      storage.save(kState);
       storage.save_snapshot(snapshot_at(index, term));
       storage.sync();
     }
-    std::filesystem::copy_file(other.path() / "snapshot", dir_.path() / "snapshot",
-                               std::filesystem::copy_options::overwrite_existing);
+    for (const char* const file : {"snapshot", "hard_state"}) {
+      std::filesystem::copy_file(other.path() / file, dir_.path() / file,
+                                 std::filesystem::copy_options::overwrite_existing);
+    }
   }
 
   void expect_opens_with(const Snapshot& snapshot, std::vector<Entry> log) const {
     for (int reopen = 0; reopen < 3; ++reopen) {
       DiskStorage disk(dir_.path(), options_);
-      expect_equal(disk.take_recovered(), {.state = {}, .log = log, .snapshot = snapshot});
+      expect_equal(disk.take_recovered(), {.state = kState, .log = log, .snapshot = snapshot});
       const std::uint64_t next = log.back().index.value() + 1;
       disk.append(run(3, next, next));
       disk.sync();
@@ -465,14 +483,18 @@ TEST_F(UnmarkedSnapshot, RefusesAGapTheSnapshotDoesNotCover) {
 }
 
 // Opens a directory that must be refused, with advice on what to do about it.
-void expect_refused(const std::filesystem::path& dir, WalOptions options) {
+void expect_refused(const std::filesystem::path& dir, WalOptions options,
+                    const std::string& reason = "") {
   try {
     DiskStorage disk(dir, options);
     const Durable found = disk.take_recovered();
     ADD_FAILURE() << "opened with a log of " << found.log.size() << " entries";
   } catch (const std::runtime_error& error) {
-    EXPECT_NE(std::string(error.what()).find("start the node with --lost-state"), std::string::npos)
-        << error.what();
+    const std::string what = error.what();
+    EXPECT_NE(what.find(reason), std::string::npos) << what;
+    EXPECT_NE(what.find("start the node with --lost-state"), std::string::npos) << what;
+    // Every other test here keeps its hard state current, so that it is refused for its own damage.
+    EXPECT_EQ(what.find("hard_state") != std::string::npos, !reason.empty()) << what;
   }
 }
 
@@ -527,6 +549,7 @@ TEST(DiskStorageCrash, EntriesOutliveTheMarkerOfAFinishedRecovery) {
   std::size_t unsynced = 0;
   for (const Disk& point : crash_points(root.path(), Disk::of(root.path()), [&] {
          DiskStorage disk(root.path() / "data", options);
+         disk.save(kState);
          disk.append(log);
          disk.sync();
        })) {
@@ -545,6 +568,69 @@ TEST(DiskStorageCrash, EntriesOutliveTheMarkerOfAFinishedRecovery) {
     EXPECT_EQ(reopened(points.back().worst_power_loss(), options).log, found.log);
   }
   EXPECT_GT(unsynced, 0U);
+}
+
+// The kernel reports a failed write once and keeps its pages as if they had reached the disk, so
+// after a restart they read back and sync without an error. They still are not on the disk.
+TEST(DiskStorageCrash, EntriesOfAFailedSyncAreWrittenAgainAfterARestart) {
+  const SkipSyncs skip;
+  const WalOptions options{.segment_bytes = 4096};
+  const TempDir root;
+  fill(root.path(), run(1, 1, 5), options);
+  DiskStorage disk(root.path() / "data", options);
+  const Disk failed = crash_points(root.path(), Disk::of(root.path()), [&] {
+                        const FailSync bad_disk(1);
+                        disk.append(run(1, 6, 8));
+                        EXPECT_THROW(disk.sync(), std::system_error);
+                      }).back();
+  EXPECT_EQ(reopened(failed.worst_power_loss(), options).log, run(1, 1, 5));
+
+  const TempDir again;
+  failed.write_to(again.path());
+  Durable found;
+  const std::vector<Disk> opening = crash_points(again.path(), failed, [&] {
+    found = DiskStorage(again.path() / "data", options).take_recovered();
+  });
+  EXPECT_EQ(found.log, run(1, 1, 8));
+  EXPECT_EQ(reopened(opening.back().worst_power_loss(), options).log, found.log);
+}
+
+// The zeroes over a torn tail can be lost the same way, which leaves old records on the disk right
+// behind the new ones that the next life syncs.
+TEST(DiskStorageCrash, TornTailWhoseZeroesFailedToSyncStaysGone) {
+  const SkipSyncs skip;
+  const WalOptions options{.segment_bytes = 8192};
+  const TempDir root;
+  // Records of 64 bytes, so entry 65 starts a page. The unwritten sector ends the log at 32.
+  fill(root.path(), run(1, 1, 100, 32), options);
+  const std::filesystem::path segment = segment_path(root.path() / "data" / "wal", 1);
+  const std::vector<char> zeros(512);
+  std::fstream(segment, std::ios::in | std::ios::out | std::ios::binary)
+      .seekp(2048)
+      .write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+  ASSERT_EQ(reopened(Disk::of(root.path()), options).log, run(1, 1, 32, 32));
+
+  for (int nth = 1; nth <= 6; ++nth) {
+    SCOPED_TRACE(nth);
+    const TempDir second;
+    Disk::of(root.path()).write_to(second.path());
+    const Disk failed = crash_points(second.path(), Disk::of(second.path()), [&] {
+                          const FailSync bad_disk(nth);
+                          try {
+                            const DiskStorage disk(second.path() / "data", options);
+                          } catch (const std::system_error& error) {
+                            EXPECT_EQ(error.code(), std::errc::io_error);
+                          }
+                        }).back();
+    const TempDir third;
+    failed.write_to(third.path());
+    const std::vector<Disk> points = crash_points(third.path(), failed, [&] {
+      DiskStorage disk(third.path() / "data", options);
+      disk.append(run(1, 33, 64, 32));
+      disk.sync();
+    });
+    EXPECT_EQ(reopened(points.back().worst_power_loss(), options).log, run(1, 1, 64, 32));
+  }
 }
 
 // Kills the very first open at each of its writes. What the next one syncs must outlive a power
@@ -609,6 +695,7 @@ TEST(DiskStorage, KeepsEntriesAfterAMarkWhoseOwnEntryWasReleased) {
         const TempDir dir;
         {
           DiskStorage disk(dir.path(), options);
+          disk.save(kState);
           disk.append(run(1, 1, last));
           disk.sync();
           for (const std::uint64_t at : {first, second}) {
@@ -632,6 +719,7 @@ TEST(DiskStorage, AnInstalledSnapshotStillClearsTheLogAfterReleases) {
   const WalOptions options{.segment_bytes = 1024};
   {
     DiskStorage disk(dir.path(), options);
+    disk.save(kState);
     disk.append(run(1, 1, 40));
     disk.sync();
     for (const std::uint64_t at : {2U, 20U}) {
@@ -666,6 +754,7 @@ TEST(DiskStorage, RefusesAMissingSegmentThatLeavesNoGap) {
   const WalOptions options{.segment_bytes = 1024};
   {
     DiskStorage disk(dir.path(), options);
+    disk.save(kState);
     for (const std::vector<Entry>& entries :
          {run(1, 1, 12), run(2, 5, 12), run(3, 9, 12), run(3, 13, 14)}) {
       disk.append(entries);
@@ -697,6 +786,7 @@ TEST(DiskStorage, RefusesALogThatStartsAfterItsSnapshotMark) {
   const WalOptions options{.segment_bytes = 1024};
   {
     DiskStorage disk(dir.path(), options);
+    disk.save(kState);
     disk.append(run(1, 1, 60));
     disk.sync();
     disk.save_snapshot(snapshot_at(40, 1));
@@ -721,6 +811,67 @@ TEST(DiskStorage, RefusesADirectoryThatLostItsWholeLog) {
   expect_refused(dir.path(), {});
 }
 
+// A node that lost its newer hard state, or got an old one back, may have voted in a term it no
+// longer knows of. The log shows it whenever a record of that term was ever written.
+TEST(DiskStorage, RefusesAHardStateOlderThanTheLog) {
+  const TempDir dir;
+  const std::filesystem::path file = dir.path() / "hard_state";
+  const std::filesystem::path old = dir.path() / "old_state";
+  const HardState vote{.term = Term(5), .vote = NodeId(2)};
+  {
+    DiskStorage disk(dir.path());
+    disk.save(HardState{.term = Term(4), .vote = NodeId(1)});
+    disk.append(run(4, 1, 3));
+    disk.sync();
+    std::filesystem::copy_file(file, old);
+    disk.save(vote);
+    disk.append(run(5, 4, 4));
+    disk.sync();
+  }
+  EXPECT_EQ(DiskStorage(dir.path()).take_recovered().state, vote);
+  std::filesystem::rename(old, file);
+  expect_refused(dir.path(), {}, "hard_state is at term 4 but the log reached term 5");
+  std::filesystem::remove(file);
+  expect_refused(dir.path(), {}, "hard_state is at term 0 but the log reached term 5");
+}
+
+// The newest term may be left only in a snapshot, its mark, or an entry that was replaced since.
+TEST(DiskStorage, RefusesAHardStateOlderThanWhatTheLogDropped) {
+  for (const bool compacted : {true, false}) {
+    SCOPED_TRACE(compacted);
+    const TempDir dir;
+    {
+      DiskStorage disk(dir.path());
+      disk.save(HardState{.term = Term(5), .vote = NodeId(2)});
+      disk.append(run(4, 1, 3));
+      disk.append(run(5, 3, 3));
+      disk.sync();
+      if (compacted) {
+        disk.save_snapshot(snapshot_at(3, 5));
+      } else {
+        disk.append(run(4, 3, 3));
+      }
+      disk.sync();
+    }
+    std::filesystem::remove(dir.path() / "hard_state");
+    expect_refused(dir.path(), {}, "hard_state is at term 0 but the log reached term 5");
+  }
+}
+
+TEST(DiskStorage, RefusesAHardStateOlderThanAnUnmarkedSnapshot) {
+  const TempDir dir;
+  fill(dir.path(), run(4, 1, 3), {});
+  const TempDir other;
+  {
+    DiskStorage disk(other.path());
+    disk.save(HardState{.term = Term(10), .vote = {}});
+    disk.save_snapshot(snapshot_at(8, 10));
+    disk.sync();
+  }
+  std::filesystem::copy_file(other.path() / "snapshot", dir.path() / "data" / "snapshot");
+  expect_refused(dir.path() / "data", {}, "hard_state is at term 9 but the log reached term 10");
+}
+
 // A segment is synced whole before the next one exists, so no crash can take any part of it back.
 // The last record here replaced entry 19, so without it the log still looks whole, and the next
 // record is too large for the space it frees.
@@ -732,6 +883,7 @@ TEST(DiskStorage, RefusesAnUnwrittenSectorInAFullSegment) {
     const TempDir dir;
     {
       DiskStorage disk(dir.path(), options);
+      disk.save(kState);
       for (const std::vector<Entry>& entries :
            {run(1, 1, 19), run(2, 19, 19), run(2, 20, 21, 1000)}) {
         disk.append(entries);
@@ -849,7 +1001,9 @@ TEST_F(UnmarkedSnapshot, RefusesEntriesThatMayFollowTheSnapshot) {
       wal.sync();
     }
     install(12, 2);
-    std::filesystem::copy_file(dir_.path() / "snapshot", dir.path() / "snapshot");
+    for (const char* const file : {"snapshot", "hard_state"}) {
+      std::filesystem::copy_file(dir_.path() / file, dir.path() / file);
+    }
     expect_refused(dir.path(), options_);
   }
 }
@@ -870,6 +1024,8 @@ TEST(DiskStorage, RefusesASegmentThatNeedNotHaveBeenStarted) {
   }
   std::filesystem::copy_file(segment_path(other.path() / "wal", 1),
                              segment_path(dir.path() / "wal", 2));
+  fill(other.path(), {}, options);
+  std::filesystem::copy_file(other.path() / "data" / "hard_state", dir.path() / "hard_state");
   expect_refused(dir.path(), options);
 }
 
@@ -880,12 +1036,64 @@ TEST(DiskStorage, KeepsEveryEntryWhenTheSegmentSizeChanges) {
     SCOPED_TRACE(bytes);
     DiskStorage disk(dir.path(), {.segment_bytes = bytes});
     EXPECT_EQ(disk.take_recovered().log, run(1, 1, last));
+    disk.save(kState);
     disk.append(run(1, last + 1, last + 30));
     disk.sync();
     last += 30;
   }
   DiskStorage disk(dir.path(), {.segment_bytes = 1024});
   EXPECT_EQ(disk.take_recovered().log, run(1, 1, last));
+}
+
+void expect_in_use(const std::filesystem::path& dir) {
+  try {
+    const DiskStorage disk(dir);
+    ADD_FAILURE() << "opened a directory that is in use";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string(error.what()).find("is in use by another process"), std::string::npos)
+        << error.what();
+  }
+}
+
+TEST(DiskStorage, RefusesADirectoryThatIsOpen) {
+  const TempDir dir;
+  {
+    DiskStorage disk(dir.path());
+    disk.save(HardState{.term = Term(1), .vote = {}});
+    disk.append(run(1, 1, 5));
+    disk.sync();
+    expect_in_use(dir.path());
+    disk.append(run(1, 6, 9));
+    disk.sync();
+    expect_in_use(dir.path());
+  }
+  EXPECT_EQ(DiskStorage(dir.path()).take_recovered().log, run(1, 1, 9));
+}
+
+TEST(DiskStorage, AKilledOwnerLeavesItsDirectoryFree) {
+  const TempDir dir;
+  std::array<int, 2> ready{};
+  ASSERT_EQ(::pipe(ready.data()), 0);
+  const pid_t owner = ::fork();
+  if (owner == 0) {
+    const DiskStorage disk(dir.path());
+    const char byte = 1;
+    if (::write(ready[1], &byte, 1) == 1) {
+      ::pause();
+    }
+    ::_exit(1);
+  }
+  ASSERT_GT(owner, 0);
+  char byte = 0;
+  EXPECT_EQ(::read(ready[0], &byte, 1), 1);
+  expect_in_use(dir.path());
+  EXPECT_EQ(::kill(owner, SIGKILL), 0);
+  int status = 0;
+  EXPECT_EQ(::waitpid(owner, &status, 0), owner);
+  EXPECT_TRUE(WIFSIGNALED(status));
+  EXPECT_NO_THROW(DiskStorage{dir.path()});
+  ::close(ready[0]);
+  ::close(ready[1]);
 }
 
 // An operator may let the node use its own directory without letting it list the one above.
@@ -900,6 +1108,7 @@ TEST(DiskStorage, OpensUnderAParentItMayNotRead) {
   std::filesystem::permissions(parent.path(), perms::owner_exec);
   {
     DiskStorage disk(dir);
+    disk.save(kState);
     disk.append(run(1, 1, 3));
     disk.sync();
   }

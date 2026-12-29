@@ -89,7 +89,16 @@ group says whether it is `deterministic`:
 Tests do not see your environment. To replay a seed, run the binary:
 `RME_SEED=7 tools/buck2 run //tests/engine:differential_test_bin`.
 
-A flaky test is a bug in the test or the code and is fixed, not retried.
+A flaky test is a bug in the test or the code and is fixed, not retried. The `stress` workflow
+looks for them every night: it runs each `real_io` test many times beside copies of itself, on a
+normal machine and with little CPU or a slow disk, and reports failures, the rate, and the highest
+rate that so many runs cannot rule out (95%, about 3/n when none of n failed). To check one test, or
+to prove a fix under the condition that broke it:
+
+```sh
+tools/stress.py run --condition cpu --only Client. --minutes 5 --out /tmp/stress
+tools/stress.py report /tmp/stress
+```
 
 ## clang-tidy
 

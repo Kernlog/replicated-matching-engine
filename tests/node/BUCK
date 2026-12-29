@@ -30,3 +30,11 @@ sh_test(
     labels = ["real_io"],
     supports_test_execution_caching = False,
 )
+
+sh_test(
+    name = "cli_test",
+    test = "cli_test.sh",
+    args = ["$(exe_target //node:rme_node)"],
+    labels = ["real_io"],
+    supports_test_execution_caching = False,
+)

@@ -63,6 +63,9 @@ struct Disk {
   std::uint64_t segment_bytes = std::uint64_t{1} << 16U;
 };
 
+// At least as new as any entry here; storage refuses a log that is ahead of it.
+const consensus::HardState kState{.term = Term(9), .vote = std::nullopt};
+
 Entry entry_of(std::uint64_t index, const ClientCommand& command) {
   const codec::ClientRecordBytes bytes = codec::encode(command);
   return {.term = Term(1),
@@ -134,6 +137,7 @@ class AuditTest : public ::testing::Test {
              const std::vector<Entry>& state) const {
     std::filesystem::create_directories(node(id));
     io::DiskStorage storage(node(id), {.segment_bytes = disk.segment_bytes});
+    storage.save(kState);
     std::uint64_t at = disk.installed_at;
     if (at != 0) {
       storage.save_snapshot(image(state, at));
@@ -470,6 +474,15 @@ TEST_F(AuditTest, CompactingRunThatNeverCompactedIsRefused) {
   EXPECT_THAT(report.text, HasSubstr("never compacted"));
 }
 
+TEST_F(AuditTest, ARunningNodesDirectoryIsLeftAlone) {
+  write_all(whole_);
+  write_history();
+  const io::DiskStorage running(node(2), {.segment_bytes = whole_.segment_bytes});
+  const Report report = audit(0);
+  EXPECT_EQ(report.exit, kUnaudited) << report.text;
+  EXPECT_THAT(report.text, HasSubstr("node2 is in use by another process"));
+}
+
 TEST_F(AuditTest, UnreadableInputIsAMessageAndNotACrash) {
   write_all(compacted_);
   const Report no_history = audit(100);
@@ -547,6 +560,7 @@ TEST_F(AuditTest, CompactingRunAcceptsAStaleTailThatWasOverwritten) {
   std::filesystem::create_directories(node(3));
   {
     io::DiskStorage storage(node(3), {.segment_bytes = whole_.segment_bytes});
+    storage.save(kState);
     append(storage, stale, 0, 350);
     append(storage, log_, 250, 320);
     storage.save_snapshot(image(log_, 300));
@@ -567,6 +581,7 @@ TEST_F(AuditTest, CompactingRunAcceptsASnapshotInstalledOverAStaleTail) {
   std::filesystem::create_directories(node(3));
   {
     io::DiskStorage storage(node(3), {.segment_bytes = whole_.segment_bytes});
+    storage.save(kState);
     append(storage, stale, 0, 350);
     storage.save_snapshot(image(log_, 300));
     storage.sync();

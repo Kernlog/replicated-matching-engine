@@ -65,6 +65,8 @@ class Wal {
   }
   [[nodiscard]] consensus::Index mark_index() const noexcept { return mark_index_; }
   [[nodiscard]] consensus::Term mark_term() const noexcept { return mark_term_; }
+  // The newest term of any record found on open, replaced and compacted ones included.
+  [[nodiscard]] consensus::Term newest_term() const noexcept { return newest_term_; }
 
   void append(std::span<const consensus::Entry> entries);
   void mark_snapshot(consensus::Index index, consensus::Term term);
@@ -111,6 +113,7 @@ class Wal {
   std::vector<consensus::Entry> entries_;
   consensus::Index mark_index_;
   consensus::Term mark_term_;
+  consensus::Term newest_term_;
   WalStats stats_;
   std::uint64_t truncated_ = 0;
 };

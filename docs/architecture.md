@@ -57,9 +57,15 @@ on separate 128-byte lines, acquire/release only, batch push and pop.
 - A full segment is synced before the next one is created, and segments are removed from the front
   one at a time, each removal synced, so a crash can only damage the end of the last segment. There
   a record with an all-zero sector is a torn write: the log ends at it and the tail is zeroed.
+- A process holds a lock on its data directory for as long as it is open, so a second node, or an
+  audit, on the same directory is refused before it reads or repairs anything. The kernel drops the
+  lock when the process ends, however it ends.
 - Open syncs every file and directory it recovers from before reading them. A killed process can
   leave writes and renames in the page cache alone, and once Raft has acted on them a later power
   loss must not take them back.
+- A failed fsync ends the process before anything that depends on it is published. The kernel then
+  keeps the lost pages as if they were written, and syncs them without an error from then on, so
+  open also writes the last segment over itself. Earlier ones were synced before the next existed.
 - Anything a crash cannot explain (a missing segment, damage before the last segment, any other CRC
   failure, entries that follow a snapshot the WAL does not mark) makes open refuse, since going on
   could drop synced entries.
@@ -69,6 +75,9 @@ on separate 128-byte lines, acquire/release only, batch push and pop.
   fsync per batch: at one entry per batch that raised the median commit from 3.3 to 6.5 ms on an SSD
   with ext4, while the field costs nothing measurable. Records from before the field hold a zero
   there and are treated as before; older versions ignore it, so upgrades and downgrades need no step.
+- The hard state is durable before any record of its term, so open also refuses a hard state older
+  than the newest term in the WAL or snapshot: that file was lost or put back, and the node may have
+  voted since. A vote in a term the log never reached leaves no such trace.
 - Hard state and snapshot files are replaced with write, fsync, rename, fsync directory.
 - Every `--snapshot-every` applied entries (default 100,000) the core snapshots the replica and
   compacts the log behind it. The cut is the replica's applied index, which trails Raft's while
@@ -112,6 +121,7 @@ with mixed versions has only as many voters as run the same one.
 | consensus | deterministic simulator: fake clock, network, disk; swarm fault schedules; invariant checker | `sim/`, 500 seeds plus every bug-log seed per PR, a new block of 100,000 nightly |
 | engine | replay of 10M commands built with clang and gcc must produce the same book hash | `replay-gate` |
 | wire | libFuzzer over record, frame and Raft message decoders | `fuzz/` |
+| real IO tests | every one run hundreds of times, also starved of CPU and of disk | `tools/stress.py`, nightly |
 | threads | TSan over the whole suite | `tsan` |
 | real IO | Docker chaos: kill, partition, latency, pause, disk wipe, each with whole logs and with nodes compacting every 1,000 entries; state audit and Porcupine | `chaos/`, nightly |
 
