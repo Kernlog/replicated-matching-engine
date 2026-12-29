@@ -39,8 +39,9 @@ bazel-remote --dir ~/.cache/rme-build-cache --max_size 5 --grpc_address 127.0.0.
 `.buckconfig.local`. What keeps it safe:
 
 - **A new toolchain gets new keys.** Commands name their tools but a key does not cover what those
-  tools are, so `tools/buck2` hashes the compiler, linker, archiver and the system headers into
-  every compile and link. Plain `buck2` passes no hash and gets no cache.
+  tools are, so `tools/toolchain.sh` lists them with the libraries that hold their code, the system
+  headers and every file a link reads, and `tools/buck2` puts a hash of that list into every compile,
+  link and cached test run. Plain `buck2` passes no hash and gets no cache.
 - **The environment stays out.** Compilers read variables such as `CPATH`, which no key covers, so
   `tools/buck2` starts its own daemon with a fixed environment.
 - **Build actions have no network** on Linux, so none can fetch what its key does not name.
@@ -49,11 +50,12 @@ bazel-remote --dir ~/.cache/rme-build-cache --max_size 5 --grpc_address 127.0.0.
   `tools/buck2` greets it first and builds without a cache if it stays silent. If the server dies
   during a build, interrupt it and set `RME_CACHE=off`.
 - **Only `main` writes in CI.** Pull requests read what `main` built.
-- **Every night checks that keys are complete.** `tools/check_reproducible.sh MODE` builds `//...`
+- **Keys are checked every night, in every mode.** `tools/check_reproducible.sh MODE` builds `//...`
   here and again through remote execution, in a container that holds the toolchain and nothing else
   (`buck2/worker`). An action that uses something it does not declare fails there, or gives another
-  output. It needs Linux and docker; with `--local` the second build runs in another directory of the
-  same machine, which finds less.
+  output. The check also fails if a compile or a link read a file outside the tree that
+  `tools/toolchain.sh` does not list. It needs Linux and docker; with `--local` the second build runs
+  in another directory of the same machine, which finds less.
 
 ## Tests
 

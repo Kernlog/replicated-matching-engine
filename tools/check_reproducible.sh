@@ -2,7 +2,9 @@
 # Builds everything twice from scratch and without the cache: on this machine, and through remote
 # execution in a container that holds the toolchain and nothing else. An action that fails only there
 # uses something it does not declare; an output that differs depends on it. Either way its cached
-# result cannot be trusted. Then runs the tests whose passes are cached in the container too.
+# result cannot be trusted. Then runs the tests whose passes are cached in the container too. Also
+# compares what the compiles and links read outside the tree with tools/toolchain.sh, whose list keys
+# the cache. Each mode reads files of its own.
 # --local needs neither docker nor Linux: the second build runs here as well, in another directory,
 # so it cannot see what an action takes from this machine.
 # usage: tools/check_reproducible.sh [--local] [MODE]
@@ -52,13 +54,27 @@ tools/buck2 clean >/dev/null 2>&1
 here=$(RME_CACHE=off hashes)
 [ -n "$here" ] || { echo "nothing was built"; exit 1; }
 
-# Everything the compiles just read outside the tree must be in the cache's key.
+# Everything the compiles and links read outside the tree must be in the cache's key.
+compiled() {
+  find buck-out/rme -path '*__dep_files_intermediaries__*' -type f -exec cat {} + | tr -s ' \\' '\n'
+}
+# Links leave no record of what they read, so each one runs again and says.
+linked() {
+  tools/buck2 log what-ran --format json --filter-category cxx_link_executable 2>/dev/null |
+    python3 -c '
+import json, shlex, sys
+for line in sys.stdin:
+    command = json.loads(line)["reproducer"]["details"]["command"]
+    print(shlex.join([*command, "-Wl,--trace", "-o", "/dev/null"]))' |
+    xargs -P 4 -d '\n' -n 1 sh -c | sed 's/(.*//'
+}
 if [ "$(uname -s)" = Linux ]; then
+  links=$(linked)
+  [[ "$links" == *libc.so* ]] || { echo "no link says what it read"; exit 1; }
   unlisted=$(comm -23 \
-    <(find buck-out/rme -path '*__dep_files_intermediaries__*' -type f -exec cat {} + | tr -s ' \\' '\n' |
-      grep '^/' | grep -v "^$PWD/" | xargs realpath -s | sort -u) \
+    <({ compiled; echo "$links"; } | grep '^/' | grep -v "^$PWD/" | sort -u | xargs realpath -s | sort -u) \
     <(tools/toolchain.sh /usr/bin/clang++-18 /usr/bin/llvm-ar-18 | sed -n 's|^[0-9a-f]\{64\}  ||p' | xargs realpath -s | sort -u))
-  [ -z "$unlisted" ] || { echo "compiles read files that tools/toolchain.sh does not list:"; echo "$unlisted"; exit 1; }
+  [ -z "$unlisted" ] || { echo "$mode reads files that tools/toolchain.sh does not list:"; echo "$unlisted"; exit 1; }
 fi
 
 cd "$other/tree"
