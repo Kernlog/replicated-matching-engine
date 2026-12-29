@@ -185,28 +185,36 @@ TEST(Node, WipedFollowerRecoversAndClearsItsMarker) {
 }
 
 // Recovery ends in memory before the entries and the vote that ended it are on disk. A crash in
-// between must come back as a node that still knows it lost state.
+// between must come back as a node that still knows it lost state. The write before those is let
+// through, so waiting for anything but the last one drops the marker too early.
 TEST(Node, LostStateMarkerOutlivesTheWritesRecoveryDependsOn) {
   const io::TempDir dir;
   const std::filesystem::path marker = dir.path() / "LOST_STATE";
   std::ofstream(marker).flush();
   ScriptedLeader leader;
   std::atomic<bool> disk_runs{false};
+  std::atomic<int> syncs{0};
   Node node(leader.follower(dir.path()));
-  node.before_sync([&disk_runs] { disk_runs.wait(false); });
+  node.before_sync([&] {
+    if (syncs.fetch_add(1) > 0) {
+      disk_runs.wait(false);
+    }
+  });
   node.start();
   leader.connect(node);
   EXPECT_TRUE(LocalCluster::eventually([&] {
     leader.send(ScriptedLeader::kPeer, consensus::VoteResponse{.granted = false, .pre_vote = true});
-    return node.status().term == ScriptedLeader::kTerm.value();
+    return node.status().term == ScriptedLeader::kTerm.value() && syncs.load() == 1;
   }));
   for (const std::uint64_t index : {1U, 2U}) {
     EXPECT_TRUE(LocalCluster::eventually([&] {
       leader.append(index, index);
       return node.status().commit == index;
     }));
-    EXPECT_TRUE(std::filesystem::exists(marker)) << "nothing is durable yet, commit " << index;
+    EXPECT_TRUE(std::filesystem::exists(marker)) << "only the term is durable, commit " << index;
     EXPECT_TRUE(node.status().recovering);
+    // Once the second sync has begun, the core can see the first one done.
+    EXPECT_TRUE(LocalCluster::eventually([&] { return syncs.load() == 2; }));
   }
   disk_runs.store(true);
   disk_runs.notify_all();
