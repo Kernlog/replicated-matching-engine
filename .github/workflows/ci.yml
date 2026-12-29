@@ -102,6 +102,22 @@ jobs:
           path: ${{ runner.temp }}/build-cache
           key: build-cache-${{ matrix.mode }}-${{ github.sha }}
 
+  # The same checks as tidy, but only for the files a change can affect.
+  buck2-tidy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/buck2
+        with:
+          cache-key: build-cache-tidy
+      - run: tools/buck2 tidy
+      - if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/build-cache
+          key: build-cache-tidy-${{ github.sha }}
+
   buck2-parity:
     needs: [build-test, buck2]
     runs-on: ubuntu-24.04
