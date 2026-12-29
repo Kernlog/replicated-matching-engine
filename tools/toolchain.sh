@@ -17,7 +17,7 @@ includes=$({
   git grep -hoE '^#include <[^>]+>' -- '*.cpp' '*.hpp' 2>/dev/null ||
     grep -rhoE '^#include <[^>]+>' --include='*.[ch]pp' --exclude-dir={buck-out,build,vcpkg,vcpkg_installed} .
   printf '#include <%s>\n' bits/stdc++.h coroutine cxxabi.h experimental/{source_location,string_view} \
-    linux/{futex,version}.h net/if.h netdb.h netinet/tcp.h poll.h regex.h stdio.h \
+    linux/{futex,version}.h net/if.h netdb.h netinet/tcp.h poll.h regex.h sanitizer/common_interface_defs.h stdio.h \
     sys/{epoll,eventfd,ioctl,personality,stat,timerfd,un,wait}.h
 } | sort -u)
 
@@ -43,15 +43,20 @@ linked() {
 list() {
   local ld libraries
   ld=$("$cxx" -print-prog-name="$(linux && echo ld.lld || echo ld)")
-  printf '%s\n' "$cxx" "$ar" "$ld" ${tidy:+"$tidy"}
+  printf '%s\n' "$cxx" "$ar" "$ld"
   headers
-  # It finds clang's own headers beside itself, which need not be the compiler's.
-  [ -z "$tidy" ] || find "$(dirname "$(realpath "$tidy")")/../lib/clang/" -path '*/include/*' -type f | sort
+  find "$("$cxx" -print-resource-dir)/share" -type f 2>/dev/null | sort  # what the sanitizers skip
   if linux; then
-    ldd "$cxx" "$ar" "$ld" ${tidy:+"$tidy"} | sed -n 's|.* => \(/[^ ]*\).*|\1|p' | sort -u
+    ldd "$cxx" "$ar" "$ld" | sed -n 's|.* => \(/[^ ]*\).*|\1|p' | sort -u
     libraries=$(linked)
     [[ "$libraries" == *libc.so* && "$libraries" == *libstdc++* ]] || { echo "$0: cannot list what a link reads" >&2; exit 2; }
     printf '%s\n' "$libraries"
+  fi
+  if [ -n "$tidy" ]; then
+    echo "$tidy"
+    if linux; then ldd "$tidy" | sed -n 's|.* => \(/[^ ]*\).*|\1|p' | sort -u; fi
+    # It finds clang's own headers beside itself, which need not be the compiler's.
+    find "$(dirname "$(realpath "$tidy")")/../lib/clang/" -path '*/include/*' -type f | sort
   fi
 }
 
