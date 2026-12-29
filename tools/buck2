@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Buck2 at a pinned version, with a cache that cannot return another compiler's output or hang.
-#   tools/buck2 build //...        tools/buck2 test //tests/...        tools/buck2 tidy
-# RME_CACHE=off skips the cache. RME_CXX picks the compiler. RME_SALT=x starts an empty cache.
+#   tools/buck2 build //...        tools/buck2 test //tests/...
+#   tools/buck2 toolchain          lists what the toolchain adds to the cache's keys
+# RME_CACHE=off skips the cache. RME_CXX=clang++-18 builds with that clang instead of the pinned one.
+# RME_SALT=x starts an empty cache.
 set -euo pipefail
 version=2026-12-15
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -33,23 +35,33 @@ buck2=("$buck2" --isolation-dir rme)
 command=${1:-help}
 [ $# -eq 0 ] || shift
 case "$command" in
-  build | test | run | install | targets | cquery | aquery | tidy) ;;
+  build | test | run | install | targets | cquery | aquery | toolchain | tidy) ;;
   *) exec "${buck2[@]}" "$command" "$@" ;;
 esac
+
+find_tool() { command -v "$1" || { echo "tools/buck2: $1 not found" >&2; exit 2; }; }
+if [ "$(uname -s)" = Linux ]; then
+  cxx=${RME_CXX:-$(tools/llvm.py)/bin/clang++}
+  ar=$(find_tool "${cxx/clang++/llvm-ar}")
+else
+  cxx=${RME_CXX:-clang++}
+  ar=$(find_tool ar)
+fi
+cxx=$(find_tool "$cxx")
+
+# The sanitizers look for llvm-symbolizer in PATH, and print bare addresses without it.
+export PATH="$PATH:${cxx%/*}"
 
 # Compilers read variables such as CPATH from Buck2's daemon, and no cache key covers them. So the
 # daemon gets a fixed environment, and its own isolation dir keeps plain buck2 from starting it.
 if [[ "$("${buck2[@]}" status 2>/dev/null)" != *'"process_info"'* ]]; then
-  env -i HOME="$HOME" USER="${USER:-}" PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \
+  env -i HOME="$HOME" USER="${USER:-}" PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${cxx%/*}" \
     "${buck2[@]}" audit cell >/dev/null 2>&1
 fi
 
-find_tool() { command -v "$1" || { echo "tools/buck2: $1 not found" >&2; exit 2; }; }
-cxx=$(find_tool "${RME_CXX:-$([ "$(uname -s)" = Linux ] && echo clang++-18 || echo clang++)}")
-ar=$(find_tool "$([ "$(uname -s)" = Linux ] && echo llvm-ar-18 || echo ar)")
-
 # Actions run these exact paths, and everything they bring along is part of every key.
 toolchain=$(tools/toolchain.sh "$cxx" "$ar")
+[ "$command" != toolchain ] || { echo "$toolchain"; exit; }
 id=$(sha256 <<< "$toolchain${RME_SALT:-}" | cut -c1-16)
 args=(-c "rme.cxx=$cxx" -c "rme.ar=$ar" -c "rme.toolchain_id=$id")
 
