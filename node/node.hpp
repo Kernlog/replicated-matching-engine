@@ -65,7 +65,7 @@ struct NodeStatus {
 // storage thread and holds every message and apply that depends on them until they are durable.
 class Node {
  public:
-  using OutcomeHandler = std::function<void(std::uint64_t index, const engine::Outcome&)>;
+  using OutcomeHandler = std::function<void(std::uint64_t index, const engine::LentOutcome&)>;
   // first_seq numbers the entry's first sequenced record (see Replica::sequenced).
   using EntryHandler = std::function<void(const consensus::Entry&, std::uint64_t first_seq)>;
   using SnapshotHandler = std::function<void(std::uint64_t applied, std::uint64_t next_seq,
@@ -143,7 +143,6 @@ class Node {
   bool sent_ = false;
   std::uint64_t reported_refusals_ = 0;
   std::chrono::steady_clock::time_point next_report_;
-  std::vector<engine::Outcome> outcomes_;
   struct alignas(kFalseSharingRange) Published {
     std::atomic<consensus::Role> role{consensus::Role::kFollower};
     std::atomic<std::uint32_t> leader{0};

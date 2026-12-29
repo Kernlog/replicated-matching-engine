@@ -181,70 +181,67 @@ TEST(Gateway, RefusesClientsUntilItsNodeIsStarted) {
   node.stop();
 }
 
-// A stopped gateway drains nothing; the core must keep going instead of spinning on a full ring.
-TEST(Gateway, StoppedGatewayDropsAcksInsteadOfBlockingTheCore) {
-  Gateway gateway("127.0.0.1", 0);
-  const node::Node::OutcomeHandler handler = gateway.outcome_handler();
+// A gateway that drains nothing any more but still has a client, and no core that hands it acks but
+// the test.
+struct StalledGateway : ::testing::Test {
+  StalledGateway() : gateway("127.0.0.1", 0) {
+    node::NodeConfig config;
+    config.id = consensus::NodeId(1);
+    config.data_dir = dir.path();
+    config.members = {{.id = config.id, .host = "127.0.0.1", .port = 0}};
+    node::Node node(config, gateway.outcome_handler());
+    node.start();
+    gateway.start(node);
+    EXPECT_TRUE(LocalCluster::eventually([&] {
+      return node.status().role == consensus::Role::kLeader && node.status().applied > 0;
+    }));
+    client.emplace(gateway.port());
+    session = client->open_session(1);
+    gateway.stop();
+    node.stop();
+  }
+
+  void ack(std::uint64_t to, std::uint64_t seq, const std::vector<engine::Event>& events) {
+    gateway.outcome_handler()(
+        seq, engine::LentOutcome(to, seq, engine::SessionResult::kApplied, events));
+  }
+
+  io::TempDir dir;
+  Gateway gateway;
+  std::optional<Wire> client;
+  std::uint64_t session = 0;
+};
+
+// The core must keep going instead of spinning on a full ring.
+TEST_F(StalledGateway, DropsAcksInsteadOfBlockingTheCore) {
   constexpr std::uint64_t kOutcomes = 4 * Gateway::kMaxInFlight;
-  for (std::uint64_t i = 1; i <= kOutcomes; ++i) {
-    handler(i, engine::Outcome{
-                   .client = 1, .seq = i, .result = engine::SessionResult::kApplied, .events = {}});
+  for (std::uint64_t seq = 1; seq <= kOutcomes; ++seq) {
+    ack(session, seq, {});
   }
   EXPECT_GT(gateway.dropped_acks(), 0U);
   EXPECT_LT(gateway.dropped_acks(), kOutcomes);
 }
 
 // The ring has room for thousands of acks, and one can hold a fill for every order of the book.
-TEST(Gateway, LargeAcksCannotFillTheRing) {
-  Gateway gateway("127.0.0.1", 0);
-  const node::Node::OutcomeHandler handler = gateway.outcome_handler();
+TEST_F(StalledGateway, LargeAcksCannotFillTheRing) {
   constexpr std::uint64_t kLarge = 200;
   const std::vector<engine::Event> fills(10'000, engine::Fill{});
-  for (std::uint64_t i = 1; i <= kLarge; ++i) {
-    handler(i,
-            engine::Outcome{
-                .client = 1, .seq = i, .result = engine::SessionResult::kApplied, .events = fills});
+  for (std::uint64_t seq = 1; seq <= kLarge; ++seq) {
+    ack(session, seq, fills);
   }
   const std::uint64_t dropped = gateway.dropped_acks();
   EXPECT_GE(dropped, kLarge - Gateway::kMaxUnsentBytes / (fills.size() * sizeof(engine::Event)));
   EXPECT_LT(dropped, kLarge);
-  handler(kLarge + 1, engine::Outcome{.client = 2,
-                                      .seq = 1,
-                                      .result = engine::SessionResult::kApplied,
-                                      .events = {engine::Accepted{}}});
+  ack(session, kLarge + 1, {engine::Accepted{}});
   EXPECT_EQ(gateway.dropped_acks(), dropped);
 }
 
-// Acks refused for want of a slot, in all larger than the ring may get, leave it all its room.
-TEST(Gateway, AcksThatFindTheRingFullTakeNoneOfItsBytes) {
-  Gateway gateway("127.0.0.1", 0);
-  const node::Node::OutcomeHandler handler = gateway.outcome_handler();
-  const engine::Outcome outcome{.client = 1,
-                                .seq = 1,
-                                .result = engine::SessionResult::kApplied,
-                                .events = {engine::Accepted{}}};
-  engine::Outcome large = outcome;
-  large.events.resize(Gateway::kMaxUnsentBytes / sizeof(engine::Event));
-  constexpr std::size_t kRefused = Gateway::kMaxUnsentBytes / sizeof(engine::Event) + 1;
-  for (std::size_t i = 0; i < 2 * Gateway::kMaxInFlight + kRefused; ++i) {
-    handler(1, outcome);
+// Every follower applies every command, and none of its clients wait for them.
+TEST_F(StalledGateway, QueuesNothingForASessionWithoutAConnection) {
+  for (std::uint64_t seq = 1; seq <= 4 * Gateway::kMaxInFlight; ++seq) {
+    ack(session + 1, seq, {});
   }
-  EXPECT_EQ(gateway.dropped_acks(), kRefused);
-  const io::TempDir dir;
-  node::NodeConfig config;
-  config.id = consensus::NodeId(1);
-  config.data_dir = dir.path();
-  config.members = {{.id = config.id, .host = "127.0.0.1", .port = 0}};
-  node::Node node(config);
-  gateway.start(node);
-  EXPECT_TRUE(LocalCluster::eventually(
-      [&] {
-        const std::uint64_t before = gateway.dropped_acks();
-        handler(1, large);
-        return gateway.dropped_acks() == before;
-      },
-      std::chrono::seconds(20)));
-  gateway.stop();
+  EXPECT_EQ(gateway.dropped_acks(), 0U);
 }
 
 TEST(Gateway, ClosedConnectionsLeaveNoRoutes) {
@@ -264,6 +261,67 @@ TEST(Gateway, ClosedConnectionsLeaveNoRoutes) {
   EXPECT_TRUE(
       LocalCluster::eventually([&] { return gateway->routes() == 0; }, std::chrono::seconds(5)))
       << gateway->routes();
+}
+
+// Enough sessions to share every slot of the table the core reads.
+TEST(Gateway, ClosingOtherSessionsConnectionsKeepsASessionsAcks) {
+  const Gateway* gateway = nullptr;
+  LocalCluster cluster(1,
+                       [&](std::uint32_t, node::Node&, Gateway& started) { gateway = &started; });
+  ASSERT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
+  Wire wire(cluster.client_port(1));
+  const std::uint64_t session = wire.open_session(1);
+  constexpr std::uint64_t kOthers = 60'000;
+  {
+    Wire other(cluster.client_port(1));
+    for (std::uint64_t first = 1; first <= kOthers; first += 1000) {
+      std::vector<codec::ClientRecordBytes> records;
+      for (std::uint64_t id = first; id < first + 1000; ++id) {
+        records.push_back(codec::encode(
+            engine::ClientCommand{.client = id, .seq = 1, .command = engine::Cancel{OrderId(1)}}));
+      }
+      other.submit_all(records);
+      for (std::size_t i = 0; i < records.size(); ++i) {
+        other.next_ack();
+      }
+    }
+    EXPECT_EQ(gateway->routes(), kOthers + 1);
+  }
+  ASSERT_TRUE(LocalCluster::eventually([&] { return gateway->routes() == 1; }));
+  wire.submit(codec::encode(
+      engine::ClientCommand{.client = session, .seq = 1, .command = engine::Cancel{OrderId(1)}}));
+  EXPECT_EQ(wire.next_ack().result, engine::SessionResult::kApplied);
+}
+
+TEST(Gateway, QueuesNothingForASessionWhoseConnectionClosed) {
+  const io::TempDir dir;
+  Gateway gateway("127.0.0.1", 0);
+  node::NodeConfig config;
+  config.id = consensus::NodeId(1);
+  config.data_dir = dir.path();
+  config.members = {{.id = config.id, .host = "127.0.0.1", .port = 0}};
+  node::Node node(config, gateway.outcome_handler());
+  node.start();
+  gateway.start(node);
+  ASSERT_TRUE(LocalCluster::eventually(
+      [&] { return node.status().role == consensus::Role::kLeader && node.status().applied > 0; }));
+  std::uint64_t session = 0;
+  {
+    Wire old(gateway.port());
+    session = old.open_session(1);
+    Wire wire(gateway.port());
+    wire.submit(codec::encode(
+        engine::ClientCommand{.client = session, .seq = 1, .command = engine::Cancel{OrderId(1)}}));
+    wire.next_ack();
+  }
+  ASSERT_TRUE(LocalCluster::eventually([&] { return gateway.routes() == 0; }));
+  gateway.stop();
+  node.stop();
+  for (std::uint64_t seq = 1; seq <= 4 * Gateway::kMaxInFlight; ++seq) {
+    gateway.outcome_handler()(
+        seq, engine::LentOutcome(session, seq, engine::SessionResult::kApplied, {}));
+  }
+  EXPECT_EQ(gateway.dropped_acks(), 0U);
 }
 
 TEST(Gateway, RegistrationThatNeverCommitsIsFreedWithItsConnection) {

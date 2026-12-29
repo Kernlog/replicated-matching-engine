@@ -90,12 +90,12 @@ class LocalCluster {
     config.raft.election_ticks = 100;
     auto& sink = outcomes_[id - 1];
     gateways_[id - 1] = std::make_unique<gateway::Gateway>("127.0.0.1", client_ports_[id - 1]);
-    nodes_[id - 1] =
-        std::make_unique<Node>(config, [&sink, forward = gateways_[id - 1]->outcome_handler()](
-                                           std::uint64_t index, const engine::Outcome& outcome) {
+    nodes_[id - 1] = std::make_unique<Node>(
+        config, [&sink, forward = gateways_[id - 1]->outcome_handler()](
+                    std::uint64_t index, const engine::LentOutcome& outcome) {
           forward(index, outcome);
           const std::scoped_lock lock(sink.mutex);
-          sink.recorded.push_back({index, outcome});
+          sink.recorded.push_back({index, outcome.keep()});
         });
     if (configure_) {
       configure_(id, *nodes_[id - 1], *gateways_[id - 1]);

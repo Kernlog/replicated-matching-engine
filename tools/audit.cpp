@@ -94,7 +94,7 @@ class Violations {
   std::uint64_t count_ = 0;
 };
 
-std::uint64_t events_digest(const std::vector<rme::engine::Event>& events) {
+std::uint64_t events_digest(std::span<const rme::engine::Event> events) {
   rme::Hasher hasher;
   for (const rme::engine::Event& event : events) {
     for (const std::uint64_t word : rme::engine::to_words(event)) {
@@ -252,17 +252,14 @@ void replay(Node& node, const std::set<std::uint64_t>& snapshot_indexes) {
   if (node.snapshot) {
     node.hash_at[node.base()] = state_digest(replica);
   }
-  std::vector<rme::engine::Outcome> outcomes;
   for (const Entry& entry : node.log) {
     const std::uint64_t index = entry.index.value();
-    outcomes.clear();
-    replica.apply(index, entry.data, outcomes);
-    for (const rme::engine::Outcome& outcome : outcomes) {
+    replica.apply(index, entry.data, [&](const rme::engine::LentOutcome& outcome) {
       if (outcome.result == rme::engine::SessionResult::kApplied) {
         node.applied[{outcome.client, outcome.seq}].push_back(
             {.index = index, .digest = events_digest(outcome.events)});
       }
-    }
+    });
     if (index % 64 == 0 || snapshot_indexes.contains(index)) {
       node.hash_at[index] = state_digest(replica);
     }

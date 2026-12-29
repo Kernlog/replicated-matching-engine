@@ -53,7 +53,6 @@ class Subscriber {
   std::uint64_t next_seq_ = 1;
   std::vector<std::byte> assembling_;
   std::map<std::uint64_t, Message> buffered_;
-  std::vector<engine::Outcome> outcomes_;
   SubscriberStats stats_;
 };
 

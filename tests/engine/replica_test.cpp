@@ -10,6 +10,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -181,6 +182,21 @@ TEST(ReplicaTest, DuplicateReturnsCachedEventsWithoutEffect) {
   EXPECT_EQ(replica.applied_index(), 4U);
 }
 
+static_assert(!std::is_copy_constructible_v<LentOutcome>);
+static_assert(!std::is_move_constructible_v<LentOutcome>);
+
+TEST(ReplicaTest, AResultOutlivesTheCommandsThatFollowIt) {
+  Replica replica;
+  const std::uint64_t id = registered(replica, 1);
+  std::vector<Outcome> kept;
+  replica.apply(2, batch({from(id, 1, buy(1, 100, 10)), from(id, 2, Cancel{OrderId(1)})}),
+                [&](const LentOutcome& outcome) { kept.push_back(outcome.keep()); });
+  apply(replica, 3, batch({from(id, 3, Cancel{OrderId(1)})}));
+  ASSERT_EQ(kept.size(), 2U);
+  EXPECT_EQ(kept.front().events, (std::vector<Event>{Accepted{OrderId(1)}}));
+  EXPECT_EQ(kept.back().events, (std::vector<Event>{Cancelled{OrderId(1), Qty(10)}}));
+}
+
 TEST(ReplicaTest, StaleOutOfOrderAndUnknownSessionsHaveNoEffect) {
   Replica replica;
   const std::uint64_t id = registered(replica, 1);
@@ -243,6 +259,8 @@ TEST(ReplicaTest, RegistrationIdsAreUniqueAndDeterministic) {
     }
   }
   EXPECT_EQ(ids.size(), 9U);
+  // Every node must give the same id, whatever its version: entry 9, record 3.
+  EXPECT_EQ(ids.back(), 9'437'187U);
   EXPECT_EQ(std::set(ids.begin(), ids.end()).size(), ids.size());
 
   Replica replica;

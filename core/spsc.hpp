@@ -50,6 +50,15 @@ class SpscQueue {
 
   [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
 
+  // Producer side: whether the next try_push will fail, for values that are expensive to build.
+  [[nodiscard]] bool full() noexcept {
+    const std::uint64_t tail = producer_.tail.load(std::memory_order_relaxed);
+    if (tail - producer_.head_cache == capacity_) {
+      producer_.head_cache = consumer_.head.load(std::memory_order_acquire);
+    }
+    return tail - producer_.head_cache == capacity_;
+  }
+
   bool try_push(T&& value) noexcept {
     const std::uint64_t tail = producer_.tail.load(std::memory_order_relaxed);
     if (tail - producer_.head_cache == capacity_) {

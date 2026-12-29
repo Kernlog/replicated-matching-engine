@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -33,6 +34,31 @@ struct Outcome {
   friend bool operator==(const Outcome&, const Outcome&) = default;
 };
 
+// An outcome on loan: its events are the session's own, and the session's next command overwrites
+// them. It can be neither copied nor moved, so it cannot leave the call it was lent for; keep()
+// makes the copy that can.
+class LentOutcome {
+ public:
+  LentOutcome(std::uint64_t from, std::uint64_t number, SessionResult how,
+              std::span<const Event> what) noexcept
+      : client(from), seq(number), result(how), events(what) {}
+  LentOutcome(const LentOutcome&) = delete;
+  LentOutcome& operator=(const LentOutcome&) = delete;
+  LentOutcome(LentOutcome&&) = delete;
+  LentOutcome& operator=(LentOutcome&&) = delete;
+  ~LentOutcome() = default;
+
+  [[nodiscard]] Outcome keep() const {
+    return {
+        .client = client, .seq = seq, .result = result, .events = {events.begin(), events.end()}};
+  }
+
+  const std::uint64_t client;
+  const std::uint64_t seq;
+  const SessionResult result;
+  const std::span<const Event> events;
+};
+
 struct ReplicaConfig {
   BookConfig book;
   std::uint64_t session_ttl_entries = 1U << 20U;
@@ -50,6 +76,10 @@ class Replica {
  public:
   explicit Replica(ReplicaConfig config = {});
 
+  using Sink = std::function<void(const LentOutcome&)>;
+
+  // An entry can ask for a thousand large results, so they are lent one at a time.
+  void apply(std::uint64_t log_index, std::span<const std::byte> batch, const Sink& sink);
   void apply(std::uint64_t log_index, std::span<const std::byte> batch, std::vector<Outcome>& out);
 
   [[nodiscard]] std::uint64_t hash() const;
@@ -68,9 +98,8 @@ class Replica {
 
   void expire(std::uint64_t log_index);
   void touch(std::uint64_t id, Session& session, std::uint64_t log_index);
-  [[nodiscard]] Outcome open_session(std::uint64_t log_index, std::uint64_t position,
-                                     std::uint64_t nonce);
-  [[nodiscard]] Outcome execute(std::uint64_t log_index, const ClientCommand& command);
+  [[nodiscard]] std::uint64_t open_session(std::uint64_t log_index, std::uint64_t position);
+  void execute(std::uint64_t log_index, const ClientCommand& command, const Sink& sink);
 
   ReplicaConfig config_;
   OrderBook book_;
