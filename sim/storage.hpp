@@ -29,6 +29,8 @@ class Storage {
   void crash(Crash mode, Rng& rng);
   void restarted();
 
+  [[nodiscard]] bool saving_snapshot() const;
+
   [[nodiscard]] Disk& disk() noexcept { return disk_; }
   [[nodiscard]] const Disk& disk() const noexcept { return disk_; }
 

@@ -17,6 +17,7 @@
 #include "sim/engine_machine.hpp"
 #include "sim/event_queue.hpp"
 #include "sim/network.hpp"
+#include "sim/situations.hpp"
 #include "sim/storage.hpp"
 
 namespace rme::sim {
@@ -93,6 +94,7 @@ struct SimStats {
   ClientStats clients;
   Time recovered_after = Time(0);
   NetworkStats network;
+  SituationCounts reached{};
   std::vector<std::string> violations;
 };
 
@@ -155,6 +157,10 @@ class Cluster {
   void crash(std::size_t i, Crash mode);
   void restart(std::size_t i);
   [[nodiscard]] bool roll(std::uint32_t one_in);
+  void note(Situation situation) noexcept;
+  void step(std::size_t i, const consensus::Message& message);
+  void note_crash(std::size_t i);
+  void note_leader(std::size_t i);
 
   SimConfig config_;
   Rng rng_;

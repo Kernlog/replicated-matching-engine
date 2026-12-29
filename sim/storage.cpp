@@ -1,5 +1,6 @@
 #include "sim/storage.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <iterator>
 
@@ -50,6 +51,11 @@ void Storage::crash(Crash mode, Rng& rng) {
 void Storage::restarted() {
   synced_ = 0;
   disk_.restarted();
+}
+
+bool Storage::saving_snapshot() const {
+  return std::ranges::any_of(
+      syncing_, [](const consensus::Write& write) { return write.snapshot.has_value(); });
 }
 
 void Storage::stage(const consensus::Write& write) {
