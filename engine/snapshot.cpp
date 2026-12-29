@@ -37,6 +37,10 @@ std::vector<std::byte> snapshot(const OrderBook& book) {
   return std::move(out).seal();
 }
 
+std::uint64_t max_snapshot_bytes(const BookConfig& config) {
+  return wire::kHeaderSize + 2 * sizeof(std::uint64_t) + config.max_orders * kOrderSize;
+}
+
 std::optional<OrderBook> restore(std::span<const std::byte> bytes, BookConfig config) {
   wire::Reader in(bytes, kSnapshotVersion);
   const std::uint64_t bids = in.u64();

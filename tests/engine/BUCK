@@ -18,7 +18,8 @@ rme_cxx_tests(
     srcs = ["alloc_test.cpp"],
     deterministic = True,
     deps = [
-        "//engine:engine",
+        "//codec:codec",
+        "//engine:replica",
         "//testing:testing",
     ],
     target_compatible_with = NO_SANITIZERS,

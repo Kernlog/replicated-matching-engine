@@ -29,6 +29,7 @@
 
 #include "engine/event_words.hpp"
 #include "io/frame.hpp"
+#include "io/raft_codec.hpp"
 #include "testing/command_stream.hpp"
 #include "tests/node/cluster.hpp"
 
@@ -113,16 +114,20 @@ class Wire {
 
   [[nodiscard]] std::uint16_t port() const { return socket_.local_endpoint().port(); }
 
-  // As over a slow link, of 0.8 MB a second at most.
-  Ack next_ack_in_pieces() {
+  // As over a link of 0.2 MB a second, until enough() is true.
+  template <typename Enough>
+  Ack next_ack_slowly(Enough enough) {
     for (;;) {
       if (const std::optional<io::Frame> frame = decoder_.next()) {
         return decode_ack(frame->body).value_or(Ack{});
       }
+      const bool slowly = !enough();
       const std::span<std::byte> space = decoder_.writable();
-      decoder_.commit(
-          socket_.read_some(asio::buffer(space.data(), std::min<std::size_t>(space.size(), 4096))));
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      decoder_.commit(socket_.read_some(asio::buffer(
+          space.data(), slowly ? std::min<std::size_t>(space.size(), 1024) : space.size())));
+      if (slowly) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
     }
   }
 
@@ -867,8 +872,9 @@ TEST(GatewayLimits, BoundsTheRepliesThatAllClientsLeaveUnread) {
   EXPECT_LE(most, kUnsent + kAckBytes + (kDeaf + 1) * Gateway::kPauseUnsentBytes);
 }
 
-// Rests orders and has one session sweep them all, so that any connection can ask for that large
-// result again.
+// Rests orders and has one session sweep them all, so that a connection can ask for that large
+// result again. The ack goes to the last connection to use the session, so clients that ask at the
+// same time need one each.
 codec::ClientRecordBytes large_result(Wire& wire, std::uint64_t maker, std::uint64_t& seq,
                                       std::uint64_t orders) {
   const std::uint64_t first = 1'000'000 * (seq + 1);
@@ -935,17 +941,19 @@ TEST(GatewayLimits, AClientThatReadsGetsALargeResultWhileOthersHoldTheLimit) {
   const std::uint64_t maker = honest.open_session(1);
   std::uint64_t seq = 0;
   const codec::ClientRecordBytes large = large_result(honest, maker, seq, kOrders);
-  Hoarders hoarders(limited, large);
+  auto hoarders = std::make_unique<Hoarders>(limited, large_result(honest, maker, seq, kOrders));
   for (int round = 0; round < 5; ++round) {
     // The kernel takes the first result of each, and the gateway keeps the second.
     std::uint64_t held = 0;
     for (int added = 0; added < 40 && held + kResult <= kUnsent; ++added) {
-      held = hoarders.add(2);
+      held = hoarders->add(2);
     }
     ASSERT_GT(held + kResult, kUnsent);
     honest.submit(large);
     EXPECT_GT(honest.next_ack().events.size(), kOrders);
   }
+  hoarders.reset();
+  EXPECT_TRUE(LocalCluster::eventually([&] { return limited.gateway.unsent_bytes() == 0; }));
 }
 
 // It is owed as much as any of them, and for longer than most, but it is the only one that takes
@@ -958,23 +966,32 @@ TEST(GatewayLimits, AClientOnASlowLinkOutlastsThoseThatTakeNothing) {
   const std::uint64_t session = maker.open_session(1);
   std::uint64_t seq = 0;
   const codec::ClientRecordBytes large = large_result(maker, session, seq, kOrders);
+  const codec::ClientRecordBytes others_ask = large_result(maker, session, seq, kOrders);
   const std::unique_ptr<Wire> slow = Wire::slow(limited.gateway.port(), 65'536);
   std::atomic<int> added{0};
   const std::jthread others([&](const std::stop_token& stop) {
-    Hoarders hoarders(limited, large);
+    Hoarders hoarders(limited, others_ask);
     while (!stop.stop_requested()) {
       hoarders.add(2);
       ++added;
     }
   });
   ASSERT_TRUE(LocalCluster::eventually([&] { return added.load() > 8; }));
-  for (int i = 0; i < 3; ++i) {
-    const int before = added.load();
-    slow->submit(large);
-    ASSERT_GT(slow->next_ack_in_pieces().events.size(), kOrders);
-    // More of them than fit came after it asked.
-    EXPECT_GT(added.load(), before + 5);
-  }
+  slow->submit(large);
+  // Twice as many of them as fit come after it asked.
+  const int before = added.load();
+  const auto outnumbered = [&] { return added.load() > before + 10; };
+  EXPECT_GT(slow->next_ack_slowly(outnumbered).events.size(), kOrders);
+  EXPECT_TRUE(outnumbered());
+}
+
+TEST(GatewayLimits, AReplyLargerThanTheLimitGoesOut) {
+  const Limited limited(GatewayLimits{.unsent_bytes = 1});
+  Wire honest(limited.gateway.port());
+  const std::uint64_t maker = honest.open_session(1);
+  std::uint64_t seq = 0;
+  honest.submit(large_result(honest, maker, seq, 20'000));
+  EXPECT_GT(honest.next_ack().events.size(), 20'000U);
 }
 
 // Even if nobody else is left to close.
@@ -1253,6 +1270,70 @@ TEST(GatewayLimits, LeavesFilesForTheNode) {
   EXPECT_TRUE(LocalCluster::eventually([&] { return limited.gateway.clients() == 64; }));
   Wire refused(limited.gateway.port());
   EXPECT_THROW(refused.next_frame(), std::system_error);
+}
+
+// Encoding a frame that is too long ends the process. The state is built from commands, so that one
+// which grows in a new way shows here too.
+TEST(Protocol, TheLargestStateFitsAFrame) {
+  constexpr engine::ReplicaConfig kConfig;
+  constexpr std::uint64_t kOrders = kConfig.book.max_orders;
+  engine::Replica replica;
+  std::uint64_t opened = 0;
+  std::vector<std::byte> entry;
+  const auto apply = [&] {
+    replica.apply(replica.applied_index() + 1, entry,
+                  [&](const engine::LentOutcome& outcome) { opened = outcome.client; });
+    entry.clear();
+  };
+  const auto add = [&](const codec::ClientRecordBytes& record) {
+    entry.insert(entry.end(), record.begin(), record.end());
+    if (entry.size() >= 1000 * codec::kClientRecordSize) {
+      apply();
+    }
+  };
+  const auto open_session = [&] {
+    apply();
+    add(codec::encode_register());
+    apply();
+    return opened;
+  };
+  for (std::uint64_t i = 0; i < kConfig.max_sessions; ++i) {
+    add(codec::encode_register());
+  }
+  const std::uint64_t maker = open_session();
+  std::uint64_t seq = 0;
+  std::uint64_t order = 0;
+  const auto rest = [&](std::uint64_t orders) {
+    for (std::uint64_t i = 0; i < orders; ++i) {
+      add(command(maker, ++seq,
+                  engine::LimitOrder{OrderId(++order), Side::kSell, Price(100), Qty(1)}));
+    }
+  };
+  // The maker's result is one event, and a sweep's one for each order and one more.
+  for (std::uint64_t left = kConfig.max_result_events - 1; left > 1;) {
+    const std::uint64_t swept = std::min(kOrders, left - 1);
+    rest(swept);
+    add(command(
+        open_session(), 1,
+        engine::MarketOrder{OrderId(++order), Side::kBuy, Qty(static_cast<std::int64_t>(swept))}));
+    left -= swept + 1;
+  }
+  rest(kOrders);
+  apply();
+
+  const std::vector<std::byte> image = replica.snapshot();
+  EXPECT_EQ(image.size(), engine::max_snapshot_bytes(kConfig));
+  EXPECT_TRUE(engine::Replica::restore(image).has_value());
+  std::vector<std::byte> feed;
+  encode_snapshot({.applied = replica.applied_index(), .next_seq = 1, .image = image}, feed);
+  std::vector<std::byte> body;
+  io::encode_message({consensus::NodeId(1), consensus::NodeId(2), consensus::Term(1),
+                      consensus::InstallSnapshot{
+                          {consensus::Index(replica.applied_index()), consensus::Term(1), image},
+                          consensus::Incarnation(0)}},
+                     body);
+  std::vector<std::byte> peers;
+  io::encode_frame(io::kRaftFrame, body, peers);
 }
 
 TEST(Protocol, RedirectRoundTripsAndRejectsNonzeroPadding) {
