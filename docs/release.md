@@ -92,10 +92,36 @@ can take over depends on what changed since, so look before deploying, not after
 | what nodes send each other | **not node by node**: the versions refuse each other. Stop every node, then start all of them on the old image |
 | the WAL, snapshot or hard state | **not possible**: the old version cannot read the data, nor a snapshot a newer leader sends it. Fix forward |
 
-Two changes are in the second row, for the upgrade as well as the rollback, since each changed the
-peer frame type and all nodes have to move across it together:
-[#135](https://github.com/Kernlog/replicated-matching-engine/pull/135), and the limits on sessions and
-stored results (type 3).
+[#135](https://github.com/Kernlog/replicated-matching-engine/pull/135) is in the second row, for the
+upgrade as well as the rollback: it changed the peer frame type, so all nodes have to move across it
+together. The limits on sessions and results changed it again, and need more than that.
+
+### Upgrading to the limits on sessions and results
+
+Peer frame type 3 stands for a new rule: a replica forgets sessions past 524,288 and drops results past
+524,288 events. A node replays its log from its last snapshot, by the rules of the version it runs. If
+the state was ever past a limit, the old version applied commands that the new one refuses, and nodes
+that replay from different snapshots end up with different order books. An order that was acked can be
+missing on some of them. **Nothing detects this**: a node only refuses to start if the snapshot itself is
+past a limit.
+
+If the state cannot have been past a limit, stop every node, then start all of them on the new version.
+A `snapshot` file has 32 bytes for each session and 40 for each event of a result, so it stays below
+16 MB until the state is near one. If it may have been, first on the old version:
+
+1. Stop new registrations, and keep commands flowing until 2^20 more entries are committed. Sessions that
+   sent nothing meanwhile have then expired. An idle cluster writes no entries, so waiting is not enough.
+2. Check that the snapshots are below 16 MB again.
+3. Wait until every node has written a snapshot after that point, so that no node replays an older entry.
+4. Stop every node, then start all of them on the new version.
+
+Readers of the market data feed run the same rules on the same entries, and the feed does not say which
+version it comes from. Upgrade them together with the nodes.
+
+Going back has the same danger: once the new version has forgotten a session or dropped a result, the old
+one would replay those entries by its own rules. Stopping all nodes and starting them on the old image is
+safe only if that has not happened since the oldest of their snapshots, and nothing logs it. If the state
+may have reached a limit, treat this change as one of the third row, and fix forward.
 
 ## What is guaranteed
 

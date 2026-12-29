@@ -73,42 +73,48 @@ void Replica::apply(std::uint64_t log_index, std::span<const std::byte> batch,
 }
 
 void Replica::expire(std::uint64_t log_index) {
-  while (!by_last_index_.empty() &&
-         log_index - by_last_index_.begin()->first > config_.session_ttl_entries) {
+  while (sessions_.size() != 0 &&
+         log_index - least_used().begin()->first > config_.session_ttl_entries) {
     forget_oldest();
   }
 }
 
+std::set<Replica::Used>& Replica::uses(const Session& session) {
+  return session.events.empty() ? without_result_ : with_result_;
+}
+
+// The set that starts with the least recently used of all sessions.
+std::set<Replica::Used>& Replica::least_used() {
+  if (without_result_.empty() || with_result_.empty()) {
+    return with_result_.empty() ? without_result_ : with_result_;
+  }
+  return *with_result_.begin() < *without_result_.begin() ? with_result_ : without_result_;
+}
+
 void Replica::forget_oldest() {
-  const auto oldest = by_last_index_.begin();
-  result_events_ -= sessions_.find(oldest->second)->events.size();
-  sessions_.forget(oldest->second);
-  by_last_index_.erase(oldest);
+  std::set<Used>& uses = least_used();
+  RME_ASSERT(!uses.empty());
+  const std::uint64_t id = uses.begin()->second;
+  result_events_ -= sessions_.find(id)->events.size();
+  sessions_.forget(id);
+  uses.erase(uses.begin());
 }
 
 void Replica::drop_results() {
   while (result_events_ > config_.max_result_events) {
-    dropped_ = *by_last_index_.upper_bound(dropped_);
-    std::vector<Event>& events = sessions_.find(dropped_.second)->events;
+    RME_ASSERT(!with_result_.empty());
+    auto oldest = with_result_.extract(with_result_.begin());
+    std::vector<Event>& events = sessions_.find(oldest.value().second)->events;
     result_events_ -= events.size();
     events = std::vector<Event>();
-  }
-}
-
-void Replica::touch(std::uint64_t id, Session& session, std::uint64_t log_index) {
-  by_last_index_.erase({session.last_index, id});
-  session.last_index = log_index;
-  by_last_index_.emplace(log_index, id);
-  // A result dropped in this entry may have been that of a session with a higher id.
-  if (dropped_ >= Used(log_index, id)) {
-    dropped_ = {log_index, 0};
+    without_result_.insert(std::move(oldest));
   }
 }
 
 std::uint64_t Replica::open_session(std::uint64_t log_index, std::uint64_t position) {
   const std::uint64_t id = (log_index << kPositionBits) | position;
   sessions_.append(id, Session{.last_seq = 0, .last_index = log_index, .events = {}});
-  by_last_index_.emplace(log_index, id);
+  without_result_.emplace(log_index, id);
   if (sessions_.size() > config_.max_sessions) {
     forget_oldest();
   }
@@ -124,8 +130,9 @@ void Replica::execute(std::uint64_t log_index, const ClientCommand& command, con
   Session& session = *found;
   const SessionResult result = classify(command.seq, session.last_seq);
   if (result == SessionResult::kApplied) {
+    auto use = uses(session).extract({session.last_index, command.client});
     session.last_seq = command.seq;
-    touch(command.client, session, log_index);
+    session.last_index = log_index;
     result_events_ -= session.events.size();
     session.events.clear();
     book_.apply(command.command, session.events);
@@ -133,6 +140,8 @@ void Replica::execute(std::uint64_t log_index, const ClientCommand& command, con
     if (session.events.capacity() > kSpareEvents + 2 * session.events.size()) {
       session.events.shrink_to_fit();
     }
+    use.value().first = log_index;
+    uses(session).insert(std::move(use));
   }
   const bool answers = result == SessionResult::kApplied || result == SessionResult::kDuplicate;
   sink({command.client, command.seq, result,
@@ -225,7 +234,7 @@ std::optional<Replica> Replica::restore(std::span<const std::byte> bytes, Replic
   Replica replica(config, std::move(*book));
   replica.sessions_ = std::move(sessions);
   replica.sessions_.for_each([&](std::uint64_t id, const Session& session) {
-    replica.by_last_index_.emplace(session.last_index, id);
+    replica.uses(session).emplace(session.last_index, id);
   });
   replica.result_events_ = result_events;
   replica.applied_index_ = applied_index;
