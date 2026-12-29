@@ -1,0 +1,19 @@
+name: candidate
+description: Fetch the binaries and the image this release would ship; sets CANDIDATE and RME_IMAGE
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: candidate
+        path: ${{ runner.temp }}/candidate
+    - shell: bash
+      env:
+        CANDIDATE: ${{ runner.temp }}/candidate
+      run: |
+        (cd "$CANDIDATE" && sha256sum -c SHA256SUMS)
+        # Artifacts lose their modes.
+        chmod +x "$CANDIDATE/rme_node" "$CANDIDATE"/test-tools/*
+        loaded=$(docker load -i "$CANDIDATE/rme_node.image.tar")
+        echo "$loaded"
+        { echo "CANDIDATE=$CANDIDATE"; echo "RME_IMAGE=${loaded#Loaded image: }"; } >> "$GITHUB_ENV"

@@ -4,6 +4,8 @@
 #include <spdlog/spdlog.h>
 
 #include <CLI/CLI.hpp>
+#include <asio/ip/tcp.hpp>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <exception>
@@ -16,6 +18,7 @@
 #include "io/affinity.hpp"
 #include "md/publisher.hpp"
 #include "node/node.hpp"
+#include "node/version.hpp"
 
 namespace {
 
@@ -27,6 +30,17 @@ rme::io::PeerAddress parse_member(std::uint32_t id, std::string_view text) {
   return {.id = rme::consensus::NodeId(id),
           .host = std::string(text.substr(0, colon)),
           .port = static_cast<std::uint16_t>(std::stoul(std::string(text.substr(colon + 1))))};
+}
+
+// The shipped image has no shell to probe the port with.
+void check_health(const std::string& address) {
+  const std::size_t colon = address.rfind(':');
+  asio::ip::tcp::iostream stream;
+  stream.expires_after(std::chrono::seconds(1));
+  if (colon != std::string::npos) {
+    stream.connect(address.substr(0, colon), address.substr(colon + 1));
+  }
+  throw CLI::RuntimeError(colon != std::string::npos && stream ? 0 : 1);
 }
 
 sigset_t shutdown_signals() {
@@ -50,6 +64,10 @@ int main(int argc, char** argv) {
   std::string level = "info";
   std::string md_target;
   app.set_config("--config", "", "TOML or INI file with these options");
+  app.set_version_flag("--version", std::string(rme::node::version()));
+  app.add_option_function<std::string>("--healthcheck", check_health,
+                                       "Exit 0 if a node accepts clients at this host:port")
+      ->callback_priority(CLI::CallbackPriority::First);
   app.add_option("--id", id, "This node's id, its position in --member")->required();
   app.add_option("--data-dir", data_dir, "Directory for the WAL, hard state and snapshot")
       ->required();
@@ -112,6 +130,7 @@ int main(int argc, char** argv) {
     }
     node.start();
     gateway.start(node);
+    spdlog::info("{}", rme::node::version());
     spdlog::info("node {} started with {} members, data in {}", id, members.size(), data_dir);
     int signal = 0;
     sigwait(&signals, &signal);
