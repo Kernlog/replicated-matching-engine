@@ -31,6 +31,10 @@ constexpr auto kLostAckTimeout = std::chrono::seconds(1);
 // A command as its ack names it: the session, or 0 for a registration, and the seq.
 using CommandKey = std::pair<std::uint64_t, std::uint64_t>;
 
+std::size_t event_bytes(const std::vector<engine::Event>& events) noexcept {
+  return events.size() * sizeof(engine::Event);
+}
+
 template <typename Routes, typename Connection>
 void take_route(Routes& routes, std::set<std::uint64_t>& keys, std::uint64_t key,
                 const std::shared_ptr<Connection>& connection) {
@@ -101,13 +105,21 @@ std::uint16_t Gateway::port() const {
 
 node::Node::OutcomeHandler Gateway::outcome_handler() {
   // The core never waits on the gateway: with the ring full (a stalled or stopped gateway) the
-  // ack is dropped, and the client's resend of that seq gets the cached result back.
+  // ack is dropped, and the client's resend of that seq gets the cached result back. The events
+  // count too, because a ring of large acks holds gigabytes.
   return [this](std::uint64_t index, const engine::Outcome& outcome) {
+    const std::size_t bytes = event_bytes(outcome.events);
+    if (ring_bytes_.load(std::memory_order_relaxed) + bytes > kMaxUnsentBytes) {
+      dropped_acks_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    ring_bytes_.fetch_add(bytes, std::memory_order_relaxed);
     if (!acks_.try_push(Ack{.index = index,
                             .client = outcome.client,
                             .seq = outcome.seq,
                             .result = outcome.result,
                             .events = outcome.events})) {
+      ring_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
       dropped_acks_.fetch_add(1, std::memory_order_relaxed);
       return;
     }
@@ -251,6 +263,7 @@ void Gateway::on_submit(const std::shared_ptr<Connection>& connection,
 void Gateway::drain() {
   drain_posted_.store(false, std::memory_order_release);
   while (std::optional<Ack> ack = acks_.try_pop()) {
+    ring_bytes_.fetch_sub(event_bytes(ack->events), std::memory_order_relaxed);
     std::shared_ptr<Connection> connection;
     if (ack->result == engine::SessionResult::kRegistered) {
       if (const auto found = registering_.find(ack->seq); found != registering_.end()) {

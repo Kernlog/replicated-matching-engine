@@ -149,13 +149,34 @@ TEST(Gateway, FollowerRedirectsToTheLeaderWithoutSubmitting) {
 TEST(Gateway, StoppedGatewayDropsAcksInsteadOfBlockingTheCore) {
   Gateway gateway("127.0.0.1", 0);
   const node::Node::OutcomeHandler handler = gateway.outcome_handler();
-  constexpr std::uint64_t kOutcomes = 20'000;
+  constexpr std::uint64_t kOutcomes = 4 * Gateway::kMaxInFlight;
   for (std::uint64_t i = 1; i <= kOutcomes; ++i) {
     handler(i, engine::Outcome{
                    .client = 1, .seq = i, .result = engine::SessionResult::kApplied, .events = {}});
   }
   EXPECT_GT(gateway.dropped_acks(), 0U);
   EXPECT_LT(gateway.dropped_acks(), kOutcomes);
+}
+
+// The ring has room for thousands of acks, and one can hold a fill for every order of the book.
+TEST(Gateway, LargeAcksCannotFillTheRing) {
+  Gateway gateway("127.0.0.1", 0);
+  const node::Node::OutcomeHandler handler = gateway.outcome_handler();
+  constexpr std::uint64_t kLarge = 200;
+  const std::vector<engine::Event> fills(10'000, engine::Fill{});
+  for (std::uint64_t i = 1; i <= kLarge; ++i) {
+    handler(i,
+            engine::Outcome{
+                .client = 1, .seq = i, .result = engine::SessionResult::kApplied, .events = fills});
+  }
+  const std::uint64_t dropped = gateway.dropped_acks();
+  EXPECT_GE(dropped, kLarge - Gateway::kMaxUnsentBytes / (fills.size() * sizeof(engine::Event)));
+  EXPECT_LT(dropped, kLarge);
+  handler(kLarge + 1, engine::Outcome{.client = 2,
+                                      .seq = 1,
+                                      .result = engine::SessionResult::kApplied,
+                                      .events = {engine::Accepted{}}});
+  EXPECT_EQ(gateway.dropped_acks(), dropped);
 }
 
 TEST(Gateway, ClosedConnectionsLeaveNoRoutes) {
@@ -335,8 +356,11 @@ TEST_F(GatewayBacklog, DisconnectsAClientWhoseFewCommandsOweTooMuch) {
 // to go instead.
 TEST(Gateway, UnansweredCommandsDoNotKeepAClientFromItsRedirect) {
   std::array<const Gateway*, 3> gateways{};
+  node::NodeConfig config;
+  config.raft.max_uncommitted_entries = Gateway::kMaxInFlight + 1;
   LocalCluster cluster(
-      3, [&](std::uint32_t id, node::Node&, Gateway& started) { gateways.at(id - 1) = &started; });
+      3, [&](std::uint32_t id, node::Node&, Gateway& started) { gateways.at(id - 1) = &started; },
+      config);
   ASSERT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
   const std::uint32_t leader = cluster.leader().value_or(1);
   const Gateway& gateway = *gateways.at(leader - 1);

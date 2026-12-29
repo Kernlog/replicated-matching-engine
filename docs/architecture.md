@@ -33,6 +33,9 @@ flowchart LR
 | gateway | client sockets, ack routing | apply or propose itself |
 | md | UDP socket, packing | wait for subscribers |
 
+The gateway stops reading a client that is behind on its acks and lets TCP push back, so a client has
+to read while it sends. One that is owed too much even so is disconnected, and can reconnect and resend.
+
 Threads talk only through single-producer single-consumer rings (`core/spsc.hpp`): cached indices
 on separate 128-byte lines, acquire/release only, batch push and pop.
 

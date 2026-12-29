@@ -24,9 +24,13 @@ namespace rme::gateway {
 // command survives any minority of failures.
 class Gateway {
  public:
-  // PLACEHOLDER
+  // A client that does not read its acks is not read either, once this much waits for it or this
+  // many of its commands are unanswered. With 50 ms commits 4,096 commands cost a lone connection a
+  // third of its throughput and 16,384 cost nothing; that is half the ack ring, so no client can
+  // overflow it alone, and about 1.6 MB of ordinary acks. A few commands can still owe far more
+  // (sweeping a full book is a 2.6 MB ack), so past the last limit the connection is closed.
   static constexpr std::size_t kPauseUnsentBytes = std::size_t{256} << 10U;
-  static constexpr std::size_t kMaxInFlight = 4096;
+  static constexpr std::size_t kMaxInFlight = 16'384;
   static constexpr std::size_t kMaxUnsentBytes = std::size_t{16} << 20U;
 
   Gateway(const std::string& host, std::uint16_t port);
@@ -79,8 +83,9 @@ class Gateway {
   asio::io_context io_{1};
   asio::ip::tcp::acceptor acceptor_;
   node::Node* node_ = nullptr;
-  SpscQueue<Ack> acks_{8192};
+  SpscQueue<Ack> acks_{2 * kMaxInFlight};
   alignas(kFalseSharingRange) std::atomic<bool> drain_posted_{false};
+  std::atomic<std::size_t> ring_bytes_{0};
   std::atomic<std::uint64_t> dropped_acks_{0};
   std::atomic<std::uint64_t> routes_{0};
   std::atomic<std::uint64_t> unsent_bytes_{0};
