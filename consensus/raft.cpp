@@ -163,6 +163,12 @@ const Snapshot& Raft::compact(Index index, std::vector<std::byte> data) {
   return *snapshot_;
 }
 
+bool Raft::sent_to_all(Index index) const noexcept {
+  return std::ranges::none_of(progress_, [&](const Progress& peer) {
+    return peer.id != config_.id && (peer.probing || peer.next <= index);
+  });
+}
+
 void Raft::persisted(Index index) {
   persisted_ = std::min(std::max(persisted_, index), log_.last_index());
   if (role_ == Role::kLeader) {

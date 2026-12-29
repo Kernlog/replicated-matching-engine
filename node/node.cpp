@@ -237,6 +237,11 @@ void Node::maybe_compact() {
       (applied - compacted).value() < config_.snapshot_every) {
     return;
   }
+  // Cutting entries a live follower is about to be sent would cost it a snapshot; one that is down
+  // or slow holds the cut back for one more interval at most.
+  if (!raft_.sent_to_all(applied) && (applied - compacted).value() < 2 * config_.snapshot_every) {
+    return;
+  }
   io::StorageWork work;
   work.seq = ++seq_;
   work.snapshot = raft_.compact(applied, replica_.snapshot());

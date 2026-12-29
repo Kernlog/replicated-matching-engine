@@ -212,6 +212,31 @@ TEST(Node, CompactsWhileWritesAreAlwaysInFlight) {
   EXPECT_EQ(image ? image->applied_index() : 0, snapshot.index.value());
 }
 
+// With one entry in flight the leader stops sending as soon as the follower is gone, so everything
+// after that is unsent and holds the cut back, but only until the log is twice the interval.
+TEST(Node, DownFollowerHoldsTheCutBackOneIntervalAtMost) {
+  constexpr std::uint64_t kEvery = 64;
+  NodeConfig base = compacting();
+  base.snapshot_every = kEvery;
+  base.raft.max_entry_bytes = codec::kClientRecordSize;
+  base.raft.max_entries_per_append = 1;
+  base.raft.max_inflight = 1;
+  LocalCluster cluster(3, {}, base);
+  ASSERT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
+  const std::uint32_t leader = cluster.leader().value_or(1);
+  const std::uint64_t session = register_client(cluster, leader, 25);
+  cluster.stop(leader % 3 + 1);
+  testing::CommandStream stream(12);
+  submit_commands(cluster, leader, session, 1, 90, stream);
+  ASSERT_TRUE(
+      LocalCluster::eventually([&] { return cluster.node(leader).status().applied >= 90; }));
+  EXPECT_EQ(cluster.node(leader).status().snapshot_index, 0U);
+  submit_commands(cluster, leader, session, 91, 900, stream);
+  ASSERT_TRUE(LocalCluster::eventually([&] { return cluster.node(leader).status().applied >= 990; }));
+  const NodeStatus status = cluster.node(leader).status();
+  EXPECT_LT(status.applied, status.snapshot_index + 2 * kEvery);
+}
+
 // Raft's log jumps to an installed snapshot at once, the replica only after it is durable. In
 // between the replica is behind the log's snapshot point and there is nothing to compact.
 TEST(Node, DoesNotCompactWhileAnInstalledSnapshotIsHeld) {

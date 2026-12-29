@@ -60,8 +60,10 @@ on separate 128-byte lines, acquire/release only, batch push and pop.
 - Every `--snapshot-every` applied entries (default 100,000) the core snapshots the replica and
   compacts the log behind it. The cut is the replica's applied index, which trails Raft's while
   applies are held for storage, so compaction keeps up under continuous load and drops only entries
-  that are already durable. Closed WAL segments whose entries all sit below the latest snapshot
-  mark are deleted after the next sync, and synced segments are dropped from the page cache.
+  that are already durable. A leader that has yet to send some follower those entries waits for up
+  to one more interval, so while a node is down the log holds at most twice as much. Closed WAL
+  segments whose entries all sit below the latest snapshot mark are deleted after the next sync, and
+  synced segments are dropped from the page cache.
 - The replica counts sequenced records and its snapshot carries the count, so market data seqs
   continue across restarts and installed snapshots.
 

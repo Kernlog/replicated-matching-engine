@@ -58,6 +58,8 @@ class Raft {
   }
   // The same at an earlier index, for a state machine that trails applied().
   const Snapshot& compact(Index index, std::vector<std::byte> data);
+  // False on a leader that still has to send some member the entry at index, or does not know yet.
+  [[nodiscard]] bool sent_to_all(Index index) const noexcept;
 
   [[nodiscard]] NodeId id() const noexcept { return config_.id; }
   [[nodiscard]] Role role() const noexcept { return role_; }
