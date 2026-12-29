@@ -52,10 +52,12 @@ bazel-remote --dir ~/.cache/rme-build-cache --max_size 5 --grpc_address 127.0.0.
   `tools/buck2` greets it first and builds without a cache if it stays silent. If the server dies
   during a build, interrupt it and set `RME_CACHE=off`.
 - **Only `main` writes in CI.** Pull requests read what `main` built.
-- **Keys are checked every night.** `tools/check_reproducible.sh MODE` builds `//...` twice, in two
-  directories, and compares every target's output byte for byte. It also fails if a compile or a link
-  read a file outside the tree that `tools/toolchain.sh` does not list. It runs in every mode, since
-  the sanitizers bring files of their own.
+- **Keys are checked every night, in every mode.** `tools/check_reproducible.sh MODE` builds `//...`
+  here and again through remote execution, in a container that holds the toolchain and nothing else
+  (`buck2/worker`). An action that uses something it does not declare fails there, or gives another
+  output. The check also fails if a compile or a link read a file outside the tree that
+  `tools/toolchain.sh` does not list. It needs Linux and docker; with `--local` the second build runs
+  in another directory of the same machine, which finds less.
 
 ## Tests
 
