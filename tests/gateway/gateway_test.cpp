@@ -857,7 +857,9 @@ TEST(GatewayLimits, BoundsTheRepliesThatAllClientsLeaveUnread) {
               engine::MarketOrder{OrderId(kMakers + 1), Side::kBuy, Qty(kMakers)});
   std::uint64_t seq = kMakers;
   std::uint64_t most = 0;
-  std::uint64_t applied = limited.applied.load();
+  // The makers and two registrations. An ack leaves before its command is counted, so the counter
+  // itself may still be behind here.
+  std::uint64_t applied = kMakers + 2;
   while (deaf.size() <= kDeaf) {
     deaf.back()->submit_all(std::vector<codec::ClientRecordBytes>(kResends, sweep));
     applied += kResends;
@@ -1026,6 +1028,7 @@ TEST(GatewayLimits, KeepsAClientOwedLittlePastTheLimit) {
   }
   for (int i = 0; i < 100; ++i) {
     ASSERT_TRUE(answers(honest, session, ++seq));
+    ++applied;
   }
   EXPECT_GT(limited.gateway.unsent_bytes(), 0U);
   for (std::uint64_t i = 1; i <= asked; ++i) {
