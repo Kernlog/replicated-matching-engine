@@ -46,6 +46,19 @@ void Disk::save_snapshot(const consensus::Snapshot& snapshot) {
   snapshot_dirty_ = true;
 }
 
+bool Disk::holds(consensus::Index index, consensus::Term term) const {
+  if (durable_.snapshot && durable_.snapshot->index >= index) {
+    return true;
+  }
+  const auto& entries = durable_.entries;
+  return index.value() <= entries.size() && entries[index.value() - 1].term == term;
+}
+
+consensus::Index Disk::last_index() const {
+  return std::max(durable_.snapshot ? durable_.snapshot->index : consensus::Index(0),
+                  consensus::Index(durable_.entries.size()));
+}
+
 std::vector<consensus::Entry> Disk::log() const {
   const std::size_t from = durable_.snapshot ? durable_.snapshot->index.value() : 0;
   const auto begin = durable_.entries.begin() +
@@ -101,7 +114,7 @@ void Disk::tear() {
   if (writes == 0) {
     return;
   }
-  std::size_t kept = rng_.below(writes);
+  std::size_t kept = rng_.below(writes + 1);
   if (kept > 0 && state_dirty_) {
     durable_.state = written_.state;
     --kept;
@@ -109,6 +122,12 @@ void Disk::tear() {
   if (kept > 0 && snapshot_dirty_) {
     durable_.snapshot = written_.snapshot;
     --kept;
+    // As on a real restart, a log that disagrees with the snapshot does not outlive it.
+    if (const auto& snapshot = durable_.snapshot;
+        snapshot && durable_.entries.size() > snapshot->index.value() &&
+        durable_.entries[snapshot->index.value() - 1].term != snapshot->term) {
+      persist(snapshot->index.value(), {});
+    }
   }
   if (kept > 0) {
     persist(from, std::span(written_.entries).subspan(from, kept));

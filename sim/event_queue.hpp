@@ -30,7 +30,15 @@ struct Delivery {
   friend bool operator==(const Delivery&, const Delivery&) = default;
 };
 
-using Event = std::variant<Tick, Delivery>;
+// The sync that run of the node started is done.
+struct Synced {
+  consensus::NodeId node;
+  std::uint64_t run = 0;
+
+  friend bool operator==(const Synced&, const Synced&) = default;
+};
+
+using Event = std::variant<Tick, Delivery, Synced>;
 
 class EventQueue {
  public:

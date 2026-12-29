@@ -1,61 +1,134 @@
 #pragma once
 
-#include <algorithm>
+#include <concepts>
+#include <cstdint>
+#include <deque>
+#include <optional>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "consensus/concepts.hpp"
 #include "consensus/raft.hpp"
 
 namespace rme::consensus {
 
-// A vote or an acknowledged entry must be durable before any message that depends on it leaves.
-// The leader's AppendEntries depend on neither, so they go out before the local fsync and the
-// write overlaps the network round trip (Raft thesis 10.2.1).
-template <Storage S, Transport T, StateMachine M>
-void process_ready(Raft& raft, S& storage, T& transport, M& machine) {
-  if (!raft.has_ready()) {
-    return;
-  }
-  Ready ready = raft.ready();
-  const auto replies = std::ranges::stable_partition(ready.messages, [](const Message& message) {
-    return std::holds_alternative<AppendRequest>(message.body);
-  });
-  for (auto it = ready.messages.begin(); it != replies.begin(); ++it) {
-    transport.send(std::move(*it));
-  }
-  if (ready.hard_state) {
-    storage.save(*ready.hard_state);
-  }
-  if (ready.snapshot) {
-    storage.save_snapshot(*ready.snapshot);
-  }
-  if (!ready.entries.empty()) {
-    storage.append(ready.entries);
-  }
-  if (ready.hard_state || ready.snapshot || !ready.entries.empty()) {
-    storage.sync();
-  }
-  if (!ready.entries.empty()) {
-    raft.persisted(ready.entries.back().index);
-  }
-  for (Message& message : replies) {
-    transport.send(std::move(message));
-  }
-  if (ready.snapshot) {
-    machine.restore(*ready.snapshot);
-  }
-  for (const Entry& entry : ready.committed) {
-    machine.apply(entry);
-  }
-}
+// Durable state one Ready (or one compaction) needs, numbered in the order it was handed out.
+struct Write {
+  std::uint64_t seq = 0;
+  std::optional<HardState> state;
+  std::optional<Snapshot> snapshot;
+  std::vector<Entry> entries;
+};
 
-// Replaces the applied log prefix with the state machine image taken at raft.applied() and makes
-// the snapshot durable.
-template <Storage S>
-void compact(Raft& raft, S& storage, std::vector<std::byte> image) {
-  storage.save_snapshot(raft.compact(std::move(image)));
-  storage.sync();
-}
+// Completes writes later, in order and possibly many at once. Everything up to synced() is durable.
+template <typename S>
+concept AsyncStorage = requires(S& storage, const S& reader, Write write) {
+  storage.submit(std::move(write));
+  { reader.synced() } -> std::convertible_to<std::uint64_t>;
+};
+
+// Carries what Raft hands out through storage that completes later. A vote or an acknowledged entry
+// must be durable before any message that depends on it leaves, so everything in a Ready is held
+// until its writes and all earlier ones are. Only the leader's AppendEntries depend on neither:
+// they leave at once, and the write overlaps the network round trip (Raft thesis 10.2.1).
+class ReadyQueue {
+ public:
+  template <AsyncStorage S, Transport T>
+  void take(Raft& raft, S& storage, T& transport) {
+    Ready ready = raft.ready();
+    Held held;
+    for (Message& message : ready.messages) {
+      if (std::holds_alternative<AppendRequest>(message.body)) {
+        transport.send(std::move(message));
+      } else {
+        held.replies.push_back(std::move(message));
+      }
+    }
+    if (ready.hard_state || ready.snapshot || !ready.entries.empty()) {
+      if (!ready.entries.empty()) {
+        held.last = {ready.entries.back().index, ready.entries.back().term};
+      }
+      storage.submit(Write{++seq_, ready.hard_state, ready.snapshot, std::move(ready.entries)});
+    }
+    held.seq = seq_;
+    held.snapshot = std::move(ready.snapshot);
+    held.committed = std::move(ready.committed);
+    held_.push_back(std::move(held));
+  }
+
+  // Lets go of everything whose writes are durable by now; false if there was nothing.
+  template <AsyncStorage S, Transport T, StateMachine M>
+  bool release(Raft& raft, const S& storage, T& transport, M& machine) {
+    const std::uint64_t synced = storage.synced();
+    bool released = false;
+    while (!held_.empty() && held_.front().seq <= synced) {
+      Held& held = held_.front();
+      // Log Matching: the same index and term mean the same prefix, so a batch whose entries were
+      // since replaced reports nothing.
+      if (held.last && raft.log().matches(held.last->first, held.last->second)) {
+        raft.persisted(held.last->first);
+      }
+      for (Message& message : held.replies) {
+        transport.send(std::move(message));
+      }
+      if (held.snapshot) {
+        machine.restore(*held.snapshot);
+      }
+      for (const Entry& entry : held.committed) {
+        machine.apply(entry);
+      }
+      held_.pop_front();
+      released = true;
+    }
+    return released;
+  }
+
+  // Raft counts an entry as applied once it is handed out, but the machine applies it only when
+  // storage has synced everything before it. Under load something is always held, so the log is cut
+  // where the machine is: its image matches that index, and every entry dropped is already durable.
+  // Until the snapshot is durable too, a restart replays the log it replaces.
+  template <AsyncStorage S, typename Image>
+  bool compact(Raft& raft, S& storage, Index applied, std::uint64_t every, Image image) {
+    const Index compacted = raft.log().snapshot_index();
+    // The machine is behind the log's snapshot point while an installed snapshot is held.
+    if (every == 0 || applied <= compacted || (applied - compacted).value() < every) {
+      return false;
+    }
+    // Cutting entries a live follower is about to be sent would cost it a snapshot; one that is
+    // down or slow holds the cut back for one more interval at most.
+    if (!raft.sent_to_all(applied) && (applied - compacted).value() < 2 * every) {
+      return false;
+    }
+    storage.submit(Write{++seq_, std::nullopt, raft.compact(applied, image()), {}});
+    return true;
+  }
+
+  // Raft leaves recovery as soon as it has stepped the entries and the vote that complete it, which
+  // may still be queued for the disk. A crash before they are durable must still find the node
+  // marked as recovering. Call after every take.
+  template <AsyncStorage S>
+  bool recovery_durable(const Raft& raft, const S& storage) {
+    if (raft.recovering()) {
+      return false;
+    }
+    recovery_seq_ = recovery_seq_.value_or(seq_);
+    return storage.synced() >= *recovery_seq_;
+  }
+
+ private:
+  struct Held {
+    std::uint64_t seq = 0;
+    std::optional<std::pair<Index, Term>> last;
+    std::vector<Message> replies;
+    std::optional<Snapshot> snapshot;
+    std::vector<Entry> committed;
+  };
+
+  std::deque<Held> held_;
+  std::uint64_t seq_ = 0;
+  // The last write recovery depended on, once Raft has left it.
+  std::optional<std::uint64_t> recovery_seq_;
+};
 
 }  // namespace rme::consensus

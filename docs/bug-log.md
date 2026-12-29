@@ -7,7 +7,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: no node applied past the heal-time log end within 20,000 time units; seed 161 accepted 32,360 commands while only 13,148 were applied
 - Root cause: `propose` accepted every command on the leader regardless of how far commit lagged, so under sustained overload the uncommitted suffix (and its memory) grew without limit and recovery meant draining all of it at the replication rate
 - Fix: the leader refuses proposals once it holds `max_uncommitted_entries` (256) uncommitted entries; clients see backpressure and retry
-- Regression: `BatchingTest.LeaderRefusesProposalsPastTheUncommittedLimit`; the six seeds run in the sim suite
+- Regression: `BatchingTest.LeaderRefusesProposalsPastTheUncommittedLimit`; the six seeds run in the sim suite. Since the simulator gained slow storage they no longer reach the bug; seed 160 does
 
 ## B-002: leader re-sends the same entries forever to a wiped follower
 - Found by: the simulator's wipe fault while lost-state recovery was being built
@@ -28,7 +28,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: `match` became `0 - 1`, and the leader tried to send a snapshot for an index below its log
 - Root cause: a rejection without a conflict hint (`conflict_index == 0`) went through the hint path and computed `hint - 1`
 - Fix: a rejection without a hint leaves progress alone; the next heartbeat probes again
-- Regression: `RecoveryTest.HintlessRejectionLeavesProgressAlone`; seed 29 in the sim suite
+- Regression: `RecoveryTest.HintlessRejectionLeavesProgressAlone`; seed 29 in the sim suite, and seed 13965, which gets stuck when only the guard is removed from today's code
 
 ## B-005: a recovered node helps elect a leader missing committed entries
 - Found by: 10,000 swarm seeds with wipes: 36 leader-completeness violations
@@ -94,11 +94,11 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Regression: `WalCrash.PowerLossDuringARollKeepsAWholePrefix`
 
 ## B-014: the lost-state marker was removed before the recovered state was durable
-- Found by: reading the node's core loop; the simulator runs the synchronous `process_ready`, where a Ready is durable before the next step, so it cannot reach this
+- Found by: reading the node's core loop; the simulator made every Ready durable before the next step then, so it could not reach this
 - Symptom: `LOST_STATE` was gone while the term, vote and entries that ended recovery were still queued for the storage thread. A crash in that window restarts the node with neither the marker nor the state, free to vote in terms it already voted in and without entries it helped commit
 - Root cause: the core removed the marker as soon as `Raft::recovering()` turned false, which happens inside `step()`, before the Ready that carries that state is even handed to storage
 - Fix: when Raft leaves recovery the core notes the sequence number of the last storage work handed out, and removes the marker once storage reports it synced; `NodeStatus::recovering` stays true until then
-- Regression: `Node.LostStateMarkerOutlivesTheWritesRecoveryDependsOn` (holds the disk back while recovery completes; without the fix the marker is already gone)
+- Regression: `Node.LostStateMarkerOutlivesTheWritesRecoveryDependsOn` (holds the disk back while recovery completes; without the fix the marker is already gone); the simulator runs the same code since it gained slow storage, and seed 14 fails without the fix
 
 ## B-015: the log was not compacted while the node stayed busy
 - Found by: reading the node's core loop, then the open-loop load generator at 20k commands/s on three local nodes: with `--snapshot-every 1000` the leader got more than 28,000 entries past its last snapshot
@@ -133,7 +133,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: a leader commits an entry that only it and a recovering follower hold (seeds 76 and 96), or a wiped node votes again without an entry it had helped commit (seeds 175 and 251)
 - Root cause: nothing told one run of a node from the next. A late ack of the earlier run cleared `recovering` or raised `match` for a node that no longer held the entry, and a commit index or a term sent before the loss could end recovery although it said nothing about what the node did in between. A vote given to the earlier run's log could also elect the new one
 - Fix: every start of a node draws a unique incarnation. A request names the run it is meant for and the answer repeats it, so the leader drops acks that answer an earlier run and starts over for a new one, votes count only for the run that asked, and recovery ends only on terms and a commit index sent to this run. The Raft frame type is now 2, so all nodes must be upgraded together
-- Regression: `RecoveryTest.LateAckFromAnEarlierRun*`, `RecoveryTest.TrafficMeantForAnEarlierRunCannotEndRecovery`, `RecoveryTest.TermsToldToAnEarlierRunCannotEndRecovery`, `RecoveryTest.VoteForAnEarlierRunDoesNotElectThisOne`; the four seeds in the sim suite
+- Regression: `RecoveryTest.LateAckFromAnEarlierRun*`, `RecoveryTest.TrafficMeantForAnEarlierRunCannotEndRecovery`, `RecoveryTest.TermsToldToAnEarlierRunCannotEndRecovery`, `RecoveryTest.VoteForAnEarlierRunDoesNotElectThisOne`; the four seeds in the sim suite. Since the simulator gained slow storage 76 and 175 no longer reach the bug; 251 still does for the commit, 96 and 229 for the recovery
 
 ## B-020: a node that lost its hard state file starts over at term 0 and can vote twice
 - Found by: review of B-016 to B-018
@@ -141,6 +141,20 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Root cause: open took a missing file for a new node's and never compared the term with the log, although the hard state is always durable before any entry of its term
 - Fix: open refuses a hard state older than the newest term of any WAL record or of the snapshot, counting records that were replaced or compacted since. A vote in a term the log never reached, and a stale file of the right term with another vote, still go unnoticed
 - Regression: `DiskStorage.RefusesAHardStateOlderThanTheLog`, `DiskStorage.RefusesAHardStateOlderThanWhatTheLogDropped`, `DiskStorage.RefusesAHardStateOlderThanAnUnmarkedSnapshot`
+
+## B-021: entries whose fsync failed come back as durable after a restart
+- Found by: review of B-017, then reproduced on Linux 6.8 with ext4 on a disk that fails writes to the WAL
+- Symptom: `fdatasync: Input/output error` ends the process, and after a restart the node opens with the entries that failed to sync and acts on them. Once the page cache is dropped they are gone: 1..120 reads back as 1..100
+- Root cause: the kernel reports a failed write once and marks its pages clean. Open synced the files again and took success for proof, though nothing was written
+- Fix: open writes the last segment over itself before syncing it, zeroes past the end included. Earlier segments cannot be affected, since the next one is only created after a successful sync, and neither can the hard state or snapshot, which are renamed into place only after theirs
+- Regression: `DiskStorageCrash.EntriesOfAFailedSyncAreWrittenAgainAfterARestart`, `DiskStorageCrash.TornTailWhoseZeroesFailedToSyncStaysGone`, `StorageThreadDeathTest.AFailedSyncStopsTheProcess`, and `CrashFuzz.NothingActedOnIsEverLost`, which now fails syncs too
+
+## B-022: damage in the last WAL segment is cut off as a torn write
+- Found by: review of B-018
+- Symptom: with 1..40 synced one by one and one sector of the last segment zeroed since, the node opens with a prefix of the log and erases the rest
+- Root cause: an unwritten sector is how a torn write shows, and nothing on disk said which part of the segment had been synced
+- Fix: every record carries how much of its segment was synced before it was written. When an intact record after the damage says its place was synced, open refuses. Damage to the last batch, or that leaves no intact record behind it, still reads as a torn write
+- Regression: `DiskStorage.RefusesAnUnwrittenSectorInTheSyncedPartOfTheLastSegment`, `DiskStorage.RefusesALastSegmentThatLostItsSyncedStart`, `DiskStorage.OpensALogWhoseRecordsDoNotSayWhatWasSynced`
 
 ## B-023: a second process on a data directory can erase synced entries
 - Found by: review of B-021, whose fix writes the last segment over itself on open

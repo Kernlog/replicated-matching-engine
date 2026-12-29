@@ -7,16 +7,21 @@
 #include <algorithm>
 #include <array>
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
+#include "codec/crc32c.hpp"
 #include "core/rng.hpp"
 #include "io/fs.hpp"
 #include "tests/consensus/memory_storage.hpp"
@@ -565,6 +570,69 @@ TEST(DiskStorageCrash, EntriesOutliveTheMarkerOfAFinishedRecovery) {
   EXPECT_GT(unsynced, 0U);
 }
 
+// The kernel reports a failed write once and keeps its pages as if they had reached the disk, so
+// after a restart they read back and sync without an error. They still are not on the disk.
+TEST(DiskStorageCrash, EntriesOfAFailedSyncAreWrittenAgainAfterARestart) {
+  const SkipSyncs skip;
+  const WalOptions options{.segment_bytes = 4096};
+  const TempDir root;
+  fill(root.path(), run(1, 1, 5), options);
+  DiskStorage disk(root.path() / "data", options);
+  const Disk failed = crash_points(root.path(), Disk::of(root.path()), [&] {
+                        const FailSync bad_disk(1);
+                        disk.append(run(1, 6, 8));
+                        EXPECT_THROW(disk.sync(), std::system_error);
+                      }).back();
+  EXPECT_EQ(reopened(failed.worst_power_loss(), options).log, run(1, 1, 5));
+
+  const TempDir again;
+  failed.write_to(again.path());
+  Durable found;
+  const std::vector<Disk> opening = crash_points(again.path(), failed, [&] {
+    found = DiskStorage(again.path() / "data", options).take_recovered();
+  });
+  EXPECT_EQ(found.log, run(1, 1, 8));
+  EXPECT_EQ(reopened(opening.back().worst_power_loss(), options).log, found.log);
+}
+
+// The zeroes over a torn tail can be lost the same way, which leaves old records on the disk right
+// behind the new ones that the next life syncs.
+TEST(DiskStorageCrash, TornTailWhoseZeroesFailedToSyncStaysGone) {
+  const SkipSyncs skip;
+  const WalOptions options{.segment_bytes = 8192};
+  const TempDir root;
+  // Records of 64 bytes, so entry 65 starts a page. The unwritten sector ends the log at 32.
+  fill(root.path(), run(1, 1, 100, 32), options);
+  const std::filesystem::path segment = segment_path(root.path() / "data" / "wal", 1);
+  const std::vector<char> zeros(512);
+  std::fstream(segment, std::ios::in | std::ios::out | std::ios::binary)
+      .seekp(2048)
+      .write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+  ASSERT_EQ(reopened(Disk::of(root.path()), options).log, run(1, 1, 32, 32));
+
+  for (int nth = 1; nth <= 6; ++nth) {
+    SCOPED_TRACE(nth);
+    const TempDir second;
+    Disk::of(root.path()).write_to(second.path());
+    const Disk failed = crash_points(second.path(), Disk::of(second.path()), [&] {
+                          const FailSync bad_disk(nth);
+                          try {
+                            const DiskStorage disk(second.path() / "data", options);
+                          } catch (const std::system_error& error) {
+                            EXPECT_EQ(error.code(), std::errc::io_error);
+                          }
+                        }).back();
+    const TempDir third;
+    failed.write_to(third.path());
+    const std::vector<Disk> points = crash_points(third.path(), failed, [&] {
+      DiskStorage disk(third.path() / "data", options);
+      disk.append(run(1, 33, 64, 32));
+      disk.sync();
+    });
+    EXPECT_EQ(reopened(points.back().worst_power_loss(), options).log, run(1, 1, 64, 32));
+  }
+}
+
 // Kills the very first open at each of its writes. What the next one syncs must outlive a power
 // loss, along with every directory and file it is in.
 TEST(DiskStorageCrash, TheFirstOpenMakesTheDirectoryItselfDurable) {
@@ -827,6 +895,98 @@ TEST(DiskStorage, RefusesAnUnwrittenSectorInAFullSegment) {
         .write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
     expect_refused(dir.path(), options);
   }
+}
+
+void zero_sector(const std::filesystem::path& segment, std::uint64_t sector) {
+  const std::vector<char> zeros(512);
+  std::fstream(segment, std::ios::in | std::ios::out | std::ios::binary)
+      .seekp(static_cast<std::streamoff>(sector * zeros.size()))
+      .write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+}
+
+// The last record tells what was synced before it was written. Only the last batch has nothing
+// after it to tell, so there damage still reads as a torn write.
+TEST(DiskStorage, RefusesAnUnwrittenSectorInTheSyncedPartOfTheLastSegment) {
+  const WalOptions options{.segment_bytes = 8192};
+  for (std::uint64_t sector = 0; sector < 6; ++sector) {
+    SCOPED_TRACE(sector);
+    const TempDir dir;
+    {
+      DiskStorage disk(dir.path(), options);
+      disk.save(HardState{.term = Term(1), .vote = {}});
+      for (std::uint64_t index = 1; index <= 40; ++index) {
+        disk.append(run(1, index, index));
+        disk.sync();
+      }
+    }
+    zero_sector(segments_in(dir.path()).at(0), sector);
+    expect_refused(dir.path(), options);
+  }
+  const TempDir dir;
+  fill(dir.path(), run(1, 1, 40), options);
+  zero_sector(segments_in(dir.path() / "data").at(0), 4);
+  DiskStorage disk(dir.path() / "data", options);
+  EXPECT_EQ(disk.take_recovered().log, run(1, 1, 25));
+}
+
+// A last segment without a whole first record is what a crash in a roll leaves, unless it holds
+// records written after its start was synced.
+TEST(DiskStorage, RefusesALastSegmentThatLostItsSyncedStart) {
+  const TempDir dir;
+  const WalOptions options{.segment_bytes = 2048};
+  {
+    DiskStorage disk(dir.path(), options);
+    disk.save(HardState{.term = Term(1), .vote = {}});
+    disk.append(run(1, 1, 30));
+    disk.sync();
+    disk.append(run(1, 31, 40));
+    disk.sync();
+  }
+  ASSERT_EQ(segments_in(dir.path()).size(), 2U);
+  zero_sector(segments_in(dir.path()).at(1), 0);
+  expect_refused(dir.path(), options);
+  EXPECT_EQ(segments_in(dir.path()).size(), 2U);
+}
+
+// Records written before they said what was synced have a zero there. They open as they always did,
+// torn tail included, and records added to the same segment vouch for them from then on.
+TEST(DiskStorage, OpensALogWhoseRecordsDoNotSayWhatWasSynced) {
+  const TempDir dir;
+  const WalOptions options{.segment_bytes = 8192};
+  {
+    DiskStorage disk(dir.path(), options);
+    disk.save(HardState{.term = Term(1), .vote = {}});
+    for (std::uint64_t index = 1; index <= 30; ++index) {
+      disk.append(run(1, index, index));
+      disk.sync();
+    }
+  }
+  const std::filesystem::path segment = segments_in(dir.path()).at(0);
+  std::vector<std::byte> bytes = read_file(segment);
+  constexpr std::size_t kRecord = sizeof(RecordHeader) + 48;
+  for (std::size_t at = 0; at < 30 * kRecord; at += kRecord) {
+    RecordHeader header;
+    std::memcpy(&header, &bytes[at], sizeof header);
+    EXPECT_EQ(header.synced, at);
+    header.synced = 0;
+    header.crc = 0;
+    const auto body = std::span(bytes).subspan(at + sizeof header, header.length);
+    header.crc = codec::crc32c(body, codec::crc32c(std::as_bytes(std::span(&header, 1))));
+    std::memcpy(&bytes[at], &header, sizeof header);
+  }
+  std::ofstream(segment, std::ios::binary)
+      .write(reinterpret_cast<const char*>(bytes.data()),  // NOLINT(*-reinterpret-cast)
+             static_cast<std::streamsize>(bytes.size()));
+  zero_sector(segment, 4);
+  {
+    DiskStorage disk(dir.path(), options);
+    EXPECT_EQ(disk.take_recovered().log, run(1, 1, 25));
+    disk.append(run(1, 26, 40));
+    disk.sync();
+  }
+  EXPECT_EQ(DiskStorage(dir.path(), options).take_recovered().log, run(1, 1, 40));
+  zero_sector(segment, 0);
+  expect_refused(dir.path(), options);
 }
 
 // What opening without the mark used to leave when the old log reached past the snapshot.
