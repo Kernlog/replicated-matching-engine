@@ -820,7 +820,9 @@ TEST(GatewayLimits, BoundsTheRepliesThatAllClientsLeaveUnread) {
               engine::MarketOrder{OrderId(kMakers + 1), Side::kBuy, Qty(kMakers)});
   std::uint64_t seq = kMakers;
   std::uint64_t most = 0;
-  std::uint64_t applied = limited.applied.load();
+  // The makers and two registrations. An ack leaves before its command is counted, so the counter
+  // itself may still be behind here.
+  std::uint64_t applied = kMakers + 2;
   while (deaf.size() <= kDeaf) {
     deaf.back()->submit_all(std::vector<codec::ClientRecordBytes>(kResends, sweep));
     applied += kResends;
@@ -861,12 +863,16 @@ TEST(GatewayLimits, KeepsAClientOwedLittleWhileAnotherHoldsTheLimit) {
     }
     return gateway.unsent_bytes() > kUnsent;
   };
+  // The makers and two registrations. An ack leaves before its command is counted, so the counter
+  // itself may still be behind here.
+  std::uint64_t applied = kMakers + 2;
   for (int asked = 0; asked < 100 && !held(); ++asked) {
-    const std::uint64_t applied = limited.applied.load();
     deaf.submit(sweep);
-    ASSERT_TRUE(LocalCluster::eventually([&] { return limited.applied.load() > applied; }));
+    ++applied;
+    ASSERT_TRUE(LocalCluster::eventually([&] { return limited.applied.load() >= applied; }));
     // Its ack follows that of the resend, which the gateway has then counted.
     ASSERT_TRUE(answers(honest, session, ++seq));
+    ++applied;
   }
   ASSERT_TRUE(held());
   std::vector<codec::ClientRecordBytes> more;
