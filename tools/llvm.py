@@ -17,11 +17,12 @@ from pathlib import Path
 
 # tools/llvm_pin.py prints these four for another version.
 VERSION = "20.1.8"
-SIZE_MB = 129
-TREE = "750444ebbaa7a09c0cd5a8b92758799996855d81469705871f5612a31942cf68"
+SIZE_MB = 134
+TREE = "8f788b7f40d2c0170e239e115586980308d8c3d6016445127585be7926094712"
 # First byte, last byte, and where in the decompressed blocks the files start and end.
 PARTS = [
     (59109428, 77529731, 17016832, 101420544),
+    (751232988, 755636839, 3877376, 14349312),
     (1120453124, 1130008459, 15150592, 63789056),
     (1237115236, 1274429987, 2048000, 192354816),
     (1898223080, 1962780839, 13371904, 277615104),

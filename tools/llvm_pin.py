@@ -25,7 +25,7 @@ blocks = [[int(x) for x in line.split("\t")[4:7]] for line in listing.stdout.spl
 starts = [uncompressed for _, uncompressed, _ in blocks]
 
 # Runs of neighbouring members that we want, as offsets into the decompressed archive.
-wanted = [f"{root}/bin/clang-{major}", f"{root}/bin/lld", f"{root}/bin/llvm-ar"]
+wanted = [f"{root}/bin/clang-{major}", f"{root}/bin/lld", f"{root}/bin/llvm-ar", f"{root}/bin/llvm-symbolizer"]
 runs = []
 with tempfile.TemporaryDirectory() as temp, tarfile.open(archive, "r:xz") as tar:
     for member in tar:

@@ -39,13 +39,6 @@ case "$command" in
   *) exec "${buck2[@]}" "$command" "$@" ;;
 esac
 
-# Compilers read variables such as CPATH from Buck2's daemon, and no cache key covers them. So the
-# daemon gets a fixed environment, and its own isolation dir keeps plain buck2 from starting it.
-if [[ "$("${buck2[@]}" status 2>/dev/null)" != *'"process_info"'* ]]; then
-  env -i HOME="$HOME" USER="${USER:-}" PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \
-    "${buck2[@]}" audit cell >/dev/null 2>&1
-fi
-
 find_tool() { command -v "$1" || { echo "tools/buck2: $1 not found" >&2; exit 2; }; }
 if [ "$(uname -s)" = Linux ]; then
   cxx=${RME_CXX:-$(tools/llvm.py)/bin/clang++}
@@ -55,6 +48,16 @@ else
   ar=$(find_tool ar)
 fi
 cxx=$(find_tool "$cxx")
+
+# The sanitizers look for llvm-symbolizer in PATH, and print bare addresses without it.
+export PATH="$PATH:${cxx%/*}"
+
+# Compilers read variables such as CPATH from Buck2's daemon, and no cache key covers them. So the
+# daemon gets a fixed environment, and its own isolation dir keeps plain buck2 from starting it.
+if [[ "$("${buck2[@]}" status 2>/dev/null)" != *'"process_info"'* ]]; then
+  env -i HOME="$HOME" USER="${USER:-}" PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${cxx%/*}" \
+    "${buck2[@]}" audit cell >/dev/null 2>&1
+fi
 
 # Actions run these exact paths, and everything they bring along is part of every key.
 toolchain=$(tools/toolchain.sh "$cxx" "$ar")
