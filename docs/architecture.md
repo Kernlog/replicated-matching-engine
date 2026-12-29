@@ -77,8 +77,8 @@ on separate 128-byte lines, acquire/release only, batch push and pop.
 The replicated state is bounded too, by rules that depend on the log alone, so every node applies
 them alike. A session is forgotten once 2^20 entries pass without a command from it, or when it is
 the least recently used of more than 524,288. Of the stored results, the least recently used are
-dropped while they hold more than 1,048,576 events, but their sessions stay: resending such a command
-still does nothing, and is acked as a duplicate without events. So no snapshot is larger than 58 MB,
+dropped while they hold more than 524,288 events, but their sessions stay: resending such a command
+still does nothing, and is acked as a duplicate without events. So no snapshot is larger than 38 MB,
 and any fits in a frame, whose limit is 64 MB. A client that gets `kUnknownSession` for a command it
 had sent before cannot tell whether that was applied. This takes 524,288 newer sessions, which
 clients that open them as fast as they can manage within seconds.

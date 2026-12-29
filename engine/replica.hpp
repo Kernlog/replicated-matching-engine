@@ -65,9 +65,10 @@ struct ReplicaConfig {
   // One entry can open a thousand sessions and one command leave 65,000 events, so the TTL alone
   // bounds neither. Past these limits the least recently used go first: a session is forgotten, a
   // stored result only dropped, which leaves its session's commands applied once.
-  // Every replica has to use the same limits, and a snapshot at them has to fit a frame.
+  // Every replica has to use the same limits. A snapshot at them has to fit a frame, and the time
+  // the core takes to build one has to stay below an election timeout.
   std::uint64_t max_sessions = 1U << 19U;
-  std::uint64_t max_result_events = 1U << 20U;
+  std::uint64_t max_result_events = 1U << 19U;
 };
 
 // The largest Replica::snapshot() with this config.
