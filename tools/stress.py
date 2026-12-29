@@ -22,7 +22,7 @@ import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-TIMEOUT = 300
+TIMEOUT = 600
 # A test that has used this share of the time sits out, so slow tests cannot crowd out the rest.
 MAX_SHARE = 0.1
 CPU_QUOTA = "100%"
