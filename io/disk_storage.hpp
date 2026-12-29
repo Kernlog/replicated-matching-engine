@@ -36,10 +36,12 @@ class DiskStorage {
   [[nodiscard]] const WalStats& wal_stats() const noexcept { return wal_.stats(); }
 
  private:
+  void adopt(const consensus::Snapshot& snapshot);
+
   std::filesystem::path hard_state_path_;
   std::filesystem::path snapshot_path_;
-  Wal wal_;
   Durable recovered_;
+  Wal wal_;
   consensus::HardState state_;
   std::optional<consensus::HardState> pending_state_;
   std::optional<consensus::Snapshot> pending_snapshot_;
