@@ -64,17 +64,17 @@ struct Gateway::Connection {
 
   [[nodiscard]] std::size_t unsent() const noexcept { return queued.size() + writing.size(); }
   [[nodiscard]] bool behind() const noexcept {
-    return snapshot_requested || unsent() > kPauseUnsentBytes || in_flight.size() >= window;
+    return snapshot_requested || unsent() > kPauseUnsentBytes || in_flight.size() >= kMaxInFlight;
   }
-  // False for a command an earlier connection of the session sent. Acks come in the order of their
-  // commands, so any skipped here were lost.
+  // Acks come in the order of their commands, so any skipped here were lost. Not so if a late ack
+  // of the session's earlier connection names a command sent again here: then the acks of the ones
+  // before it are still to come, and find nothing.
   bool answered(const CommandKey& command) {
     const auto found = std::ranges::find(in_flight, command);
     if (found == in_flight.end()) {
       return false;
     }
     in_flight.erase(in_flight.begin(), found + 1);
-    window = kMaxInFlight;
     return true;
   }
 
@@ -82,7 +82,6 @@ struct Gateway::Connection {
   asio::steady_timer wake;
   asio::steady_timer caught_up;
   std::deque<CommandKey> in_flight;
-  std::size_t window = kMaxInFlight;
   bool snapshot_requested = false;
   std::vector<std::byte> queued;
   std::vector<std::byte> writing;
@@ -173,7 +172,7 @@ asio::awaitable<void> Gateway::serve(std::shared_ptr<Connection> connection) {
       const auto [caught_up] = co_await connection->caught_up.async_wait(kNoThrow);
       paused_.fetch_sub(1, std::memory_order_relaxed);
       if (!caught_up) {
-        connection->window = connection->in_flight.size() + kMaxInFlight;
+        connection->in_flight.clear();
       }
       continue;
     }
@@ -285,9 +284,13 @@ void Gateway::drain() {
       connection = found->second.lock();
     }
     if (connection && !connection->closed) {
+      // An ack that answers nothing in flight is either such a one or the earlier connection's. All
+      // of them go out, up to half the limit: two windows of results come to 7 MB, since each fill
+      // uses up an order, and the other half keeps acks of the earlier connection from closing this
+      // one.
       const bool registered = ack->result == engine::SessionResult::kRegistered;
       if (!connection->answered({registered ? engine::kRegisterClient : ack->client, ack->seq}) &&
-          connection->unsent() > kPauseUnsentBytes) {
+          connection->unsent() > kMaxUnsentBytes / 2) {
         dropped_acks_.fetch_add(1, std::memory_order_relaxed);
         continue;
       }
