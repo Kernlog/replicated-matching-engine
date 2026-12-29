@@ -1,6 +1,7 @@
 #include "engine/replica.hpp"
 
 #include <algorithm>
+#include <array>
 #include <utility>
 
 #include "codec/batch.hpp"
@@ -168,14 +169,10 @@ std::vector<std::byte> Replica::snapshot() const {
   out.u64(sequenced_);
   out.u64(sessions_.size());
   for (const auto& [id, session] : sessions_) {
-    out.u64(id);
-    out.u64(session.last_seq);
-    out.u64(session.last_index);
-    out.u64(session.events.size());
+    out.words(std::array<std::uint64_t, 4>{id, session.last_seq, session.last_index,
+                                           session.events.size()});
     for (const Event& event : session.events) {
-      for (const std::uint64_t w : to_words(event)) {
-        out.u64(w);
-      }
+      out.words(to_words(event));
     }
   }
   out.bytes(book);
