@@ -64,6 +64,8 @@ bazel-remote --dir ~/.cache/rme-build-cache --max_size 5 --grpc_address 127.0.0.
   tools are, so `tools/toolchain.sh` lists them with the libraries that hold their code, the system
   headers and every file a link reads, and `tools/buck2` puts a hash of that list into every compile,
   link and cached test run. Plain `buck2` passes no hash and gets no cache.
+  In CI the libraries are those of the runner's image, so an image with newer ones builds everything
+  once.
 - **The environment stays out.** Compilers read variables such as `CPATH`, which no key covers, so
   `tools/buck2` starts its own daemon with a fixed environment.
 - **Build actions have no network** on Linux, so none can fetch what its key does not name.

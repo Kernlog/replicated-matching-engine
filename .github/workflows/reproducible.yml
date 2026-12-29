@@ -16,5 +16,10 @@ jobs:
         mode: [release, lto, asan, tsan, fuzz]
     steps:
       - uses: actions/checkout@v7
+      # The container installs the newest packages, so its libraries match only if these do too.
+      - run: |
+          sudo timeout 120 apt-get update -q
+          sudo timeout 300 apt-get install -y -q --download-only $(tools/llvm.py packages)
+          sudo apt-get install -y -q --no-download $(tools/llvm.py packages)
       - uses: ./.github/actions/buck2
       - run: tools/check_reproducible.sh ${{ matrix.mode }}
