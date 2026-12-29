@@ -119,6 +119,23 @@ TEST(NetworkTest, DelaysAtTheConfiguredRateBySpike) {
   expect_rate(late, kRate);
 }
 
+TEST(NetworkTest, LateMessagesArriveLongAfterOthersPassedThem) {
+  NetworkConfig config;
+  config.late = kRate;
+  config.late_by = Time(900);
+  constexpr std::uint64_t kGap = 100;
+  const Traffic result = send_stream(config, kSends, kGap);
+  ASSERT_EQ(result.arrivals.size(), kSends);
+  std::uint64_t late = 0;
+  for (const Arrival& arrival : result.arrivals) {
+    EXPECT_LE(latency(arrival, kGap), 900U);
+    late += latency(arrival, kGap) > 10 ? 1 : 0;
+  }
+  EXPECT_LE(late, result.stats.late);
+  EXPECT_GE(late * 100, result.stats.late * 98);
+  expect_rate(late, kRate);
+}
+
 TEST(NetworkTest, ReordersAtTheConfiguredRate) {
   NetworkConfig config;
   config.min_latency = Time(5);

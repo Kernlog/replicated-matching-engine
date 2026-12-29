@@ -52,6 +52,11 @@ SimConfig swarm(std::uint64_t seed) {
   config.raft.max_inflight = static_cast<std::uint32_t>(1 + rng.below(8));
   config.raft.pre_vote = rng.chance(1, 2);
   config.raft.check_quorum = rng.chance(1, 2);
+  if (config.faults.wipe_one_in != 0) {
+    config.network.late = rate(rng, rng.chance(1, 2), 100);
+    config.network.late_by =
+        config.faults.max_down + Time(rng.below(4000)) + config.network.max_latency;
+  }
   // A stream of its own, so the seeds that leave it off keep the run they always had.
   Rng transfer(seed ^ 0x3C3C3C3C3C3C3C3CULL);
   if (transfer.chance(1, 4)) {
@@ -61,25 +66,26 @@ SimConfig swarm(std::uint64_t seed) {
 }
 
 std::string describe(const SimConfig& config) {
-  const auto& n = config.network;
-  const auto& f = config.faults;
-  return "nodes=" + std::to_string(config.nodes) +
-         " latency=" + std::to_string(n.min_latency.value()) + ".." +
-         std::to_string(n.max_latency.value()) + " drop=" + std::to_string(n.drop) +
-         " delay=" + std::to_string(n.delay) + " dup=" + std::to_string(n.duplicate) +
-         " reorder=" + std::to_string(n.reorder) +
-         " transfer=" + std::to_string(n.snapshot_transfer.value()) +
-         " partitions=" + (n.partitions ? "on" : "off") + " crash=1/" +
-         std::to_string(f.crash_one_in) + " sync_crash=1/" + std::to_string(f.sync_crash_one_in) +
-         " torn=" + (f.torn_writes ? "on" : "off") + " wipe=1/" + std::to_string(f.wipe_one_in) +
-         " clients=" + std::to_string(config.workload.clients.count) +
-         " snapshot_every=" + std::to_string(config.workload.snapshot_every) +
-         " propose=" + std::to_string(config.workload.propose_per_mille) + "/1000" +
-         " election=" + std::to_string(config.raft.election_ticks) +
-         " per_append=" + std::to_string(config.raft.max_entries_per_append) +
-         " inflight=" + std::to_string(config.raft.max_inflight) +
-         " prevote=" + (config.raft.pre_vote ? "on" : "off") +
-         " checkquorum=" + (config.raft.check_quorum ? "on" : "off");
-}
+    const auto& n = config.network;
+    const auto& f = config.faults;
+    return "nodes=" + std::to_string(config.nodes) +
+           " latency=" + std::to_string(n.min_latency.value()) + ".." +
+           std::to_string(n.max_latency.value()) + " drop=" + std::to_string(n.drop) +
+           " delay=" + std::to_string(n.delay) + " dup=" + std::to_string(n.duplicate) +
+           " reorder=" + std::to_string(n.reorder) + " late=" + std::to_string(n.late) + "x" +
+           std::to_string(n.late_by.value()) +
+           " transfer=" + std::to_string(n.snapshot_transfer.value()) +
+           " partitions=" + (n.partitions ? "on" : "off") + " crash=1/" +
+           std::to_string(f.crash_one_in) + " sync_crash=1/" + std::to_string(f.sync_crash_one_in) +
+           " torn=" + (f.torn_writes ? "on" : "off") + " wipe=1/" + std::to_string(f.wipe_one_in) +
+           " clients=" + std::to_string(config.workload.clients.count) +
+           " snapshot_every=" + std::to_string(config.workload.snapshot_every) +
+           " propose=" + std::to_string(config.workload.propose_per_mille) + "/1000" +
+           " election=" + std::to_string(config.raft.election_ticks) +
+           " per_append=" + std::to_string(config.raft.max_entries_per_append) +
+           " inflight=" + std::to_string(config.raft.max_inflight) +
+           " prevote=" + (config.raft.pre_vote ? "on" : "off") +
+           " checkquorum=" + (config.raft.check_quorum ? "on" : "off");
+  }
 
 }  // namespace rme::sim

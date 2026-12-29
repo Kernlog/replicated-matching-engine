@@ -123,6 +123,7 @@ class Cluster {
   void process(std::size_t i);
   void observe(std::size_t i);
   void check_logs();
+  [[nodiscard]] bool voter_holds(std::size_t i, consensus::Index index, consensus::Term term) const;
   void heal();
   [[nodiscard]] bool recovered() const;
   void check_liveness();
@@ -145,6 +146,9 @@ class Cluster {
   std::vector<bool> up_;
   std::vector<Time> down_until_;
   std::vector<bool> lost_;
+  // What a node held when it lost its disk: its earlier acks stay good for that until it votes.
+  std::vector<Disk> lost_disks_;
+  std::vector<consensus::Index> commits_;
   std::vector<Time> progressed_at_;
   std::vector<consensus::Role> roles_;
   Checker checker_;

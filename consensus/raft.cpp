@@ -10,6 +10,12 @@
 
 namespace rme::consensus {
 
+namespace {
+
+constexpr std::uint32_t kMaxSnapshotWaitTimeouts = 8;
+
+}  // namespace
+
 Raft::Raft(RaftConfig config, HardState state, std::vector<Entry> log,
            std::optional<Snapshot> snapshot)
     : config_(std::move(config)),
@@ -23,6 +29,7 @@ Raft::Raft(RaftConfig config, HardState state, std::vector<Entry> log,
   commit_ = log_.snapshot_index();
   applied_ = log_.snapshot_index();
   if (config_.lost_state) {
+    RME_ASSERT(config_.incarnation != Incarnation(0));
     recovering_ = true;
     peer_terms_.resize(config_.members.size());
   }
@@ -78,7 +85,7 @@ void Raft::step(const Message& message) {
   const bool pre_vote_request = vote_request != nullptr && vote_request->pre_vote;
   const bool pre_vote_grant =
       vote_response != nullptr && vote_response->pre_vote && vote_response->granted;
-  if (recovering_) {
+  if (recovering_ && vote_response != nullptr && vote_response->to == config_.incarnation) {
     note_term(message.from, pre_vote_grant ? term_ : message.term);
   }
   if (message.term > term_ && vote_request != nullptr && !pre_vote_request &&
@@ -96,7 +103,7 @@ void Raft::step(const Message& message) {
         std::holds_alternative<InstallSnapshot>(message.body)) {
       send(message.from, AppendResponse{});
     } else if (pre_vote_request) {
-      send(message.from, VoteResponse{false, true});
+      send(message.from, VoteResponse{false, true, vote_request->from});
     }
     return;
   }
@@ -150,11 +157,17 @@ bool Raft::has_ready() const noexcept {
          !pending_.empty() || installed_.has_value() || commit_ > applied_;
 }
 
-const Snapshot& Raft::compact(std::vector<std::byte> data) {
-  RME_ASSERT(applied_ > log_.snapshot_index());
-  log_.compact(applied_);
-  snapshot_ = Snapshot{applied_, log_.snapshot_term(), std::move(data)};
+const Snapshot& Raft::compact(Index index, std::vector<std::byte> data) {
+  RME_ASSERT(index > log_.snapshot_index() && index <= applied_);
+  log_.compact(index);
+  snapshot_ = Snapshot{index, log_.snapshot_term(), std::move(data)};
   return *snapshot_;
+}
+
+bool Raft::sent_to_all(Index index) const noexcept {
+  return std::ranges::none_of(progress_, [&](const Progress& peer) {
+    return peer.id != config_.id && (peer.probing || peer.next <= index);
+  });
 }
 
 void Raft::persisted(Index index) {
@@ -209,7 +222,8 @@ void Raft::pre_campaign() {
   }
   for (const NodeId peer : config_.members) {
     if (peer != config_.id) {
-      send(peer, VoteRequest{log_.last_index(), log_.last_term(), true}, term_ + Term(1));
+      send(peer, VoteRequest{log_.last_index(), log_.last_term(), true, config_.incarnation},
+           term_ + Term(1));
     }
   }
 }
@@ -227,7 +241,7 @@ void Raft::campaign() {
   }
   for (const NodeId peer : config_.members) {
     if (peer != config_.id) {
-      send(peer, VoteRequest{log_.last_index(), log_.last_term(), false});
+      send(peer, VoteRequest{log_.last_index(), log_.last_term(), false, config_.incarnation});
     }
   }
 }
@@ -284,18 +298,27 @@ void Raft::replicate(Progress& peer) {
 }
 
 // Heartbeats carry the commit index from the last known match. A follower that makes no
-// progress for an election timeout is probed again, so lost appends cannot wedge it.
+// progress for an election timeout is probed again, so lost appends cannot wedge it. While a
+// snapshot is in flight they carry index 0, which every log matches: any later index would be
+// rejected by a follower that still lacks the prefix.
 void Raft::heartbeat(Progress& peer) {
+  if (peer.snapshot > Index(0) && !snapshot_lost(peer)) {
+    send(peer.id, AppendRequest{Index(0), Term(0), {}, commit_, peer.incarnation});
+    return;
+  }
   if (peer.probing) {
     peer.probe_sent = false;
     replicate(peer);
     return;
   }
-  if (peer.next > peer.match + Index(1) && ++peer.stalled_ticks >= config_.election_ticks) {
-    probe_from(peer, peer.match + Index(1));
+  // Its acks may trail a log cut since; whether it holds the cut decides if it needs the snapshot.
+  const Index known = std::max(peer.match, log_.snapshot_index());
+  if (peer.next > known + Index(1) && ++peer.stalled_ticks >= config_.election_ticks) {
+    probe_from(peer, known + Index(1));
     return;
   }
-  send(peer.id, AppendRequest{peer.match, log_.term_at(peer.match).value_or(Term(0)), {}, commit_});
+  send(peer.id,
+       AppendRequest{known, log_.term_at(known).value_or(Term(0)), {}, commit_, peer.incarnation});
 }
 
 void Raft::probe_from(Progress& peer, Index next) {
@@ -306,16 +329,46 @@ void Raft::probe_from(Progress& peer, Index next) {
   replicate(peer);
 }
 
-std::size_t Raft::send_entries(const Progress& peer) {
+// Links are FIFO, so a follower that keeps answering heartbeats without acknowledging the snapshot
+// sent before them has lost it, while one still receiving it answers nothing. A tick counts once
+// however many answers it brings: a backlog of earlier heartbeats is answered in one burst. The
+// wait doubles because heartbeats can overtake a snapshot that waits for the leader's disk, up to a
+// bound, so a run of losses never puts off the next copy for long. Accepted limit: if snapshots
+// keep waiting longer than that bound and the leader compacts as often, the follower never has one.
+bool Raft::snapshot_lost(Progress& peer) const {
+  if (!std::exchange(peer.answered, false)) {
+    return false;
+  }
+  peer.snapshot_ticks += config_.heartbeat_ticks;
+  if (peer.snapshot_ticks < peer.snapshot_wait) {
+    return false;
+  }
+  peer.snapshot = Index(0);
+  peer.snapshot_wait =
+      std::min(2 * peer.snapshot_wait, kMaxSnapshotWaitTimeouts * config_.election_ticks);
+  return true;
+}
+
+std::size_t Raft::send_entries(Progress& peer) {
   if (peer.next <= log_.snapshot_index()) {
+    if (!peer.recent_active) {
+      // Its first answer sends the snapshot; one sent now would only be lost.
+      send(peer.id, AppendRequest{Index(0), Term(0), {}, commit_, peer.incarnation});
+      return 0;
+    }
     RME_ASSERT(snapshot_.has_value());
-    send(peer.id, InstallSnapshot{*snapshot_});
+    peer.snapshot = log_.snapshot_index();
+    peer.snapshot_ticks = 0;
+    peer.answered = false;
+    peer.snapshot_wait = std::max(peer.snapshot_wait, config_.election_ticks);
+    send(peer.id, InstallSnapshot{*snapshot_, peer.incarnation});
     return 0;
   }
   const Index prev = peer.next - Index(1);
   const auto entries = log_.slice(peer.next, config_.max_entries_per_append);
   send(peer.id, AppendRequest{prev, log_.term_at(prev).value_or(Term(0)),
-                              std::vector<Entry>(entries.begin(), entries.end()), commit_});
+                              std::vector<Entry>(entries.begin(), entries.end()), commit_,
+                              peer.incarnation});
   return entries.size();
 }
 
@@ -367,11 +420,14 @@ bool Raft::is_quorum(std::size_t count) const noexcept {
 // voted for persisted that term), and (2) caught up to a leader at or above those terms whose
 // commit index points at an entry of its own term: by the current-term rule every entry committed
 // before sits at or below that point, so the node now holds all of them. Until then it follows a
-// leader but never votes or campaigns. Rejected pre-vote probes report each peer's term.
+// leader but never votes or campaigns. Rejected pre-vote probes report each peer's term. Both must
+// be said to this run: a term or commit index from before the loss may miss what the node did
+// since. A leader that names this run has stopped counting the acks of the earlier ones.
 void Raft::probe_terms() {
   for (const NodeId peer : config_.members) {
     if (peer != config_.id) {
-      send(peer, VoteRequest{log_.last_index(), log_.last_term(), true}, term_ + Term(1));
+      send(peer, VoteRequest{log_.last_index(), log_.last_term(), true, config_.incarnation},
+           term_ + Term(1));
     }
   }
 }
@@ -398,7 +454,7 @@ void Raft::maybe_recover(Index leader_commit) {
 
 void Raft::on(const Message& message, const VoteRequest& request) {
   if (recovering_) {
-    send(message.from, VoteResponse{false, request.pre_vote}, term_);
+    send(message.from, VoteResponse{false, request.pre_vote, request.from}, term_);
     return;
   }
   const bool up_to_date =
@@ -406,7 +462,7 @@ void Raft::on(const Message& message, const VoteRequest& request) {
       (request.last_term == log_.last_term() && request.last_index >= log_.last_index());
   if (request.pre_vote) {
     const bool grant = up_to_date && message.term > term_ && !in_leader_lease();
-    send(message.from, VoteResponse{grant, true}, grant ? message.term : term_);
+    send(message.from, VoteResponse{grant, true, request.from}, grant ? message.term : term_);
     return;
   }
   const bool grant = up_to_date && (!vote_ || *vote_ == message.from);
@@ -414,11 +470,11 @@ void Raft::on(const Message& message, const VoteRequest& request) {
     vote_ = message.from;
     reset_election_timer();
   }
-  send(message.from, VoteResponse{grant, false});
+  send(message.from, VoteResponse{grant, false, request.from});
 }
 
 void Raft::on(const Message& message, const VoteResponse& response) {
-  if (recovering_) {
+  if (recovering_ || response.to != config_.incarnation) {
     return;
   }
   const Role expected = response.pre_vote ? Role::kPreCandidate : Role::kCandidate;
@@ -449,16 +505,23 @@ void Raft::on(const Message& message, const AppendRequest& request) {
       reject.conflict_term = log_.at(request.prev_index).term;
       reject.conflict_index = log_.first_index_of_term_at(request.prev_index);
     }
-    send(message.from, reject);
+    answer(message, request.to, reject);
     return;
   }
   const Index last_new = log_.merge(request.prev_index, request.entries);
   persisted_ = std::min(persisted_, log_.stable_index());
   commit_ = std::max(commit_, std::min(request.commit, last_new));
-  if (log_.matches(request.commit, message.term)) {
+  if (request.to == config_.incarnation && log_.matches(request.commit, message.term)) {
     maybe_recover(request.commit);
   }
-  send(message.from, AppendResponse{true, last_new, Index(0), Term(0), recovering_});
+  answer(message, request.to, {true, last_new, Index(0), Term(0)});
+}
+
+void Raft::answer(const Message& message, Incarnation asked, AppendResponse response) {
+  response.recovering = recovering_;
+  response.from = config_.incarnation;
+  response.asked = asked;
+  send(message.from, response);
 }
 
 void Raft::on(const Message& message, const AppendResponse& response) {
@@ -466,6 +529,20 @@ void Raft::on(const Message& message, const AppendResponse& response) {
     return;
   }
   Progress& peer = progress_of(message.from);
+  if (response.asked != peer.incarnation) {
+    return;
+  }
+  if (response.from != peer.incarnation) {
+    // It restarted, perhaps without its disk: what the earlier run acknowledged counts for nothing,
+    // and whatever is still on its way to that run has to be sent again.
+    peer.incarnation = response.from;
+    peer.match = Index(0);
+    peer.snapshot = Index(0);
+    if (response.success) {
+      peer.next = response.match + Index(1);
+    }
+  }
+  peer.answered = true;
   if (response.success) {
     peer.recovering = response.recovering;
     if (response.match > peer.match) {
@@ -473,13 +550,19 @@ void Raft::on(const Message& message, const AppendResponse& response) {
       peer.stalled_ticks = 0;
     }
     peer.next = std::max(peer.next, peer.match + Index(1));
+    if (peer.match < peer.snapshot) {
+      return;
+    }
+    peer.snapshot = Index(0);
+    peer.snapshot_wait = 0;
     peer.probing = false;
     maybe_commit();
     replicate(peer);
     return;
   }
-  if (response.conflict_index == Index(0)) {
-    // A rejection without a hint answers a stale-term request and says nothing about this log.
+  if (response.conflict_index == Index(0) || peer.snapshot > Index(0)) {
+    // A rejection without a hint answers a stale-term request and says nothing about this log; one
+    // that arrives while a snapshot is in flight answers a request sent before it.
     return;
   }
   Index hinted = response.conflict_index;
@@ -489,8 +572,7 @@ void Raft::on(const Message& message, const AppendResponse& response) {
     }
   }
   if (hinted <= peer.match) {
-    // The follower no longer holds what it acknowledged (it lost its disk), so match is stale.
-    peer.match = hinted - Index(1);
+    ++refused_matches_;
   }
   probe_from(peer, std::max(peer.match + Index(1), std::min(hinted, peer.next - Index(1))));
 }
@@ -502,7 +584,7 @@ void Raft::on(const Message& message, const InstallSnapshot& install) {
   become_follower(term_, message.from);
   const Snapshot& snapshot = install.snapshot;
   if (snapshot.index <= commit_) {
-    send(message.from, AppendResponse{true, commit_, Index(0), Term(0), recovering_});
+    answer(message, install.to, {true, commit_, Index(0), Term(0)});
     return;
   }
   log_.install(snapshot.index, snapshot.term);
@@ -511,7 +593,7 @@ void Raft::on(const Message& message, const InstallSnapshot& install) {
   applied_ = snapshot.index;
   snapshot_ = snapshot;
   installed_ = snapshot;
-  send(message.from, AppendResponse{true, snapshot.index, Index(0), Term(0), recovering_});
+  answer(message, install.to, {true, snapshot.index, Index(0), Term(0)});
 }
 
 }  // namespace rme::consensus

@@ -21,6 +21,10 @@ struct NetworkConfig {
   Time delay_spike = Time(50);
   std::uint32_t duplicate = 0;
   std::uint32_t reorder = 0;
+  // Late messages take up to late_by while others pass them, so one can outlive the disk of the
+  // node that sent it or was meant to get it.
+  std::uint32_t late = 0;
+  Time late_by = Time(2000);
   // How long a snapshot's transfer takes on top of its latency. Later messages pass it.
   Time snapshot_transfer = Time(0);
   bool partitions = false;
@@ -36,6 +40,7 @@ struct NetworkStats {
   std::uint64_t delayed = 0;
   std::uint64_t duplicated = 0;
   std::uint64_t reordered = 0;
+  std::uint64_t late = 0;
   std::uint64_t cut = 0;
   std::uint64_t slow_snapshots = 0;
 };
