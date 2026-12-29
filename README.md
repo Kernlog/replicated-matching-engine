@@ -1,61 +1,43 @@
 # replicated-matching-engine
 
-A limit order book replicated over three nodes with Raft, in C++20. An order is acknowledged once a
-majority of the nodes has it on disk and the leader has matched it, so it survives the loss of any one
-machine. A new leader takes over by itself.
+[![ci](https://github.com/Kernlog/replicated-matching-engine/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Kernlog/replicated-matching-engine/actions/workflows/ci.yml)
+[![chaos](https://github.com/Kernlog/replicated-matching-engine/actions/workflows/chaos.yml/badge.svg?branch=main)](https://github.com/Kernlog/replicated-matching-engine/actions/workflows/chaos.yml)
+[![release](https://img.shields.io/github/v/release/Kernlog/replicated-matching-engine?include_prereleases)](https://github.com/Kernlog/replicated-matching-engine/releases)
 
-- **Deterministic:** every node applies the same log and ends up with the same book, byte for byte.
-- **Exactly once:** a client can resend a command after a lost connection, and it is applied once.
-- **Bounded:** no client, and no node that is away, can use up a node's memory.
-- **Tested against failure:** a simulator replays thousands of crash, partition and disk-loss schedules
-  from a seed, and chaos runs do the same to real nodes.
+A limit order book replicated across three nodes with Raft, written in C++20.
+
+Clients send orders to the leader. An order is acknowledged once a majority of nodes has it on disk and
+the leader has matched it, so losing any one node loses nothing. Every node runs the same deterministic
+engine on the same log and publishes the result as a UDP market data feed.
 
 ## Run it
 
-Three nodes from the released image, for x86-64 with AVX2:
-
 ```sh
-RME_IMAGE=ghcr.io/kernlog/rme-node:v0.1.0 docker compose up -d --wait --no-build
-docker compose logs | grep "role 3"      # the leader
-```
-
-Then send it 20,000 orders a second for ten seconds:
-
-```sh
+docker compose up -d --wait
 tools/buck2 run //tools:loadgen -- --rate 20000 --seconds 10 \
   --member 127.0.0.1:7001 --member 127.0.0.1:7002 --member 127.0.0.1:7003
 ```
 
-`gateway/client.hpp` is the C++ client: it finds the leader, resends what was lost, and gives back each
-command's fills. `md/subscriber.hpp` follows the market data feed.
+This builds the image and starts three nodes, then sends 20,000 orders a second and prints the latency.
+Nothing is authenticated or encrypted, so keep the ports on a private network.
 
-For real use:
+## Build and test
 
-- **Keep the ports on a private network.** Neither clients nor nodes are authenticated, and nothing is
-  encrypted.
-- **Give every node a machine and a disk of its own.** On one shared disk, a stall stops all three.
-
-## Build and test it
+Linux x86-64. [Buck2](https://buck2.build) and the compiler are fetched on first use.
 
 ```sh
-tools/buck2 build //...            # fetches its own compiler
+tools/buck2 build //...
 tools/buck2 test //tests/...
-tools/buck2 run //tools:sim -- --seeds 1..1000
+tools/buck2 run //tools:sim -- --seeds 1..100   # crashes, partitions and lost disks, from a seed
 ```
 
-Buck2 makes the binaries that ship. CMake works too, as a second, independent build:
-`cmake --preset release && cmake --build --preset release && ctest --preset release`.
+## Docs
 
-## Read on
-
-| | |
-|---|---|
-| [Architecture](docs/architecture.md) | threads, ordering rules, storage, recovery, and how each layer is tested |
-| [Building](docs/build.md) | Buck2, the cache, and what makes a build reproducible |
-| [Releasing](docs/release.md) | versions, branches, verifying a release, upgrading and rolling back |
-| [Benchmarks](docs/benchmarks.md) | latency, throughput and failover, and how they were measured |
-| [Bug log](docs/bug-log.md) | every bug that fuzzing, simulation, chaos or review found, with its cause and test |
-| [Changelog](CHANGELOG.md) | what each version changed |
+- [Architecture](docs/architecture.md)
+- [Building](docs/build.md)
+- [Benchmarks](docs/benchmarks.md)
+- [Releasing](docs/release.md)
+- [Bug log](docs/bug-log.md)
 
 ## License
 
