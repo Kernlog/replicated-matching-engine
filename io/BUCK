@@ -5,7 +5,10 @@ rme_cxx_library(
     srcs = glob(["*.cpp"]),
     target_compatible_with = LINUX_ONLY,
     exported_headers = glob(["*.hpp"]),
-    deps = ["//codec:crc32c"],
+    deps = [
+        "//codec:crc32c",
+        "//third_party:spdlog",
+    ],
     exported_deps = [
         "//consensus:consensus",
         "//core:core",

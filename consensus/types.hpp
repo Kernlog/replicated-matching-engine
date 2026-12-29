@@ -19,10 +19,17 @@ struct IndexTag {
 struct NodeIdTag {
   static constexpr bool kAdditive = false;
 };
+struct IncarnationTag {
+  static constexpr bool kAdditive = false;
+};
 
 using Term = Strong<std::uint64_t, TermTag>;
 using Index = Strong<std::uint64_t, IndexTag>;
 using NodeId = Strong<std::uint32_t, NodeIdTag>;
+// Names one run of a node, from start to exit; 0 stands for a run nobody has heard of yet. A
+// request names the run it is meant for and its answer repeats that, so a message that outlived a
+// run cannot pass for one to or from the next.
+using Incarnation = Strong<std::uint64_t, IncarnationTag>;
 
 enum class EntryType : std::uint8_t { kNoop, kCommand };
 
@@ -55,6 +62,7 @@ struct VoteRequest {
   Index last_index;
   Term last_term;
   bool pre_vote = false;
+  Incarnation from = Incarnation(0);
 
   friend bool operator==(const VoteRequest&, const VoteRequest&) = default;
 };
@@ -62,6 +70,7 @@ struct VoteRequest {
 struct VoteResponse {
   bool granted = false;
   bool pre_vote = false;
+  Incarnation to = Incarnation(0);
 
   friend bool operator==(const VoteResponse&, const VoteResponse&) = default;
 };
@@ -71,6 +80,8 @@ struct AppendRequest {
   Term prev_term;
   std::vector<Entry> entries;
   Index commit;
+  // No default, so a request that names nobody does not compile: its answers would be ignored.
+  Incarnation to;
 
   friend bool operator==(const AppendRequest&, const AppendRequest&) = default;
 };
@@ -83,12 +94,16 @@ struct AppendResponse {
   // The follower lost its durable state and is still recovering it. Its log is accurate, but it
   // may have helped commit entries it no longer holds, so its match must not count toward commit.
   bool recovering = false;
+  // The run that answers, and the run the request was meant for.
+  Incarnation from = Incarnation(0);
+  Incarnation asked = Incarnation(0);
 
   friend bool operator==(const AppendResponse&, const AppendResponse&) = default;
 };
 
 struct InstallSnapshot {
   Snapshot snapshot;
+  Incarnation to;
 
   friend bool operator==(const InstallSnapshot&, const InstallSnapshot&) = default;
 };

@@ -1,13 +1,27 @@
 #include "io/transport.hpp"
 
 #include <gtest/gtest.h>
+#include <spdlog/sinks/ostream_sink.h>
+#include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <array>
+#include <asio/buffer.hpp>
+#include <asio/io_context.hpp>
+#include <asio/ip/tcp.hpp>
+#include <asio/read.hpp>
+#include <asio/write.hpp>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <sstream>
+#include <string>
 #include <vector>
+
+#include "io/frame.hpp"
+#include "io/raft_codec.hpp"
 
 namespace rme::io {
 namespace {
@@ -15,6 +29,7 @@ namespace {
 using consensus::AppendRequest;
 using consensus::Entry;
 using consensus::EntryType;
+using consensus::Incarnation;
 using consensus::Index;
 using consensus::Message;
 using consensus::NodeId;
@@ -50,7 +65,8 @@ Message append(std::uint32_t from, std::uint32_t to, std::uint64_t index) {
                                Term(1),
                                {Entry{Term(1), Index(index), EntryType::kCommand,
                                       std::vector<std::byte>(100, std::byte{3})}},
-                               Index(0)}};
+                               Index(0),
+                               Incarnation(0)}};
 }
 
 struct Node {
@@ -148,6 +164,59 @@ TEST(Transport, ReconnectsAfterThePeerRestarts) {
   });
   receiver->start();
   EXPECT_TRUE(deliver());
+}
+
+// Captures what the code under test logs until it goes out of scope.
+class LogCapture {
+ public:
+  LogCapture() {
+    spdlog::set_default_logger(std::make_shared<spdlog::logger>(
+        "capture", std::make_shared<spdlog::sinks::ostream_sink_mt>(out_)));
+  }
+  LogCapture(const LogCapture&) = delete;
+  LogCapture& operator=(const LogCapture&) = delete;
+  LogCapture(LogCapture&&) = delete;
+  LogCapture& operator=(LogCapture&&) = delete;
+  ~LogCapture() { spdlog::set_default_logger(before_); }
+
+  [[nodiscard]] std::string text() const { return out_.str(); }
+
+ private:
+  std::ostringstream out_;
+  std::shared_ptr<spdlog::logger> before_ = spdlog::default_logger();
+};
+
+TEST(Transport, PeerOnAnOlderVersionIsRefusedAndNamedOnce) {
+  const LogCapture log;
+  Inbox inbox;
+  Transport receiver(NodeId(2), "127.0.0.1", 0,
+                     [&inbox](Message&& message) { inbox.push(std::move(message)); });
+  receiver.add_peer({NodeId(1), "127.0.0.1", 1});
+  receiver.start();
+  std::vector<std::byte> body;
+  encode_message({NodeId(1), NodeId(2), Term(1), consensus::VoteRequest{Index(3), Term(1), true}},
+                 body);
+  // Type 1 was the same layout without the incarnation at the end.
+  body.resize(body.size() - sizeof(std::uint64_t));
+  std::vector<std::byte> frame;
+  encode_frame(1, body, frame);
+  asio::io_context io;
+  for (int dial = 0; dial < 3; ++dial) {
+    asio::ip::tcp::socket socket(io);
+    socket.connect({asio::ip::make_address("127.0.0.1"), receiver.port()});
+    asio::write(socket, asio::buffer(frame));
+    std::array<std::byte, 1> answer{};
+    asio::error_code error;
+    asio::read(socket, asio::buffer(answer), error);
+    EXPECT_TRUE(error) << "the stream is still open";
+  }
+  receiver.stop();
+  EXPECT_TRUE(inbox.take().empty());
+  const std::string text = log.text();
+  EXPECT_NE(text.find("[error] node 2 refuses node 1: it sent Raft frame type 1, not 2"),
+            std::string::npos)
+      << text;
+  EXPECT_EQ(std::ranges::count(text, '\n'), 1) << text;
 }
 
 TEST(Transport, DropsMessagesAddressedToAnotherNode) {

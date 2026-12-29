@@ -18,6 +18,7 @@ class ScriptedLeader {
   static constexpr consensus::NodeId kLeader{2};
   static constexpr consensus::NodeId kPeer{3};
   static constexpr consensus::Term kTerm{5};
+  static constexpr consensus::Incarnation kRun{77};
 
   // Nothing listens on port 1, so whatever the node sends to member 3 is dropped.
   [[nodiscard]] NodeConfig follower(const std::filesystem::path& data_dir) const {
@@ -29,6 +30,7 @@ class ScriptedLeader {
     config.data_dir = data_dir;
     config.listen_host = "127.0.0.1";
     config.raft.election_ticks = 10'000;
+    config.raft.incarnation = kRun;
     return config;
   }
 
@@ -49,7 +51,8 @@ class ScriptedLeader {
          consensus::AppendRequest{at - consensus::Index(1),
                                   index == 1 ? consensus::Term(0) : kTerm,
                                   {consensus::Entry{kTerm, at, consensus::EntryType::kNoop, {}}},
-                                  consensus::Index(commit)});
+                                  consensus::Index(commit),
+                                  kRun});
   }
 
  private:
