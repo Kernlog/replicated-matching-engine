@@ -55,19 +55,34 @@ TEST(SwarmTest, SwarmSeedsKeepEverySafetyInvariant) {
   }
 }
 
-// One entry per append and a small window replay about an entry per tick, so a follower thousands
-// behind cannot finish inside the heal window; it keeps going, which is not a violation.
+// Alone from the start, the follower returns with a hundred seconds of log to replay an entry per
+// round trip, and twenty to do it in. It keeps going, which is not a violation.
 TEST(SwarmTest, FollowerStillReplayingABacklogIsSlowNotStuck) {
-  const SimConfig config = swarm(119);
-  Cluster cluster(config);
-  const SimStats stats = cluster.run();
-  EXPECT_TRUE(stats.violations.empty()) << stats.violations.front();
-  EXPECT_EQ(cluster.now(), config.duration + config.heal_window);
-  int behind = 0;
-  for (std::size_t i = 0; i < cluster.size(); ++i) {
-    behind += cluster.machine(i).applied() < cluster.heal_mark() ? 1 : 0;
+  for (std::uint64_t seed = 1; seed <= 5; ++seed) {
+    SimConfig config;
+    config.seed = seed;
+    config.network.min_latency = Time(20);
+    config.network.max_latency = Time(20);
+    config.network.partitions = true;
+    config.network.min_partition_gap = Time(1);
+    config.network.max_partition_gap = Time(1);
+    config.network.min_partition = config.duration;
+    config.network.max_partition = config.duration;
+    config.faults.crash_one_in = 0;
+    config.workload.propose_per_mille = 1000;
+    config.workload.snapshot_every = 0;
+    config.raft.max_entries_per_append = 1;
+    config.raft.max_inflight = 1;
+    Cluster cluster(config);
+    const SimStats stats = cluster.run();
+    EXPECT_TRUE(stats.violations.empty()) << "seed " << seed << ": " << stats.violations.front();
+    EXPECT_EQ(cluster.now(), config.duration + config.heal_window) << "seed " << seed;
+    int behind = 0;
+    for (std::size_t i = 0; i < cluster.size(); ++i) {
+      behind += cluster.machine(i).applied() < cluster.heal_mark() ? 1 : 0;
+    }
+    EXPECT_EQ(behind, 1) << "seed " << seed;
   }
-  EXPECT_EQ(behind, 1);
 }
 
 // Seeds that found B-001 (unbounded uncommitted log under overload): they must recover after heal.

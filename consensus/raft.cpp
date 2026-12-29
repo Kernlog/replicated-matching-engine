@@ -311,7 +311,7 @@ void Raft::heartbeat(Progress& peer) {
     send(peer.id, AppendRequest{Index(0), Term(0), {}, commit_, peer.incarnation});
     return;
   }
-  if (peer.probing && peer.next <= log_.snapshot_index()) {
+  if (peer.next <= log_.snapshot_index()) {
     peer.probe_sent = false;
     replicate(peer);
     return;
@@ -319,7 +319,7 @@ void Raft::heartbeat(Progress& peer) {
   // Its acks may trail a log cut since; whether it holds the cut decides if it needs the snapshot.
   const Index known = std::max(peer.match, log_.snapshot_index());
   const bool stalled =
-      peer.next > known + Index(1) && ++peer.stalled_ticks % config_.election_ticks == 0;
+      peer.next > peer.match + Index(1) && ++peer.stalled_ticks % config_.election_ticks == 0;
   const Index at = peer.probing || stalled ? peer.next - Index(1) : known;
   send(peer.id,
        AppendRequest{at, log_.term_at(at).value_or(Term(0)), {}, commit_, peer.incarnation});
@@ -327,6 +327,7 @@ void Raft::heartbeat(Progress& peer) {
 
 void Raft::probe_from(Progress& peer, Index next) {
   peer.next = next;
+  peer.rewound = next;
   peer.probing = true;
   peer.probe_sent = false;
   peer.stalled_ticks = 0;
@@ -503,6 +504,7 @@ void Raft::on(const Message& message, const AppendRequest& request) {
   if (request.prev_index > log_.snapshot_index() &&
       !log_.matches(request.prev_index, request.prev_term)) {
     AppendResponse reject;
+    reject.match = request.prev_index;
     if (request.prev_index > log_.last_index()) {
       reject.conflict_index = log_.last_index() + Index(1);
     } else {
@@ -541,6 +543,7 @@ void Raft::on(const Message& message, const AppendResponse& response) {
     // and whatever is still on its way to that run has to be sent again.
     peer.incarnation = response.from;
     peer.match = Index(0);
+    peer.rewound = Index(0);
     peer.snapshot = Index(0);
     if (response.success) {
       peer.next = response.match + Index(1);
@@ -578,6 +581,12 @@ void Raft::on(const Message& message, const AppendResponse& response) {
   }
   if (hinted <= peer.match) {
     ++refused_matches_;
+  }
+  // Requests sent before next moved back are refused for the same gap. Those at or past next surely
+  // are; until an ack covers what was sent since, so are the rest, unless a stall says it was lost.
+  if (response.match >= peer.next || (peer.match < peer.rewound && response.match >= peer.rewound &&
+                                      peer.stalled_ticks < config_.election_ticks)) {
+    return;
   }
   probe_from(peer, std::max(peer.match + Index(1), std::min(hinted, peer.next - Index(1))));
 }
