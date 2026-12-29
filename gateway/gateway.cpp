@@ -92,8 +92,13 @@ struct Gateway::Connection {
   bool closed = false;
 };
 
-Gateway::Gateway(const std::string& host, std::uint16_t port)
-    : acceptor_(io_, asio::ip::tcp::endpoint(asio::ip::make_address(host), port)) {}
+// Clients and health checks are refused until start(), when the node has loaded its data.
+Gateway::Gateway(const std::string& host, std::uint16_t port) : acceptor_(io_) {
+  const asio::ip::tcp::endpoint endpoint(asio::ip::make_address(host), port);
+  acceptor_.open(endpoint.protocol());
+  acceptor_.set_option(asio::socket_base::reuse_address(true));
+  acceptor_.bind(endpoint);
+}
 
 Gateway::~Gateway() {
   stop();
@@ -131,6 +136,7 @@ node::Node::OutcomeHandler Gateway::outcome_handler() {
 
 void Gateway::start(node::Node& node) {
   node_ = &node;
+  acceptor_.listen();
   asio::co_spawn(io_, accept(), asio::detached);
   thread_ = std::jthread([this] { io_.run(); });
 }
