@@ -80,7 +80,7 @@ SimConfig swarm(std::uint64_t seed) {
     config.workload.snapshot_every_bytes = 1024 + size.below(32'768);
   }
   // Likewise. Fewer sessions than clients, or fewer results, so that some are lost all the time.
-  Rng limits(seed ^ 0x13CA13CA13CA13CAULL);
+  Rng limits(seed ^ 0x115E115E115E115EULL);
   if (limits.chance(1, 4)) {
     config.replica.max_sessions = 1 + limits.below(24);
     config.replica.max_result_events = 1 + limits.below(24);
