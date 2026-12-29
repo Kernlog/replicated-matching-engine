@@ -36,6 +36,20 @@ flowchart LR
 The gateway stops reading a client that is behind on its acks and lets TCP push back, so a client has
 to read while it sends. One that is owed too much even so is disconnected, and can reconnect and resend.
 
+What clients can make a node hold is bounded, by default to about 900 MB:
+
+| Limit | Default | Past it |
+|---|---|---|
+| clients at a time, `--max-clients` | 512, and 64 fewer than the limit on open files | the new one is refused |
+| replies not taken, all clients | 256 MB and one reply | a client owed more than 256 KB is disconnected at its next reply |
+| replies not taken, one client | 16 MB and one reply | it is disconnected |
+| sessions used over one connection | 4,096 | it is disconnected |
+| time a client takes nothing, or is gone without a word | 15 s | it is disconnected |
+
+Each client allowed adds about 1.2 MB: 256 KB of replies, the commands it waits for, its read buffer
+and its sessions. The socket buffers in the kernel come on top. A client refused because its own dead
+connections still hold their places gets in once those time out.
+
 Threads talk only through single-producer single-consumer rings (`core/spsc.hpp`): cached indices
 on separate 128-byte lines, acquire/release only, batch push and pop.
 

@@ -5,6 +5,7 @@
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -20,6 +21,14 @@
 
 namespace rme::gateway {
 
+struct GatewayLimits {
+  // One more is refused. Each takes an open file, and 1,024 of those is a common limit.
+  std::size_t clients = 512;
+  // Replies that clients have not taken yet, over all of them. Past it a connection may not have
+  // more than kPauseUnsentBytes of them.
+  std::size_t unsent_bytes = std::size_t{256} << 20U;
+};
+
 // Client-facing TCP endpoint of a node, on its own Asio thread. Submissions go to the node's core;
 // an ack goes back only after the command's entry is committed and applied here, so an acked
 // command survives any minority of failures.
@@ -33,8 +42,15 @@ class Gateway {
   static constexpr std::size_t kPauseUnsentBytes = std::size_t{256} << 10U;
   static constexpr std::size_t kMaxInFlight = 16'384;
   static constexpr std::size_t kMaxUnsentBytes = std::size_t{16} << 20U;
+  // Sessions and pending registrations of one connection, which is closed past that many. Any
+  // number is taken for a session, so without a limit one client could name millions.
+  static constexpr std::size_t kMaxSessions = 4096;
+  // How long a client may take nothing it is sent, or be gone without a word, before its connection
+  // is closed. Half of what Client keeps trying for, so that one shut out by its own dead
+  // connections gets back in.
+  static constexpr std::chrono::seconds kSilentTimeout{15};
 
-  Gateway(const std::string& host, std::uint16_t port);
+  Gateway(const std::string& host, std::uint16_t port, GatewayLimits limits = {});
   Gateway(const Gateway&) = delete;
   Gateway& operator=(const Gateway&) = delete;
   Gateway(Gateway&&) = delete;
@@ -61,12 +77,16 @@ class Gateway {
   [[nodiscard]] std::uint64_t paused() const noexcept {
     return paused_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] std::uint64_t clients() const noexcept {
+    return clients_.load(std::memory_order_relaxed);
+  }
   // Sessions and pending registrations whose acks have a connection to go to.
   [[nodiscard]] std::uint64_t routes() const noexcept {
     return routes_.load(std::memory_order_relaxed);
   }
 
  private:
+  using Clock = std::chrono::steady_clock;
   struct Connection;
   using Routes = std::map<std::uint64_t, std::weak_ptr<Connection>>;
 
@@ -85,6 +105,7 @@ class Gateway {
     return live_[(session * 0x9E3779B97F4A7C15U) >> (64U - kLiveBits)];
   }
 
+  GatewayLimits limits_;
   asio::io_context io_{1};
   asio::ip::tcp::acceptor acceptor_;
   node::Node* node_ = nullptr;
@@ -99,6 +120,11 @@ class Gateway {
   std::array<std::atomic<std::uint32_t>, std::size_t{1} << kLiveBits> live_{};
   std::atomic<std::uint64_t> unsent_bytes_{0};
   std::atomic<std::uint64_t> paused_{0};
+  std::atomic<std::uint64_t> clients_{0};
+  Clock::time_point next_accept_report_;
+  Clock::time_point next_refusal_report_;
+  Clock::time_point next_sessions_report_;
+  Clock::time_point next_unsent_report_;
   Routes registering_;
   Routes sessions_;
   std::jthread thread_;

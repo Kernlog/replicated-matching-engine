@@ -1,6 +1,9 @@
 #include "gateway/gateway.hpp"
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
+#include <sys/resource.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -8,7 +11,9 @@
 #include <asio/read.hpp>
 #include <asio/write.hpp>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <ctime>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -31,9 +36,11 @@ using node::LocalCluster;
 // A blocking test client speaking the frame protocol to one gateway.
 class Wire {
  public:
-  explicit Wire(std::uint16_t port) : socket_(io_) {
-    socket_.connect({asio::ip::make_address("127.0.0.1"), port});
-  }
+  explicit Wire(std::uint16_t port) : Wire() { connect(port); }
+  // Has its file, but no connection yet.
+  Wire() : socket_(io_, asio::ip::tcp::v4()) {}
+
+  void connect(std::uint16_t port) { socket_.connect({asio::ip::make_address("127.0.0.1"), port}); }
 
   void submit(const codec::ClientRecordBytes& record) {
     std::vector<std::byte> out;
@@ -272,11 +279,13 @@ TEST(Gateway, ClosingOtherSessionsConnectionsKeepsASessionsAcks) {
   Wire wire(cluster.client_port(1));
   const std::uint64_t session = wire.open_session(1);
   constexpr std::uint64_t kOthers = 60'000;
+  constexpr std::uint64_t kEach = 4000;
   {
-    Wire other(cluster.client_port(1));
-    for (std::uint64_t first = 1; first <= kOthers; first += 1000) {
+    std::vector<std::unique_ptr<Wire>> others;
+    for (std::uint64_t first = 1; first <= kOthers; first += kEach) {
+      Wire& other = *others.emplace_back(std::make_unique<Wire>(cluster.client_port(1)));
       std::vector<codec::ClientRecordBytes> records;
-      for (std::uint64_t id = first; id < first + 1000; ++id) {
+      for (std::uint64_t id = first; id < first + kEach; ++id) {
         records.push_back(codec::encode(
             engine::ClientCommand{.client = id, .seq = 1, .command = engine::Cancel{OrderId(1)}}));
       }
@@ -589,7 +598,7 @@ TEST_F(GatewayBacklog, ReconnectLosesNoAckOfAnotherSession) {
 // Many sessions with one command each, as behind a proxy. Most were answered, but the client has
 // not read that; the rest are in the pipeline when it reconnects and sends all of them again.
 TEST_F(GatewayBacklog, ReconnectLosesNoAckOfManySessions) {
-  constexpr std::uint64_t kSessions = kHeld;
+  constexpr std::uint64_t kSessions = Gateway::kMaxSessions;
   constexpr std::uint64_t kAnswered = kSessions - 1000;
   fill_book();
   auto old = std::make_unique<Wire>(cluster.client_port(1));
@@ -700,6 +709,195 @@ TEST_F(GatewayBacklog, ClosesAConnectionThatAnnouncesAFrameNoClientSends) {
   frame.resize(4096);
   wire.write(frame);
   EXPECT_THROW(wire.next_frame(), std::system_error);
+}
+
+// One node and its gateway, with limits a test can reach.
+struct Limited {
+  explicit Limited(GatewayLimits limits) : gateway("127.0.0.1", 0, limits) {
+    node::NodeConfig config;
+    config.id = consensus::NodeId(1);
+    config.data_dir = dir.path();
+    config.members = {{.id = config.id, .host = "127.0.0.1", .port = 0}};
+    node.emplace(config, gateway.outcome_handler());
+    node->on_entry([this](const consensus::Entry& entry, std::uint64_t) {
+      applied.fetch_add(entry.data.size() / codec::kClientRecordSize);
+    });
+    node->start();
+    gateway.start(*node);
+    EXPECT_TRUE(LocalCluster::eventually([&] {
+      return node->status().role == consensus::Role::kLeader && node->status().applied > 0;
+    }));
+  }
+  Limited(const Limited&) = delete;
+  Limited& operator=(const Limited&) = delete;
+  Limited(Limited&&) = delete;
+  Limited& operator=(Limited&&) = delete;
+  ~Limited() {
+    gateway.stop();
+    node->stop();
+  }
+
+  io::TempDir dir;
+  std::atomic<std::uint64_t> applied{0};
+  Gateway gateway;
+  std::optional<node::Node> node;
+};
+
+bool answers(Wire& wire, std::uint64_t session, std::uint64_t seq) {
+  wire.submit(command(session, seq, engine::Cancel{OrderId(1)}));
+  return wire.next_ack().seq == seq;
+}
+
+TEST(GatewayLimits, RefusesOneClientTooManyAndKeepsTheOthers) {
+  Limited limited(GatewayLimits{.clients = 2});
+  const std::uint16_t port = limited.gateway.port();
+  Wire first(port);
+  auto second = std::make_unique<Wire>(port);
+  const std::uint64_t one = first.open_session(1);
+  const std::uint64_t two = second->open_session(2);
+  for (int i = 0; i < 10; ++i) {
+    Wire refused(port);
+    EXPECT_THROW(refused.next_frame(), std::system_error);
+  }
+  EXPECT_TRUE(answers(first, one, 1));
+  EXPECT_TRUE(answers(*second, two, 1));
+
+  // Its client is gone, so its place is free for the next.
+  second.reset();
+  ASSERT_TRUE(LocalCluster::eventually([&] { return limited.gateway.clients() == 1; }));
+  Wire back(port);
+  back.submit(command(two, 1, engine::Cancel{OrderId(1)}));
+  EXPECT_EQ(back.next_ack().result, engine::SessionResult::kDuplicate);
+  EXPECT_TRUE(answers(first, one, 2));
+}
+
+TEST(GatewayLimits, ClosesAConnectionThatNamesTooManySessions) {
+  Limited limited(GatewayLimits{});
+  Wire honest(limited.gateway.port());
+  const std::uint64_t session = honest.open_session(1);
+  Wire greedy(limited.gateway.port());
+  std::vector<codec::ClientRecordBytes> records;
+  for (std::uint64_t id = 1; id <= Gateway::kMaxSessions; ++id) {
+    records.push_back(command(1'000'000 + id, 1, engine::Cancel{OrderId(1)}));
+  }
+  EXPECT_EQ(greedy.submit_all(records), records.size());
+  for (std::size_t i = 0; i < records.size(); ++i) {
+    greedy.next_ack();
+  }
+  EXPECT_EQ(limited.gateway.routes(), Gateway::kMaxSessions + 1);
+  greedy.submit(records.front());
+  EXPECT_EQ(greedy.next_ack().seq, 1U);
+  greedy.submit(codec::encode_register(2));
+  EXPECT_THROW(greedy.next_frame(), std::system_error);
+  EXPECT_TRUE(LocalCluster::eventually([&] { return limited.gateway.routes() == 1; }));
+  EXPECT_TRUE(answers(honest, session, 1));
+}
+
+// Each is owed less than would close its connection, but together they pass the limit.
+TEST(GatewayLimits, BoundsTheRepliesThatAllClientsLeaveUnread) {
+  constexpr std::uint64_t kMakers = 10'000;
+  constexpr std::uint64_t kResends = 28;
+  constexpr std::size_t kDeaf = 6;
+  constexpr std::size_t kAckBytes = kMakers * sizeof(engine::Event);
+  constexpr std::size_t kUnsent = std::size_t{12} << 20U;
+  Limited limited(GatewayLimits{.unsent_bytes = kUnsent});
+  const Gateway& gateway = limited.gateway;
+  Wire honest(gateway.port());
+  const std::uint64_t session = honest.open_session(1);
+  for (std::uint64_t seq = 1; seq <= kMakers; ++seq) {
+    honest.submit(
+        command(session, seq, engine::LimitOrder{OrderId(seq), Side::kSell, Price(100), Qty(1)}));
+    ASSERT_EQ(honest.next_ack().seq, seq);
+  }
+  std::vector<std::unique_ptr<Wire>> deaf;
+  deaf.push_back(std::make_unique<Wire>(gateway.port()));
+  const codec::ClientRecordBytes sweep =
+      command(deaf.back()->open_session(2), 1,
+              engine::MarketOrder{OrderId(kMakers + 1), Side::kBuy, Qty(kMakers)});
+  std::uint64_t seq = kMakers;
+  std::uint64_t most = 0;
+  std::uint64_t applied = limited.applied.load();
+  while (deaf.size() <= kDeaf) {
+    deaf.back()->submit_all(std::vector<codec::ClientRecordBytes>(kResends, sweep));
+    applied += kResends;
+    ASSERT_TRUE(LocalCluster::eventually([&] { return limited.applied.load() >= applied; }));
+    // With the ack of this, those of all the resends have been through the gateway.
+    ASSERT_TRUE(answers(honest, session, ++seq));
+    ++applied;
+    most = std::max(most, gateway.unsent_bytes());
+    deaf.push_back(std::make_unique<Wire>(gateway.port()));
+  }
+  EXPECT_GT(most, kUnsent / 2);
+  EXPECT_LE(most, kUnsent + kAckBytes + (kDeaf + 1) * Gateway::kPauseUnsentBytes);
+}
+
+TEST(GatewayLimits, ClosesAConnectionWhoseClientTakesNothing) {
+  Limited limited(GatewayLimits{});
+  Wire honest(limited.gateway.port());
+  const std::uint64_t session = honest.open_session(1);
+  Wire deaf(limited.gateway.port());
+  const std::vector<codec::ClientRecordBytes> flood = cancels(deaf.open_session(2), kFlood);
+  const std::jthread sender([&] { deaf.submit_all(flood); });
+  EXPECT_TRUE(LocalCluster::eventually([&] { return limited.gateway.paused() == 1; }));
+  EXPECT_TRUE(LocalCluster::eventually([&] { return limited.gateway.clients() == 1; },
+                                       3 * Gateway::kSilentTimeout));
+  EXPECT_TRUE(answers(honest, session, 1));
+  deaf.hang_up();
+}
+
+// Lowers the limit on open files to those open now.
+class NoFilesLeft {
+ public:
+  NoFilesLeft() {
+    ::getrlimit(RLIMIT_NOFILE, &before_);
+    const int next = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    ::close(next);
+    rlimit now = before_;
+    now.rlim_cur = static_cast<rlim_t>(next);
+    EXPECT_EQ(::setrlimit(RLIMIT_NOFILE, &now), 0);
+  }
+  NoFilesLeft(const NoFilesLeft&) = delete;
+  NoFilesLeft& operator=(const NoFilesLeft&) = delete;
+  NoFilesLeft(NoFilesLeft&&) = delete;
+  NoFilesLeft& operator=(NoFilesLeft&&) = delete;
+  ~NoFilesLeft() { ::setrlimit(RLIMIT_NOFILE, &before_); }
+
+ private:
+  rlimit before_{};
+};
+
+TEST(GatewayLimits, WaitsForAFreeFileWithoutSpinning) {
+  Limited limited(GatewayLimits{});
+  Wire honest(limited.gateway.port());
+  const std::uint64_t session = honest.open_session(1);
+  Wire late;
+  {
+    const NoFilesLeft none;
+    late.connect(limited.gateway.port());
+    const std::clock_t before = std::clock();
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    EXPECT_LT(std::clock() - before, CLOCKS_PER_SEC / 2);
+    EXPECT_EQ(limited.gateway.clients(), 1U);
+    EXPECT_TRUE(answers(honest, session, 1));
+  }
+  EXPECT_NE(late.open_session(2), 0U);
+}
+
+TEST(GatewayLimits, LeavesFilesForTheNode) {
+  rlimit before{};
+  ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &before), 0);
+  rlimit low = before;
+  low.rlim_cur = 128;
+  ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &low), 0);
+  Limited limited(GatewayLimits{.clients = 1000});
+  ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &before), 0);
+  std::vector<std::unique_ptr<Wire>> wires;
+  for (int i = 0; i < 64; ++i) {
+    wires.push_back(std::make_unique<Wire>(limited.gateway.port()));
+  }
+  EXPECT_TRUE(LocalCluster::eventually([&] { return limited.gateway.clients() == 64; }));
+  Wire refused(limited.gateway.port());
+  EXPECT_THROW(refused.next_frame(), std::system_error);
 }
 
 TEST(Protocol, RedirectRoundTripsAndRejectsNonzeroPadding) {

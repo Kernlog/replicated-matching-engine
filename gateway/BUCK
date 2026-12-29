@@ -4,6 +4,7 @@ rme_cxx_library(
     name = "gateway",
     srcs = glob(["*.cpp"]),
     exported_headers = glob(["*.hpp"]),
+    deps = ["//third_party:spdlog"],
     exported_deps = [
         "//codec:codec",
         "//core:core",
