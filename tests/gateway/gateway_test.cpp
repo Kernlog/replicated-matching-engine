@@ -385,7 +385,7 @@ struct GatewayBacklog : ::testing::Test {
         }) {
     EXPECT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
   }
-  ~GatewayBacklog() override { release_disk(); }
+  void TearDown() override { release_disk(); }
 
   void release_disk() {
     disk_held.store(false);
@@ -393,7 +393,7 @@ struct GatewayBacklog : ::testing::Test {
   }
 
   // Sells for kHeld market orders of kFills each.
-  void fill_book() {
+  void fill_book() const {
     Wire maker(cluster.client_port(1));
     const std::uint64_t session = maker.open_session(999'999);
     std::vector<codec::ClientRecordBytes> orders;
