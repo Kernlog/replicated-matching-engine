@@ -84,6 +84,10 @@ incarnation; a request names the incarnation it is meant for and the answer repe
 votes, terms and commit indexes from before the loss are not taken for current ones. This assumes
 only that two starts of one node never draw the same number.
 
+The incarnation changed the peer protocol, and nodes speak only one version of it: a node cuts off a
+peer that speaks another and logs an error naming it. Upgrade all nodes together, since a cluster
+with mixed versions has only as many voters as run the same one.
+
 ## Verification
 
 | Layer | Tool | Where |

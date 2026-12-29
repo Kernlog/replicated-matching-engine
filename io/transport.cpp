@@ -1,5 +1,7 @@
 #include "io/transport.hpp"
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <asio/as_tuple.hpp>
 #include <asio/buffer.hpp>
@@ -13,7 +15,6 @@
 #include <utility>
 
 #include "io/affinity.hpp"
-#include "io/frame.hpp"
 #include "io/raft_codec.hpp"
 
 namespace rme::io {
@@ -25,6 +26,7 @@ constexpr int kSocketBuffer = 4 << 20;
 constexpr auto kFirstRetry = std::chrono::milliseconds(20);
 constexpr auto kMaxRetry = std::chrono::milliseconds(500);
 constexpr std::size_t kMaxQueuedFrames = 4096;
+constexpr auto kReportEvery = std::chrono::seconds(5);
 
 void configure(asio::ip::tcp::socket& socket) {
   asio::error_code ignored;
@@ -46,6 +48,7 @@ struct Transport::Peer {
   std::vector<std::vector<std::byte>> spare;
   std::vector<asio::const_buffer> buffers;
   bool connected = false;
+  std::chrono::steady_clock::time_point next_report;
 };
 
 Transport::Transport(consensus::NodeId self, const std::string& host, std::uint16_t port,
@@ -131,6 +134,20 @@ asio::awaitable<void> Transport::accept() {
   }
 }
 
+// The peer redials as soon as it is cut off, so without a limit this would flood the log.
+void Transport::report_version(const Frame& frame) {
+  const auto found = peers_.find(message_sender(frame.body).value_or(self_));
+  const auto now = std::chrono::steady_clock::now();
+  if (found == peers_.end() || now < found->second->next_report) {
+    return;
+  }
+  found->second->next_report = now + kReportEvery;
+  spdlog::error(
+      "node {} refuses node {}: it sent Raft frame type {}, not {}; all nodes must run the same "
+      "version",
+      self_.value(), found->first.value(), frame.type, kRaftFrame);
+}
+
 asio::awaitable<void> Transport::serve(asio::ip::tcp::socket socket) {
   configure(socket);
   FrameDecoder decoder;
@@ -143,8 +160,11 @@ asio::awaitable<void> Transport::serve(asio::ip::tcp::socket socket) {
     }
     decoder.commit(read);
     while (const std::optional<Frame> frame = decoder.next()) {
-      std::optional<consensus::Message> message =
-          frame->type == kRaftFrame ? decode_message(frame->body) : std::nullopt;
+      if (frame->type != kRaftFrame) {
+        report_version(*frame);
+        co_return;
+      }
+      std::optional<consensus::Message> message = decode_message(frame->body);
       if (!message || message->to != self_) {
         co_return;
       }

@@ -208,6 +208,11 @@ void encode_message(const Message& message, std::vector<std::byte>& out) {
   std::visit([&writer](const auto& body) { encode_body(writer, body); }, message.body);
 }
 
+std::optional<NodeId> message_sender(std::span<const std::byte> bytes) {
+  NodeId sender;
+  return Reader(bytes).get_strong(sender) ? std::optional(sender) : std::nullopt;
+}
+
 std::optional<Message> decode_message(std::span<const std::byte> bytes) {
   Reader reader(bytes);
   Message message;
