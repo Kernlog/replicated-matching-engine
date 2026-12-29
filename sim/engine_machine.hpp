@@ -14,7 +14,10 @@ namespace rme::sim {
 // (book plus sessions). Outcomes of the latest entry stay readable for the client model.
 class EngineMachine {
  public:
-  EngineMachine();
+  explicit EngineMachine(engine::ReplicaConfig config = replica_config());
+
+  // Smaller than production, so that a run is quick and sessions expire within it.
+  [[nodiscard]] static engine::ReplicaConfig replica_config();
 
   void apply(const consensus::Entry& entry);
   void restore(const consensus::Snapshot& snapshot);
@@ -27,17 +30,23 @@ class EngineMachine {
   [[nodiscard]] std::uint64_t state_hash() const;
   [[nodiscard]] std::uint64_t events_hash() const noexcept { return outcomes_hash_.digest(); }
   [[nodiscard]] std::uint64_t commands() const noexcept { return commands_; }
+  // Commands of sessions no longer known, and resends whose result was dropped.
+  [[nodiscard]] std::uint64_t forgotten() const noexcept { return forgotten_; }
+  [[nodiscard]] std::uint64_t without_result() const noexcept { return without_result_; }
   [[nodiscard]] std::span<const engine::Outcome> last_outcomes() const noexcept {
     return outcomes_;
   }
 
  private:
+  engine::ReplicaConfig config_;
   engine::Replica replica_;
   std::vector<engine::Outcome> outcomes_;
   Hasher outcomes_hash_;
   std::uint64_t entry_hash_ = 0;
   consensus::Index applied_;
   std::uint64_t commands_ = 0;
+  std::uint64_t forgotten_ = 0;
+  std::uint64_t without_result_ = 0;
 };
 
 }  // namespace rme::sim

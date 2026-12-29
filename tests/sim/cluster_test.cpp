@@ -170,6 +170,27 @@ TEST(ClusterTest, CompactsByBytesWithTheEntryLimitOutOfReach) {
   }
 }
 
+TEST(ClusterTest, ReplicasAgreeOnWhatTheyForgetAtTheirLimits) {
+  std::uint64_t forgotten = 0;
+  std::uint64_t dropped = 0;
+  for (std::uint64_t seed = 1; seed <= 10; ++seed) {
+    SimConfig config;
+    config.seed = seed;
+    config.network.drop = 50;
+    config.faults.crash_one_in = 500;
+    config.workload.clients.count = 12;
+    config.replica.max_sessions = 10;
+    config.replica.max_result_events = 8;
+    const SimStats stats = Cluster(config).run();
+    EXPECT_TRUE(stats.violations.empty()) << "seed " << seed << ": " << stats.violations.front();
+    EXPECT_GT(stats.snapshots, 3U) << seed;
+    forgotten += stats.reached.at(static_cast<std::size_t>(Situation::kSessionForgotten));
+    dropped += stats.reached.at(static_cast<std::size_t>(Situation::kResultDropped));
+  }
+  EXPECT_GT(forgotten, 100U);
+  EXPECT_GT(dropped, 100U);
+}
+
 TEST(ClusterTest, ClientsRetryThroughLeaderChanges) {
   SimConfig config;
   config.duration = Time(60'000);

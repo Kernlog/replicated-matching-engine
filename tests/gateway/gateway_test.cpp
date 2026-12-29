@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <spdlog/spdlog.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -27,6 +28,7 @@
 #include <vector>
 
 #include "io/frame.hpp"
+#include "io/raft_codec.hpp"
 #include "testing/command_stream.hpp"
 #include "tests/node/cluster.hpp"
 
@@ -41,6 +43,13 @@ class Wire {
   explicit Wire(std::uint16_t port) : Wire() { connect(port); }
   // Has its file, but no connection yet.
   Wire() : socket_(io_, asio::ip::tcp::v4()) {}
+  // Leaves little of what it is sent in its own buffer.
+  static std::unique_ptr<Wire> slow(std::uint16_t port) {
+    auto wire = std::make_unique<Wire>();
+    wire->socket_.set_option(asio::socket_base::receive_buffer_size(4096));
+    wire->connect(port);
+    return wire;
+  }
 
   void connect(std::uint16_t port) { socket_.connect({asio::ip::make_address("127.0.0.1"), port}); }
 
@@ -78,13 +87,23 @@ class Wire {
     asio::write(socket_, asio::buffer(bytes.data(), bytes.size()));
   }
 
-  // The gateway has read all that was sent before once this returns, committed or not. Only for a
-  // connection that is owed nothing else.
-  void await_snapshot() {
+  void ask_snapshot() {
     std::vector<std::byte> request;
     io::encode_frame(static_cast<std::uint16_t>(FrameType::kSnapshotRequest), {}, request);
     write(request);
-    EXPECT_EQ(next_frame().first, static_cast<std::uint16_t>(FrameType::kSnapshot));
+  }
+
+  FeedSnapshot next_snapshot() {
+    const auto [type, body] = next_frame();
+    EXPECT_EQ(type, static_cast<std::uint16_t>(FrameType::kSnapshot));
+    return decode_snapshot(body).value_or(FeedSnapshot{});
+  }
+
+  // The gateway has read all that was sent before once this returns, committed or not. Only for a
+  // connection that is owed nothing else.
+  void await_snapshot() {
+    ask_snapshot();
+    next_snapshot();
   }
 
   void hang_up() {
@@ -939,6 +958,143 @@ TEST(GatewayLimits, ClosesAConnectionWhoseClientTakesNothing) {
   deaf.hang_up();
 }
 
+// A gateway whose snapshots are about 1 MB.
+struct GatewaySnapshots : ::testing::Test {
+  void start(GatewayLimits limits = {}) {
+    limited = std::make_unique<Limited>(limits);
+    Wire maker(port());
+    const std::uint64_t session = maker.open_session(1);
+    for (std::uint64_t seq = 1; seq <= kOrders;) {
+      std::vector<codec::ClientRecordBytes> orders;
+      for (; orders.size() < 1000; ++seq) {
+        orders.push_back(command(
+            session, seq, engine::LimitOrder{OrderId(seq), Side::kSell, Price(100), Qty(1)}));
+      }
+      ASSERT_EQ(maker.submit_all(orders), orders.size());
+      for (std::size_t i = 0; i < orders.size(); ++i) {
+        maker.next_ack();
+      }
+    }
+    maker.ask_snapshot();
+    const FeedSnapshot snapshot = maker.next_snapshot();
+    image = snapshot.image;
+    ASSERT_GT(image.size(), std::size_t{900'000});
+    ASSERT_TRUE(LocalCluster::eventually([&] { return unsent() == 0; }));
+  }
+  [[nodiscard]] std::uint16_t port() const { return limited->gateway.port(); }
+  [[nodiscard]] std::uint64_t unsent() const { return limited->gateway.unsent_bytes(); }
+
+  // Asks without reading for more than the kernel's buffers take, so the gateway keeps the rest.
+  [[nodiscard]] std::unique_ptr<Wire> deaf_client() const {
+    std::unique_ptr<Wire> wire = Wire::slow(port());
+    for (std::size_t i = 0; i < kAsked; ++i) {
+      wire->ask_snapshot();
+    }
+    return wire;
+  }
+  // What the gateway keeps once the kernel takes no more, or 0 if it takes everything.
+  [[nodiscard]] std::uint64_t settled() const {
+    std::uint64_t kept = 0;
+    int same = 0;
+    LocalCluster::eventually(
+        [&] {
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+          const std::uint64_t now = unsent();
+          same = now == kept && now != 0 ? same + 1 : 0;
+          kept = now;
+          return same == 25;
+        },
+        std::chrono::seconds(20));
+    return kept;
+  }
+
+  static constexpr std::uint64_t kOrders = 40'000;
+  static constexpr std::size_t kAsked = 10;
+  std::unique_ptr<Limited> limited;
+  std::vector<std::byte> image;
+};
+
+TEST_F(GatewaySnapshots, OneServesAllThatWait) {
+  start();
+  std::vector<std::unique_ptr<Wire>> clients;
+  while (clients.size() < 20) {
+    clients.push_back(deaf_client());
+  }
+  const std::uint64_t kept = settled();
+  EXPECT_GE(kept, image.size());
+  // One for all, but for those the kernel took more or less from.
+  EXPECT_LE(kept, 8 * (image.size() + 1024));
+  EXPECT_EQ(clients.front()->next_snapshot().image, image);
+  EXPECT_EQ(clients.back()->next_snapshot().image, image);
+  clients.clear();
+  EXPECT_TRUE(LocalCluster::eventually([&] { return unsent() == 0; }));
+}
+
+// A feed subscriber asks because it missed messages, so one from before them is no use to it.
+TEST_F(GatewaySnapshots, NoneIsOlderThanItsRequest) {
+  start();
+  std::atomic<bool> stop{false};
+  const std::jthread others([&] {
+    Wire wire(port());
+    while (!stop.load()) {
+      wire.await_snapshot();
+    }
+  });
+  Wire wire(port());
+  const std::uint64_t session = wire.open_session(2);
+  for (std::uint64_t seq = 1; seq <= 50; ++seq) {
+    wire.submit(command(session, seq, engine::Cancel{OrderId(kOrders + 1)}));
+    const Ack ack = wire.next_ack();
+    wire.ask_snapshot();
+    EXPECT_GE(wire.next_snapshot().applied, ack.index);
+  }
+  stop.store(true);
+}
+
+TEST_F(GatewaySnapshots, ThoseLeftUnreadStayWithinTheLimit) {
+  constexpr std::size_t kUnsent = std::size_t{4} << 20U;
+  start(GatewayLimits{.unsent_bytes = kUnsent});
+  std::vector<std::unique_ptr<Wire>> deaf;
+  std::uint64_t most = 0;
+  while (deaf.size() < 8) {
+    deaf.push_back(deaf_client());
+    const std::uint64_t kept = settled();
+    // Whoever is closed for it, the last to ask has its snapshot.
+    EXPECT_GE(kept, image.size());
+    most = std::max(most, kept);
+  }
+  EXPECT_GT(most, kUnsent / 2);
+  EXPECT_LE(most, kUnsent + image.size() + 1024);
+  EXPECT_EQ(deaf.back()->next_snapshot().image, image);
+}
+
+// Building one holds the core, and nothing else is done meanwhile.
+TEST_F(GatewaySnapshots, LeaveTheCoreMostOfItsTime) {
+  start();
+  const std::optional<engine::Replica> replica = engine::Replica::restore(image);
+  ASSERT_TRUE(replica.has_value());
+  using Clock = std::chrono::steady_clock;
+  Clock::duration each = std::chrono::hours(1);
+  for (int i = 0; i < 20; ++i) {
+    const auto begun = Clock::now();
+    EXPECT_EQ(replica->snapshot().size(), image.size());  // NOLINT(*-unchecked-optional-access)
+    each = std::min(each, Clock::now() - begun);
+  }
+  int built = 0;
+  const auto begun = Clock::now();
+  while (Clock::now() - begun < std::chrono::seconds(1)) {
+    std::atomic<bool> done{false};
+    limited->node->request_snapshot(
+        [&](std::uint64_t, std::uint64_t, const std::vector<std::byte>&) { done.store(true); });
+    while (!done.load()) {
+      std::this_thread::yield();
+    }
+    ++built;
+  }
+  EXPECT_GT(built, 0);
+  EXPECT_LT(built * each, (Clock::now() - begun) / 4);
+}
+
 // Lowers the limit on open files to those open now.
 class NoFilesLeft {
  public:
@@ -971,6 +1127,8 @@ TEST(GatewayLimits, WaitsForAFreeFileWithoutSpinning) {
     return std::clock() - before;
   };
   const std::clock_t idle = cpu_in_a_second();
+  // UBSan opens a pipe when it first meets a type, so it has to meet those of the report before.
+  spdlog::error("{}", asio::error_code(asio::error::no_descriptors).message());
   {
     const NoFilesLeft none;
     late.connect(limited.gateway.port());
@@ -997,6 +1155,70 @@ TEST(GatewayLimits, LeavesFilesForTheNode) {
   EXPECT_TRUE(LocalCluster::eventually([&] { return limited.gateway.clients() == 64; }));
   Wire refused(limited.gateway.port());
   EXPECT_THROW(refused.next_frame(), std::system_error);
+}
+
+// Encoding a frame that is too long ends the process. The state is built from commands, so that one
+// which grows in a new way shows here too.
+TEST(Protocol, TheLargestStateFitsAFrame) {
+  constexpr engine::ReplicaConfig kConfig;
+  constexpr std::uint64_t kOrders = kConfig.book.max_orders;
+  engine::Replica replica;
+  std::uint64_t opened = 0;
+  std::vector<std::byte> entry;
+  const auto apply = [&] {
+    replica.apply(replica.applied_index() + 1, entry,
+                  [&](const engine::LentOutcome& outcome) { opened = outcome.client; });
+    entry.clear();
+  };
+  const auto add = [&](const codec::ClientRecordBytes& record) {
+    entry.insert(entry.end(), record.begin(), record.end());
+    if (entry.size() >= 1000 * codec::kClientRecordSize) {
+      apply();
+    }
+  };
+  const auto open_session = [&] {
+    apply();
+    add(codec::encode_register());
+    apply();
+    return opened;
+  };
+  for (std::uint64_t i = 0; i < kConfig.max_sessions; ++i) {
+    add(codec::encode_register());
+  }
+  const std::uint64_t maker = open_session();
+  std::uint64_t seq = 0;
+  std::uint64_t order = 0;
+  const auto rest = [&](std::uint64_t orders) {
+    for (std::uint64_t i = 0; i < orders; ++i) {
+      add(command(maker, ++seq,
+                  engine::LimitOrder{OrderId(++order), Side::kSell, Price(100), Qty(1)}));
+    }
+  };
+  // The maker's result is one event, and a sweep's one for each order and one more.
+  for (std::uint64_t left = kConfig.max_result_events - 1; left > 1;) {
+    const std::uint64_t swept = std::min(kOrders, left - 1);
+    rest(swept);
+    add(command(
+        open_session(), 1,
+        engine::MarketOrder{OrderId(++order), Side::kBuy, Qty(static_cast<std::int64_t>(swept))}));
+    left -= swept + 1;
+  }
+  rest(kOrders);
+  apply();
+
+  const std::vector<std::byte> image = replica.snapshot();
+  EXPECT_EQ(image.size(), engine::max_snapshot_bytes(kConfig));
+  EXPECT_TRUE(engine::Replica::restore(image).has_value());
+  std::vector<std::byte> feed;
+  encode_snapshot({.applied = replica.applied_index(), .next_seq = 1, .image = image}, feed);
+  std::vector<std::byte> body;
+  io::encode_message({consensus::NodeId(1), consensus::NodeId(2), consensus::Term(1),
+                      consensus::InstallSnapshot{
+                          {consensus::Index(replica.applied_index()), consensus::Term(1), image},
+                          consensus::Incarnation(0)}},
+                     body);
+  std::vector<std::byte> peers;
+  io::encode_frame(io::kRaftFrame, body, peers);
 }
 
 TEST(Protocol, RedirectRoundTripsAndRejectsNonzeroPadding) {
