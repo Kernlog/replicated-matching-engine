@@ -161,7 +161,9 @@ struct Gateway::Connection {
   // just sent.
   [[nodiscard]] double speed(Clock::time_point now) {
     const std::chrono::duration<double> time = now - sent_since;
-    return static_cast<double>(taken() - taken_before + kSendChunk) / (time.count() + 1e-6);
+    // The kernel may have accepted bytes that are not counted yet.
+    const std::uint64_t since = std::max(taken(), taken_before) - taken_before;
+    return static_cast<double>(since + kSendChunk) / (time.count() + 1e-6);
   }
   void close() {
     closed = true;
