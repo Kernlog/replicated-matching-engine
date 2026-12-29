@@ -211,3 +211,10 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Root cause: every request behind the gap is refused, and the leader moved back for each refusal as if it were news. Heartbeats answered in between ended the probe, so each time it had sent a whole window again
 - Fix: a refusal names the `prev_index` it answers. One at or past `next` was sent before the leader moved back and is ignored. So is one at or past the place it last moved back to, until an ack covers something sent since or an election timeout passes without one, which is how entries lost a second time are noticed. That timeout now also runs when only the end of a compacted log is missing; with nothing more to send, the leader would otherwise wait for good
 - Regression: `SlowLinkTest.OneGapIsFilledOnce`, `SlowLinkTest.EachStepBackSendsOneBatch`, `SlowLinkTest.StepsBackThroughManyTermsOverALongLinkSendOneBatchEach`, `SlowLinkTest.NothingLostStaysLostOnAnIdleLeader`
+
+## B-031: clients that take their replies slowly keep others from any large one
+- Found by: review of B-026, then 112 clients that each took 4 KB a second
+- Symptom: with 256 MB of replies unread, any client owed more than 256 KB was closed at its next reply. Clients that take a little now and then are never silent for 15 seconds, so they could hold those 256 MB for as long as they liked, and a connected client that read everything got 1 of 30 results of 2.4 MB
+- Root cause: past the limit, the gateway closed whoever was served next, not whoever held the room
+- Fix: it closes the client that takes its replies slowest, by what has left the kernel for it since they were sent, until the rest is within the limit, and never the one being served
+- Regression: `GatewayLimits.AClientThatReadsGetsALargeResultWhileOthersHoldTheLimit`, `GatewayLimits.AClientOnASlowLinkOutlastsThoseThatTakeNothing`
