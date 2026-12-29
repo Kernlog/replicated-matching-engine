@@ -35,7 +35,8 @@
         platform_properties: {},
         // Without it NativeLink takes a missing tool for a broken worker and retries for minutes.
         entrypoint: "/usr/local/bin/run_action",
-        // The PATH tools/buck2 gives local actions; no action declares its own.
+        // The PATH tools/buck2 gives local actions, which no action declares, without the compiler's
+        // directory: only a sanitizer's report looks there.
         additional_environment: { PATH: { value: "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" } },
       },
     },

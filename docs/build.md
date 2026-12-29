@@ -38,8 +38,10 @@ libraries stay the system's.
 
 - `RME_CXX=clang++-18 tools/buck2 ...` builds with the distribution's clang instead
   (`clang-18 libclang-rt-18-dev lld-18 llvm-18`), for example when LLVM's cannot be fetched.
-- `tools/llvm_pin.py` prints the pins for another version, after checking that LLVM's release workflow
-  attests the archive.
+- To move to another release, download its `LLVM-VERSION-Linux-X64.tar.xz` and the `.jsonl` beside it
+  from LLVM's GitHub releases and run `tools/llvm_pin.py VERSION ARCHIVE`, which checks that LLVM built
+  the archive and prints four values. Put them into `tools/llvm.py`, and correct `PACKAGES` there if
+  the new tools load other libraries.
 - CMake builds and clang-tidy stay on clang 18, and CMake builds with gcc 13 too, so the code has to
   compile without warnings on all three.
 

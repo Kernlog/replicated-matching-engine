@@ -27,16 +27,24 @@ if $container; then
   echo "$sha  $other/nativelink.tar.gz" | sha256sum -c --quiet
   tar -xzf "$other/nativelink.tar.gz" -C "$other" nativelink
 
-  docker build -q -t rme-worker buck2/worker >/dev/null
-  tools=(/usr/bin/clang++-18 /usr/bin/llvm-ar-18)
-  diff <(tools/toolchain.sh "${tools[@]}") \
-    <(docker run --rm -v "$other/tree:/tree:ro" rme-worker /tree/tools/toolchain.sh "${tools[@]}") ||
+  packages=$(tools/llvm.py packages) compiler=()
+  if [ -n "${RME_CXX:-}" ]; then
+    packages+=" clang-18 libclang-rt-18-dev lld-18 llvm-18"
+  else
+    llvm=$(tools/llvm.py)
+    compiler=(-v "$llvm:$llvm:ro")
+  fi
+  docker build -q --build-arg PACKAGES="$packages" -t rme-worker buck2/worker >/dev/null
+  toolchain=$(tools/buck2 toolchain)
+  mapfile -t tools < <(sed -n 's|^[0-9a-f]\{64\}  ||p' <<< "$toolchain" | head -2)  # the compiler and llvm-ar
+  diff <(echo "$toolchain") \
+    <(docker run --rm "${compiler[@]}" -v "$other/tree:/tree:ro" rme-worker /tree/tools/toolchain.sh "${tools[@]}") ||
     { echo "the container (>) has another toolchain than this machine (<)"; exit 1; }
 
   # SYS_ADMIN lets the worker take the network away from each action, and TSan's runtime turns address
   # randomization off for itself, which docker's seccomp profile forbids.
   worker=$(docker run -d --cap-add SYS_ADMIN --security-opt seccomp=unconfined -e WORKER_SLOTS="$(nproc)" -p 127.0.0.1::50051 \
-    -v "$other/nativelink:/nativelink:ro" -v "$PWD/buck2/worker/server.json5:/server.json5:ro" \
+    "${compiler[@]}" -v "$other/nativelink:/nativelink:ro" -v "$PWD/buck2/worker/server.json5:/server.json5:ro" \
     rme-worker /nativelink /server.json5)
   address=grpc://$(docker port "$worker" 50051)
   printf '%s\n' '[buck2_re_client]' "engine_address = $address" "action_cache_address = $address" \
