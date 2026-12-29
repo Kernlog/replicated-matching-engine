@@ -86,6 +86,14 @@ one.
 | threads | TSan over the whole suite | `tsan` |
 | real IO | Docker chaos: kill, partition, latency, pause, disk wipe; WAL audit and Porcupine | `chaos/`, nightly |
 
+Each commit runs 900 seeds of its own, picked by its hash, so every push explores new ones and a
+rerun repeats them. Seeds 1 to 50 run twice, in separate processes, and must leave the same trace.
+When a seed fails, CI runs the 900 on the parent commit too and says whether the bug is new or was
+already there; the check fails either way.
+
+The simulator counts the seeds that reach each rare situation in `sim/situations.hpp`, such as a
+snapshot installed during an election. The nightly fails if one is never reached.
+
 ## Replaying a failing seed
 
 The simulator is a pure function of its seed, so any failure reproduces exactly:
@@ -94,14 +102,6 @@ The simulator is a pure function of its seed, so any failure reproduces exactly:
 tools/buck2 run //tools:sim -- --seeds 4242 --verbose   # one seed with its fault schedule and trace
 tools/sim_seeds.py pr                                    # what CI runs for this commit
 ```
-
-Each commit runs 900 seeds of its own, picked by its hash, so every push explores new ones and a
-rerun repeats them. Seeds 1 to 50 run twice, in separate processes, and must leave the same trace.
-When a seed fails, CI runs the 900 on the parent commit too and says whether the bug is new or was
-already there; the check fails either way.
-
-The simulator counts the seeds that reach each rare situation in `sim/situations.hpp`, such as a
-snapshot installed during an election. The nightly fails if one is never reached.
 
 A chaos run keeps its nemesis schedule, client history and every node's data directory:
 
