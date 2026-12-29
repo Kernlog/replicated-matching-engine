@@ -31,27 +31,30 @@ constexpr auto kLostAckTimeout = std::chrono::seconds(1);
 // A command as its ack names it: the session, or 0 for a registration, and the seq.
 using CommandKey = std::pair<std::uint64_t, std::uint64_t>;
 
-std::size_t event_bytes(const std::vector<engine::Event>& events) noexcept {
+std::size_t event_bytes(std::span<const engine::Event> events) noexcept {
   return events.size() * sizeof(engine::Event);
 }
 
+// True if nobody had the route before.
 template <typename Routes, typename Connection>
-void take_route(Routes& routes, std::set<std::uint64_t>& keys, std::uint64_t key,
+bool take_route(Routes& routes, std::set<std::uint64_t>& keys, std::uint64_t key,
                 const std::shared_ptr<Connection>& connection) {
-  auto& owner = routes[key];
-  if (owner.lock() != connection) {
-    owner = connection;
+  const auto [route, added] = routes.try_emplace(key);
+  if (route->second.lock() != connection) {
+    route->second = connection;
     keys.insert(key);
   }
+  return added;
 }
 
-template <typename Routes, typename Connection>
+template <typename Routes, typename Connection, typename Dropped>
 void drop_routes(Routes& routes, const std::set<std::uint64_t>& keys,
-                 const std::shared_ptr<Connection>& connection) {
+                 const std::shared_ptr<Connection>& connection, Dropped dropped) {
   for (const std::uint64_t key : keys) {
     if (const auto found = routes.find(key);
         found != routes.end() && found->second.lock() == connection) {
       routes.erase(found);
+      dropped(key);
     }
   }
 }
@@ -111,23 +114,24 @@ std::uint16_t Gateway::port() const {
 node::Node::OutcomeHandler Gateway::outcome_handler() {
   // The core never waits on the gateway: with the ring full (a stalled or stopped gateway) the
   // ack is dropped, and the client's resend of that seq gets the cached result back. The events
-  // count too, because a ring of large acks holds gigabytes.
-  return [this](std::uint64_t index, const engine::Outcome& outcome) {
+  // count too, because a ring of large acks holds gigabytes. Nothing is copied for an ack that will
+  // not be queued: one entry can ask for a thousand copies of a 2.6 MB result.
+  return [this](std::uint64_t index, const engine::LentOutcome& outcome) {
+    if (outcome.result != engine::SessionResult::kRegistered &&
+        live(outcome.client).load(std::memory_order_relaxed) == 0) {
+      return;
+    }
     const std::size_t bytes = event_bytes(outcome.events);
-    if (ring_bytes_.load(std::memory_order_relaxed) + bytes > kMaxUnsentBytes) {
+    if (ring_bytes_.load(std::memory_order_relaxed) + bytes > kMaxUnsentBytes || acks_.full()) {
       dropped_acks_.fetch_add(1, std::memory_order_relaxed);
       return;
     }
     ring_bytes_.fetch_add(bytes, std::memory_order_relaxed);
-    if (!acks_.try_push(Ack{.index = index,
-                            .client = outcome.client,
-                            .seq = outcome.seq,
-                            .result = outcome.result,
-                            .events = outcome.events})) {
-      ring_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
-      dropped_acks_.fetch_add(1, std::memory_order_relaxed);
-      return;
-    }
+    acks_.try_push(Ack{.index = index,
+                       .client = outcome.client,
+                       .seq = outcome.seq,
+                       .result = outcome.result,
+                       .events = {outcome.events.begin(), outcome.events.end()}});
     if (!drain_posted_.exchange(true, std::memory_order_acq_rel)) {
       asio::post(io_, [this] { drain(); });
     }
@@ -194,8 +198,10 @@ asio::awaitable<void> Gateway::serve(std::shared_ptr<Connection> connection) {
   }
   connection->closed = true;
   connection->wake.cancel();
-  drop_routes(registering_, connection->registering, connection);
-  drop_routes(sessions_, connection->sessions, connection);
+  drop_routes(registering_, connection->registering, connection, [](std::uint64_t) {});
+  drop_routes(sessions_, connection->sessions, connection, [this](std::uint64_t session) {
+    live(session).fetch_sub(1, std::memory_order_relaxed);
+  });
   count_routes();
 }
 
@@ -222,6 +228,13 @@ void Gateway::reply(Connection& connection, Encode encode) {
   encode(connection.queued);
   unsent_bytes_.fetch_add(connection.queued.size() - before, std::memory_order_relaxed);
   connection.wake.cancel();
+}
+
+// Before the session's command goes to the core, so the core finds it live once it has applied it.
+void Gateway::take_session(const std::shared_ptr<Connection>& connection, std::uint64_t session) {
+  if (take_route(sessions_, connection->sessions, session, connection)) {
+    live(session).fetch_add(1, std::memory_order_relaxed);
+  }
 }
 
 void Gateway::count_routes() noexcept {
@@ -259,7 +272,7 @@ void Gateway::on_submit(const std::shared_ptr<Connection>& connection,
   if (command->client == engine::kRegisterClient) {
     take_route(registering_, connection->registering, command->seq, connection);
   } else {
-    take_route(sessions_, connection->sessions, command->client, connection);
+    take_session(connection, command->client);
   }
   count_routes();
   connection->in_flight.emplace_back(command->client, command->seq);
@@ -277,7 +290,7 @@ void Gateway::drain() {
         registering_.erase(found);
         if (connection) {
           connection->registering.erase(ack->seq);
-          take_route(sessions_, connection->sessions, ack->client, connection);
+          take_session(connection, ack->client);
         }
         count_routes();
       }

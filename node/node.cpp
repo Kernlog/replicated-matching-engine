@@ -80,7 +80,6 @@ Node::Node(NodeConfig config, OutcomeHandler on_outcome)
       transport_.add_peer(member);
     }
   }
-  outcomes_.reserve(64);
   if (raft_.recovering()) {
     recovering_ = true;
     io::write_atomic(lost_marker(config_), {});
@@ -241,14 +240,13 @@ void Node::Machine::restore(const consensus::Snapshot& snapshot) const {
 }
 
 void Node::apply(const consensus::Entry& entry) {
-  outcomes_.clear();
   const std::uint64_t first_seq = replica_.sequenced() + 1;
-  replica_.apply(entry.index.value(), entry.data, outcomes_);
-  if (on_outcome_) {
-    for (const engine::Outcome& outcome : outcomes_) {
-      on_outcome_(entry.index.value(), outcome);
-    }
-  }
+  replica_.apply(entry.index.value(), entry.data,
+                 [this, &entry](const engine::LentOutcome& outcome) {
+                   if (on_outcome_) {
+                     on_outcome_(entry.index.value(), outcome);
+                   }
+                 });
   if (on_entry_) {
     on_entry_(entry, first_seq);
   }

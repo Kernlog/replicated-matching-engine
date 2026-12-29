@@ -44,7 +44,6 @@ Subscriber::Subscriber(std::uint16_t port, gateway::Endpoint recovery, engine::R
     throw std::system_error(error, std::generic_category(), "bind feed socket");
   }
   port_ = ntohs(address.sin_port);
-  outcomes_.reserve(64);
 }
 
 Subscriber::~Subscriber() {
@@ -101,8 +100,7 @@ void Subscriber::deliver(const Message& message) {
     assembling_.insert(assembling_.end(), message.record.begin(), message.record.end());
   }
   if (message.count == 0 || message.position + 1 == message.count) {
-    outcomes_.clear();
-    replica_.apply(message.index, assembling_, outcomes_);
+    replica_.apply(message.index, assembling_, [](const engine::LentOutcome&) {});
     assembling_.clear();
   }
 }

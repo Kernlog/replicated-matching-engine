@@ -27,7 +27,7 @@ struct Ack {
   std::uint64_t client = 0;
   std::uint64_t seq = 0;
   engine::SessionResult result = engine::SessionResult::kUnknownSession;
-  engine::Events events;
+  std::vector<engine::Event> events;
 
   friend bool operator==(const Ack&, const Ack&) = default;
 };

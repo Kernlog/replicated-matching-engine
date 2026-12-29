@@ -63,7 +63,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: the core thread spun forever inside the ack hand-off, so stopping the node never returned; the test harness had also already destroyed the gateway, and TSan reported the core writing into its freed queue
 - Root cause: the core pushed every outcome into the gateway's SPSC ring with a blocking push. Shutdown stops the gateway before the node, so after 8,192 queued acks nothing drained the ring
 - Fix: the core drops an ack the ring cannot take (the client's resend of that seq returns the cached result); the test cluster stops the gateway thread, then the node, and frees the gateway last
-- Regression: `Gateway.StoppedGatewayDropsAcksInsteadOfBlockingTheCore`
+- Regression: `StalledGateway.DropsAcksInsteadOfBlockingTheCore`
 
 ## B-010: the chaos audit aborted on any run fast enough to snapshot (checker bug)
 - Found by: 11 chaos nightlies on faster hosted runners
@@ -140,7 +140,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: the leader's memory grows by the size of every ack the client leaves unread, until the node is killed
 - Root cause: the gateway kept reading and submitting a connection's commands whatever its client had yet to take, and queued every ack without a limit. Stopping to read is not enough on its own: commands already in the pipeline still owe their acks, and resending one 64-byte command can owe megabytes again. The ring that carries acks from the core was bounded by their number, not their size, on every node
 - Fix: a connection is not read while more than 256 KB wait for its client or 16,384 of its commands are unanswered, and is closed past 16 MB. Acks that an earlier connection of a session is still owed are dropped rather than counted against the new one. The core drops an ack that would take the ring past 16 MB, as it does when the ring is full. A connection also gets one snapshot at a time, and is closed for a frame longer than any client sends
-- Regression: `GatewayBacklog.*`, `Gateway.LargeAcksCannotFillTheRing`, `Gateway.UnansweredCommandsDoNotKeepAClientFromItsRedirect`
+- Regression: `GatewayBacklog.*`, `StalledGateway.LargeAcksCannotFillTheRing`, `Gateway.UnansweredCommandsDoNotKeepAClientFromItsRedirect`
 
 - Regression: `RecoveryTest.LateAckFromAnEarlierRun*`, `RecoveryTest.TrafficMeantForAnEarlierRunCannotEndRecovery`, `RecoveryTest.TermsToldToAnEarlierRunCannotEndRecovery`, `RecoveryTest.VoteForAnEarlierRunDoesNotElectThisOne`; the four seeds in the sim suite. Since the simulator gained slow storage 76 and 175 no longer reach the bug; 96 and 251 still do for the commit, 160 and 229 for the recovery
 
@@ -148,5 +148,5 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Found by: a load client that swept 20,000 resting orders with one command and then resent it, while the gateway's ack backlog was being fixed
 - Symptom: all three nodes grew to 1 GB, and their core threads spent up to 3 seconds applying what was already committed, so leaders kept changing
 - Root cause: a session keeps the result of its last command, and every resend copied it. One 48-byte resend of a full book's sweep asks for 2.6 MB, an entry has room for 1,365 of them, and `Replica::apply` held an entry's results together before the node passed them on, copied again. Followers did the same for clients they do not have
-- Fix: a result is immutable and its copies share it, so a resend costs a pointer. New results stay small, because each fill uses up an order that some command had to rest first. Log, snapshots, hashes and acks are unchanged
-- Regression: `Node.HoldsOneResultAtATimeHoweverManyAnEntryAsksFor`, `ReplicaTest.AResultOutlivesTheCommandsThatFollowIt`
+- Fix: `Replica::apply` lends each outcome for one call, as a view of the events the session already holds. The gateway copies only an ack it will queue: some connection has the session, and the ring has room. Log, snapshots, hashes and acks are unchanged
+- Regression: `Node.HoldsOneResultAtATimeHoweverManyAnEntryAsksFor`, `ReplicaTest.AResultOutlivesTheCommandsThatFollowIt`, `StalledGateway.QueuesNothingForASessionWithoutAConnection`

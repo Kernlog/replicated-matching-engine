@@ -106,8 +106,7 @@ std::optional<Ack> decode_ack(std::span<const std::byte> body) {
           .seq = header.seq,
           .result = static_cast<engine::SessionResult>(header.result),
           .events = {}};
-  std::vector<engine::Event> events;
-  events.reserve(header.events);
+  ack.events.reserve(header.events);
   for (std::size_t i = 0; i < header.events; ++i) {
     engine::EventWords words{};
     std::memcpy(words.data(), &rest[i * sizeof words], sizeof words);
@@ -115,9 +114,8 @@ std::optional<Ack> decode_ack(std::span<const std::byte> body) {
     if (!event) {
       return std::nullopt;
     }
-    events.push_back(*event);
+    ack.events.push_back(*event);
   }
-  ack.events = std::move(events);
   return ack;
 }
 

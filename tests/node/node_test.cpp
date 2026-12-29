@@ -423,7 +423,7 @@ TEST(Node, HoldsOneResultAtATimeHoweverManyAnEntryAsksFor) {
   config.data_dir = dir.path();
   std::size_t resends = 0;
   std::set<const engine::Event*> held;
-  Node node(config, [&](std::uint64_t index, const engine::Outcome& outcome) {
+  Node node(config, [&](std::uint64_t index, const engine::LentOutcome& outcome) {
     if (index == log.size()) {
       EXPECT_EQ(outcome.result, engine::SessionResult::kDuplicate);
       EXPECT_EQ(outcome.events.size(), kOrders + 1);

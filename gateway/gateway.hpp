@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <asio/awaitable.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
@@ -77,8 +78,12 @@ class Gateway {
   void reply(Connection& connection, Encode encode);
   void on_snapshot_request(const std::shared_ptr<Connection>& connection);
   void on_submit(const std::shared_ptr<Connection>& connection, std::span<const std::byte> body);
+  void take_session(const std::shared_ptr<Connection>& connection, std::uint64_t session);
   void drain();
   void count_routes() noexcept;
+  [[nodiscard]] std::atomic<std::uint32_t>& live(std::uint64_t session) noexcept {
+    return live_[(session * 0x9E3779B97F4A7C15U) >> (64U - kLiveBits)];
+  }
 
   asio::io_context io_{1};
   asio::ip::tcp::acceptor acceptor_;
@@ -88,6 +93,10 @@ class Gateway {
   std::atomic<std::size_t> ring_bytes_{0};
   std::atomic<std::uint64_t> dropped_acks_{0};
   std::atomic<std::uint64_t> routes_{0};
+  // How many of sessions_' keys hash to each slot. The core reads it to skip acks that nobody waits
+  // for, as on every follower; two sessions sharing a slot cost only a wasted copy.
+  static constexpr unsigned kLiveBits = 12;
+  std::array<std::atomic<std::uint32_t>, std::size_t{1} << kLiveBits> live_{};
   std::atomic<std::uint64_t> unsent_bytes_{0};
   std::atomic<std::uint64_t> paused_{0};
   Routes registering_;
