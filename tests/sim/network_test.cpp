@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <ranges>
 #include <utility>
 #include <variant>
@@ -118,6 +119,23 @@ TEST(NetworkTest, DelaysAtTheConfiguredRateBySpike) {
   expect_rate(late, kRate);
 }
 
+TEST(NetworkTest, LateMessagesArriveLongAfterOthersPassedThem) {
+  NetworkConfig config;
+  config.late = kRate;
+  config.late_by = Time(900);
+  constexpr std::uint64_t kGap = 100;
+  const Traffic result = send_stream(config, kSends, kGap);
+  ASSERT_EQ(result.arrivals.size(), kSends);
+  std::uint64_t late = 0;
+  for (const Arrival& arrival : result.arrivals) {
+    EXPECT_LE(latency(arrival, kGap), 900U);
+    late += latency(arrival, kGap) > 10 ? 1U : 0U;
+  }
+  EXPECT_LE(late, result.stats.late);
+  EXPECT_GE(late * 100, result.stats.late * 98);
+  expect_rate(late, kRate);
+}
+
 TEST(NetworkTest, ReordersAtTheConfiguredRate) {
   NetworkConfig config;
   config.min_latency = Time(5);
@@ -136,6 +154,44 @@ TEST(NetworkTest, ReordersAtTheConfiguredRate) {
   EXPECT_LE(overtakers, result.stats.reordered);
   EXPECT_GE(overtakers * 10, result.stats.reordered * 9);
   expect_rate(overtakers, kRate);
+}
+
+TEST(NetworkTest, SnapshotTransfersTakeLongerAndLaterMessagesPassThem) {
+  NetworkConfig config;
+  config.snapshot_transfer = Time(500);
+  EventQueue queue;
+  Network network(queue, config, {NodeId(1), NodeId(2)}, 42);
+  const auto next_kind = [&](Time end) {
+    const auto event = queue.pop_until(end);
+    return event ? std::optional(std::get<Delivery>(*event).message.body.index()) : std::nullopt;
+  };
+  network.send(Message{NodeId(1), NodeId(2), Term(1), consensus::InstallSnapshot{}});
+  network.send(Message{NodeId(1), NodeId(2), Term(1), VoteRequest{}});
+  EXPECT_EQ(next_kind(Time(499)), std::optional<std::size_t>(0));
+  EXPECT_EQ(next_kind(Time(499)), std::nullopt);
+  EXPECT_EQ(next_kind(Time(510)), std::optional<std::size_t>(4));
+  network.heal();
+  network.send(Message{NodeId(1), NodeId(2), Term(1), consensus::InstallSnapshot{}});
+  EXPECT_EQ(next_kind(Time(520)), std::optional<std::size_t>(4));
+}
+
+TEST(NetworkTest, BlockingSnapshotHoldsUpLaterMessagesOnItsLinkOnly) {
+  NetworkConfig config;
+  config.snapshot_transfer = Time(500);
+  config.snapshots_block = true;
+  EventQueue queue;
+  Network network(queue, config, {NodeId(1), NodeId(2), NodeId(3)}, 42);
+  network.send(Message{NodeId(1), NodeId(2), Term(1), consensus::InstallSnapshot{}});
+  network.send(Message{NodeId(1), NodeId(2), Term(1), VoteRequest{}});
+  network.send(Message{NodeId(1), NodeId(3), Term(1), VoteRequest{}});
+  std::vector<std::pair<NodeId, std::size_t>> order;
+  while (const auto event = queue.pop_until(Time(1000))) {
+    const Message& message = std::get<Delivery>(*event).message;
+    order.emplace_back(message.to, message.body.index());
+  }
+  const std::vector<std::pair<NodeId, std::size_t>> expected{
+      {NodeId(3), 0}, {NodeId(2), 4}, {NodeId(2), 0}};
+  EXPECT_EQ(order, expected);
 }
 
 TEST(NetworkTest, PartitionsBlockForASampledDurationThenHeal) {

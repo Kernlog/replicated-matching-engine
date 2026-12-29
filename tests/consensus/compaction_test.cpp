@@ -72,6 +72,27 @@ TEST(CompactionTest, ClusterKeepsCommittingAfterEveryNodeCompacts) {
   }
 }
 
+// The new leader applied every entry as a follower, so it could compact at once, but it has yet
+// to learn what node 3 holds.
+TEST(CompactionTest, NewLeaderHasNotSentEntriesToAFollowerItNeverHeardFrom) {
+  Raft raft({.id = NodeId(1), .members = {NodeId(1), NodeId(2), NodeId(3)}, .pre_vote = false},
+            HardState{Term(1), std::nullopt}, entries(1, {1, 1, 1, 1}));
+  raft.step({NodeId(2), NodeId(1), Term(1),
+             AppendRequest{Index(4), Term(1), {}, Index(4), Incarnation(0)}});
+  raft.ready();
+  EXPECT_TRUE(raft.sent_to_all(raft.applied()));
+  while (raft.role() != Role::kCandidate) {
+    raft.tick();
+  }
+  raft.step({NodeId(2), NodeId(1), raft.term(), VoteResponse{true, false}});
+  ASSERT_EQ(raft.role(), Role::kLeader);
+  EXPECT_FALSE(raft.sent_to_all(raft.applied()));
+  raft.step({NodeId(2), NodeId(1), raft.term(), AppendResponse{true, Index(5), Index(0), Term(0)}});
+  EXPECT_FALSE(raft.sent_to_all(raft.applied()));
+  raft.step({NodeId(3), NodeId(1), raft.term(), AppendResponse{true, Index(5), Index(0), Term(0)}});
+  EXPECT_TRUE(raft.sent_to_all(raft.applied()));
+}
+
 TEST(CompactionTest, RestartFromSnapshotAndSuffixRejoins) {
   Cluster cluster(3);
   const std::uint32_t leader = elect(cluster);
