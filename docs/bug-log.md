@@ -141,3 +141,10 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Root cause: open took a missing file for a new node's and never compared the term with the log, although the hard state is always durable before any entry of its term
 - Fix: open refuses a hard state older than the newest term of any WAL record or of the snapshot, counting records that were replaced or compacted since. A vote in a term the log never reached, and a stale file of the right term with another vote, still go unnoticed
 - Regression: `DiskStorage.RefusesAHardStateOlderThanTheLog`, `DiskStorage.RefusesAHardStateOlderThanWhatTheLogDropped`, `DiskStorage.RefusesAHardStateOlderThanAnUnmarkedSnapshot`
+
+## B-023: a second process on a data directory can erase synced entries
+- Found by: review of B-021, whose fix writes the last segment over itself on open
+- Symptom: a second node or an audit opens a directory that a node is using. With the node at 1..5 when the other one reads the last segment, and at 1..9 when it writes that back, the log is 1..5 again
+- Root cause: nothing kept two processes out of one directory, although open repairs files in place and both append to the same segment
+- Fix: open takes an exclusive lock on the directory before reading it, holds it until the storage closes, and refuses if another process has it. The kernel releases it when the owner dies
+- Regression: `DiskStorage.RefusesADirectoryThatIsOpen`, `DiskStorage.AKilledOwnerLeavesItsDirectoryFree`, `AuditTest.ARunningNodesDirectoryIsLeftAlone`
