@@ -28,7 +28,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: `match` became `0 - 1`, and the leader tried to send a snapshot for an index below its log
 - Root cause: a rejection without a conflict hint (`conflict_index == 0`) went through the hint path and computed `hint - 1`
 - Fix: a rejection without a hint leaves progress alone; the next heartbeat probes again
-- Regression: `RecoveryTest.HintlessRejectionLeavesProgressAlone`; seed 29 in the sim suite, and seed 13965, which gets stuck when only the guard is removed from today's code
+- Regression: `RecoveryTest.HintlessRejectionLeavesProgressAlone`; seed 29 in the sim suite, and seed 25401, which gets stuck when only the guard is removed from today's code
 
 ## B-005: a recovered node helps elect a leader missing committed entries
 - Found by: 10,000 swarm seeds with wipes: 36 leader-completeness violations
