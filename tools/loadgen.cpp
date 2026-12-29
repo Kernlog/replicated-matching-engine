@@ -71,23 +71,24 @@ class Stream {
     session_ = ack.client;
   }
 
-  void send(Clock::time_point intended, bool record) {
+  // False once close() has ended the run, which also frees a write the cluster is not taking.
+  [[nodiscard]] bool send(Clock::time_point intended, bool record) {
     const std::uint64_t seq = ++sent_;
     intended_[seq].store(record ? ns(intended) : -1, std::memory_order_release);
     frame_.clear();
     rme::gateway::encode_submit(rme::codec::encode(rme::engine::ClientCommand{
                                     .client = session_, .seq = seq, .command = stream_.next()}),
                                 frame_);
-    asio::write(socket_, asio::buffer(frame_));
+    asio::error_code error;
+    asio::write(socket_, asio::buffer(frame_), error);
+    return !error;
   }
 
-  void read_until(std::uint64_t count, Clock::time_point deadline) {
-    while (acked_ < count && Clock::now() < deadline) {
-      const std::optional<rme::gateway::Ack> ack = next_ack();
-      if (!ack) {
-        return;
-      }
-      ++acked_;
+  // Reads for as long as the sender may still write: a client that stops reading its acks fills
+  // both ends of the connection, and then its own writes never return.
+  void read_until_closed() {
+    while (const std::optional<rme::gateway::Ack> ack = next_ack()) {
+      acked_.fetch_add(1, std::memory_order_release);
       applied_ += ack->result == rme::engine::SessionResult::kApplied ? 1U : 0U;
       const std::int64_t intended = intended_[ack->seq].load(std::memory_order_acquire);
       if (intended >= 0) {
@@ -96,7 +97,9 @@ class Stream {
     }
   }
 
-  [[nodiscard]] std::uint64_t acked() const noexcept { return acked_; }
+  [[nodiscard]] std::uint64_t acked() const noexcept {
+    return acked_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] std::uint64_t applied() const noexcept { return applied_; }
   [[nodiscard]] hdr_histogram* histogram() const noexcept { return histogram_.get(); }
   void close() {
@@ -128,7 +131,7 @@ class Stream {
   std::vector<std::byte> frame_;
   std::uint64_t session_ = 0;
   std::uint64_t sent_ = 0;
-  std::uint64_t acked_ = 0;
+  std::atomic<std::uint64_t> acked_{0};
   std::uint64_t applied_ = 0;
 };
 
@@ -197,33 +200,45 @@ int run(const std::vector<rme::gateway::Endpoint>& endpoints, double rate, doubl
   const auto start = Clock::now() + std::chrono::milliseconds(100);
   const auto measured_from =
       start + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(warmup));
-  std::vector<std::uint64_t> sent(connections, 0);
+  const auto deadline =
+      start + std::chrono::duration_cast<Clock::duration>(interval * static_cast<double>(total)) +
+      std::chrono::seconds(5);
+  std::uint64_t sent = 0;
+  std::atomic<bool> done{false};
   {
     std::vector<std::jthread> readers;
-    for (std::uint32_t i = 0; i < connections; ++i) {
-      readers.emplace_back([&, i] {
-        const auto deadline =
-            start +
-            std::chrono::duration_cast<Clock::duration>(interval * static_cast<double>(total)) +
-            std::chrono::seconds(5);
-        streams[i]->read_until(per_stream, deadline);
-      });
+    readers.reserve(connections);
+    for (const auto& stream : streams) {
+      readers.emplace_back([&stream] { stream->read_until_closed(); });
     }
-    for (std::uint64_t k = 0; k < total; ++k) {
-      const auto intended =
-          start + std::chrono::duration_cast<Clock::duration>(interval * static_cast<double>(k));
-      while (Clock::now() < intended) {
-      }
-      streams[k % connections]->send(intended, intended >= measured_from);
-      ++sent[k % connections];
-    }
-    const auto deadline = Clock::now() + std::chrono::seconds(5);
-    for (std::uint32_t i = 0; i < connections; ++i) {
-      while (streams[i]->acked() < sent[i] && Clock::now() < deadline) {
+    const std::jthread closer([&] {
+      while (!done.load(std::memory_order_acquire) && Clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
       }
-      streams[i]->close();
+      for (const auto& stream : streams) {
+        stream->close();
+      }
+    });
+    for (; sent < total; ++sent) {
+      const auto intended =
+          start + std::chrono::duration_cast<Clock::duration>(interval * static_cast<double>(sent));
+      while (Clock::now() < intended) {
+      }
+      if (!streams[sent % connections]->send(intended, intended >= measured_from)) {
+        break;
+      }
     }
+    const auto acked = [&] {
+      std::uint64_t count = 0;
+      for (const auto& stream : streams) {
+        count += stream->acked();
+      }
+      return count;
+    };
+    while (acked() < sent && Clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    done.store(true, std::memory_order_release);
   }
   Histogram merged = make_histogram();
   std::uint64_t acked = 0;
@@ -238,7 +253,7 @@ int run(const std::vector<rme::gateway::Endpoint>& endpoints, double rate, doubl
   };
   // Under overload the leader refuses proposals; every later seq of that session is then out of
   // order, so only applied commands count.
-  std::cout << std::fixed << std::setprecision(1) << "rate=" << rate << " sent=" << total
+  std::cout << std::fixed << std::setprecision(1) << "rate=" << rate << " sent=" << sent
             << " acked=" << acked << " applied=" << applied << " p50_us=" << us(50)
             << " p99_us=" << us(99) << " p99.9_us=" << us(99.9) << " p99.99_us=" << us(99.99)
             << " max_us=" << static_cast<double>(hdr_max(merged.get())) / 1000.0 << '\n';
