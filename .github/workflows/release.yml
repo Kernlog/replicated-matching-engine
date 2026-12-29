@@ -43,6 +43,7 @@ jobs:
   identical:
     needs: build
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     outputs:
       sums: ${{ steps.sums.outputs.sha256 }}
     steps:
@@ -163,6 +164,7 @@ jobs:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [identical, test, replay, chaos]
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       id-token: write
       attestations: write
