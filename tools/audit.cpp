@@ -384,9 +384,11 @@ Holds in_snapshot(const Node& node, const Ack& ack) {
   const bool covered = ack.index <= node.base();
   const auto found = node.sessions.find(ack.key.first);
   if (found == node.sessions.end()) {
-    const bool may_have_expired =
-        covered && node.base() - ack.index > rme::engine::ReplicaConfig{}.session_ttl_entries;
-    return covered && !may_have_expired ? Holds::kContradicts : Holds::kNo;
+    constexpr rme::engine::ReplicaConfig kLimits;
+    const bool may_be_forgotten =
+        covered && (node.base() - ack.index > kLimits.session_ttl_entries ||
+                    node.sessions.size() >= kLimits.max_sessions);
+    return covered && !may_be_forgotten ? Holds::kContradicts : Holds::kNo;
   }
   const SessionState& session = found->second;
   if (session.last_seq == ack.key.second) {
