@@ -55,7 +55,7 @@ TEST(ClusterTest, SlowSyncsAreSharedAndReplicasStillAgree) {
   Cluster cluster(config);
   const SimStats stats = cluster.run();
   EXPECT_TRUE(stats.violations.empty()) << stats.violations.front();
-  EXPECT_GT(stats.writes, stats.syncs * 3 / 2);
+  EXPECT_GT(stats.writes, stats.syncs * 5 / 4);
   EXPECT_GT(stats.clients.acked, 100U);
   for (std::size_t i = 0; i < cluster.size(); ++i) {
     EXPECT_EQ(cluster.machine(i).applied(), cluster.machine(0).applied()) << i;

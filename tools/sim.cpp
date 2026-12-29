@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <span>
@@ -53,12 +55,18 @@ int main(int argc, char** argv) {
     return 2;
   }
   std::uint64_t failed = 0;
+  rme::sim::SituationCounts reached{};
   for (std::uint64_t seed = first; seed <= last; ++seed) {
     const rme::sim::SimConfig config = rme::sim::swarm(seed);
     const rme::sim::SimStats stats = rme::sim::Cluster(config).run();
     report(seed, config, stats, verbose);
+    std::ranges::transform(reached, stats.reached, reached.begin(),
+                           [](auto seeds, auto times) { return seeds + (times == 0 ? 0U : 1U); });
     failed += stats.violations.empty() ? 0U : 1U;
   }
   std::cout << "seeds=" << (last - first + 1) << " failed=" << failed << '\n';
+  for (std::size_t i = 0; i < reached.size(); ++i) {
+    std::cout << "reached=" << rme::sim::kSituations.at(i) << " seeds=" << reached.at(i) << '\n';
+  }
   return failed == 0 ? 0 : 1;
 }

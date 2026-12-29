@@ -17,6 +17,7 @@
 #include "sim/engine_machine.hpp"
 #include "sim/event_queue.hpp"
 #include "sim/network.hpp"
+#include "sim/situations.hpp"
 #include "sim/storage.hpp"
 
 namespace rme::sim {
@@ -72,8 +73,7 @@ struct SimConfig {
   Time duration = Time(100'000);
   // After duration every fault stops, slow storage included, and down nodes restart. Within this
   // window a majority must then apply an entry past anything that existed before the heal, and no
-  // node may be stuck short of it or, when snapshots keep the log short, in recovery from a lost
-  // disk.
+  // node may be stuck short of it or in recovery from a lost disk.
   Time heal_window = Time(20'000);
   NetworkConfig network;
   FaultConfig faults;
@@ -96,6 +96,7 @@ struct SimStats {
   ClientStats clients;
   Time recovered_after = Time(0);
   NetworkStats network;
+  SituationCounts reached{};
   std::vector<std::string> violations;
 };
 
@@ -121,6 +122,7 @@ class Cluster {
     Network* network = nullptr;
     const Disk* disk = nullptr;
     Checker* checker = nullptr;
+    const consensus::Raft* raft = nullptr;
     void send(consensus::Message&& message) const;
   };
 
@@ -151,12 +153,16 @@ class Cluster {
   void heal();
   [[nodiscard]] bool caught_up() const;
   [[nodiscard]] bool recovered() const;
-  [[nodiscard]] bool overdue_recovery(const consensus::Raft& node) const;
+  [[nodiscard]] bool in_recovery(std::size_t i) const;
   void check_liveness();
   bool step_until(Time end, bool stop_on_recovery);
   void crash(std::size_t i, Crash mode);
   void restart(std::size_t i);
   [[nodiscard]] bool roll(std::uint32_t one_in);
+  void note(Situation situation) noexcept;
+  void step(std::size_t i, const consensus::Message& message);
+  void note_crash(std::size_t i);
+  void note_leader(std::size_t i);
 
   SimConfig config_;
   Rng rng_;

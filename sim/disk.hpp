@@ -15,8 +15,8 @@ namespace rme::sim {
 enum class Crash : std::uint8_t { kClean, kTornTail };
 
 // Writes land in a volatile image; sync makes the whole image durable. A clean crash keeps only
-// what was synced. A torn crash also keeps a seeded strict prefix of the unsynced writes, taken in
-// the order storage issues them: the saved state, the snapshot, then the appended entries.
+// what was synced. A torn crash also keeps a seeded prefix of the unsynced writes, maybe all, taken
+// in the order storage issues them: the saved state, the snapshot, then the appended entries.
 class Disk {
  public:
   explicit Disk(std::uint64_t seed) : rng_(seed) {}

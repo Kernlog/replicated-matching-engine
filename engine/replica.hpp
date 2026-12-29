@@ -42,8 +42,6 @@ class LentOutcome {
   LentOutcome(std::uint64_t from, std::uint64_t number, SessionResult how,
               std::span<const Event> what) noexcept
       : client(from), seq(number), result(how), events(what) {}
-  LentOutcome(const Outcome& outcome) noexcept  // NOLINT(google-explicit-constructor)
-      : LentOutcome(outcome.client, outcome.seq, outcome.result, outcome.events) {}
   LentOutcome(const LentOutcome&) = delete;
   LentOutcome& operator=(const LentOutcome&) = delete;
   LentOutcome(LentOutcome&&) = delete;

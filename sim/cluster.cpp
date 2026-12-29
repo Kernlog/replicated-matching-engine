@@ -26,7 +26,7 @@ std::vector<consensus::NodeId> member_ids(std::uint32_t count) {
 }  // namespace
 
 void Cluster::Wire::send(consensus::Message&& message) const {
-  checker->on_send(message, *disk);
+  checker->on_send(message, *raft, *disk);
   network->send(std::move(message));
 }
 
@@ -166,14 +166,17 @@ bool Cluster::caught_up() const {
 
 // Every node has caught up and votes again.
 bool Cluster::recovered() const {
-  return caught_up() && !std::ranges::any_of(nodes_, [&](const consensus::Raft& node) {
-           return overdue_recovery(node);
-         });
+  for (std::size_t i = 0; i < nodes_.size(); ++i) {
+    if (in_recovery(i)) {
+      return false;
+    }
+  }
+  return caught_up();
 }
 
-// Without snapshots a wiped node replays the whole log first, which can outlast the window.
-bool Cluster::overdue_recovery(const consensus::Raft& node) const {
-  return config_.workload.snapshot_every != 0 && node.recovering();
+// Raft has not left recovery, or a restart would still find the node marked as recovering.
+bool Cluster::in_recovery(std::size_t i) const {
+  return nodes_[i].recovering() || lost_[i];
 }
 
 // A majority must have recovered when the window ends. Any other node may still be replaying a long
@@ -183,7 +186,7 @@ void Cluster::check_liveness() {
   std::size_t past = 0;
   for (std::size_t i = 0; i < machines_.size(); ++i) {
     const bool idle = progressed_at_[i] + kStuckAfter <= queue_.now();
-    if (idle && overdue_recovery(nodes_[i])) {
+    if (idle && in_recovery(i)) {
       stats_.violations.push_back("liveness: node " + std::to_string(i + 1) +
                                   " is still recovering");
     }
@@ -245,7 +248,7 @@ void Cluster::on_delivery(const consensus::Message& message) {
   trace_.add(message.body.index());
   const std::size_t i = message.to.value() - 1;
   if (up_[i]) {
-    nodes_[i].step(message);
+    step(i, message);
     if (roll(config_.storage.batch_one_in)) {
       observe(i);
     } else {
@@ -282,6 +285,9 @@ bool Cluster::can_wipe() const {
 
 void Cluster::wipe(std::size_t i) {
   ++stats_.wipes;
+  if (nodes_[i].role() == consensus::Role::kLeader) {
+    note(Situation::kLeaderWiped);
+  }
   checker_.on_wipe(nodes_[i].id());
   lost_disks_[i] = std::exchange(storages_[i].disk(), Disk(rng_.next()));
   lost_[i] = true;
@@ -297,7 +303,7 @@ void Cluster::process(std::size_t i) {
   }
   observe(i);
   const std::uint64_t before = machines_[i].applied().value();
-  Wire wire{&network_, &storage.disk(), &checker_};
+  Wire wire{&network_, &storage.disk(), &checker_, &raft};
   Applier applier{&machines_[i], &storage.disk(), &checker_,
                   &clients_,     raft.id(),       raft.role() == consensus::Role::kLeader};
   if (raft.has_ready()) {
@@ -314,6 +320,9 @@ void Cluster::process(std::size_t i) {
   observe(i);
   if (lost_[i] && queues_[i].recovery_durable(raft, storage)) {
     lost_[i] = false;
+    if (network_.partitioned()) {
+      note(Situation::kRecoveredDuringPartition);
+    }
     checker_.on_unmarked(raft.id(), storage.disk());
   }
   if (queues_[i].compact(raft, storage, machines_[i].applied(),
@@ -326,7 +335,7 @@ void Cluster::process(std::size_t i) {
 }
 
 bool Cluster::sync(std::size_t i) {
-  if (!storages_[i].start_sync()) {
+  if (!storages_[i].start_sync(rng_)) {
     return true;
   }
   ++stats_.syncs;
@@ -367,6 +376,7 @@ void Cluster::observe(std::size_t i) {
   if (raft.role() == consensus::Role::kLeader) {
     if (roles_[i] != consensus::Role::kLeader) {
       checker_.on_leader(raft.id(), raft.term(), raft.log());
+      note_leader(i);
     }
     checker_.on_leader_commit(raft.term(), raft.commit(), raft.log());
     if (raft.commit() > commits_[i] && roles_[i] == consensus::Role::kLeader) {
@@ -394,6 +404,7 @@ void Cluster::check_logs() {
 }
 
 void Cluster::crash(std::size_t i, Crash mode) {
+  note_crash(i);
   ++stats_.crashes;
   up_[i] = false;
   ++runs_[i];
@@ -424,6 +435,66 @@ void Cluster::restart(std::size_t i) {
 
 bool Cluster::roll(std::uint32_t one_in) {
   return one_in != 0 && rng_.chance(1, one_in);
+}
+
+void Cluster::note(Situation situation) noexcept {
+  ++stats_.reached.at(static_cast<std::size_t>(situation));
+}
+
+void Cluster::step(std::size_t i, const consensus::Message& message) {
+  consensus::Raft& node = nodes_[i];
+  const consensus::Index snapshot = node.log().snapshot_index();
+  const auto* append = std::get_if<consensus::AppendRequest>(&message.body);
+  const bool conflicts =
+      append != nullptr && std::ranges::any_of(append->entries, [&](const consensus::Entry& entry) {
+        return entry.index > snapshot && entry.index <= node.log().last_index() &&
+               !node.log().matches(entry.index, entry.term);
+      });
+  node.step(message);
+  if (conflicts && node.log().matches(append->entries.back().index, append->entries.back().term)) {
+    note(Situation::kConflictingEntriesReplaced);
+  }
+  if (node.log().snapshot_index() == snapshot) {
+    return;
+  }
+  if (node.recovering()) {
+    note(Situation::kSnapshotInstalledWhileRecovering);
+  }
+  for (std::size_t j = 0; j < nodes_.size(); ++j) {
+    const consensus::Role role = nodes_[j].role();
+    if (up_[j] && (role == consensus::Role::kCandidate || role == consensus::Role::kPreCandidate)) {
+      note(Situation::kSnapshotInstalledDuringElection);
+      return;
+    }
+  }
+}
+
+void Cluster::note_crash(std::size_t i) {
+  const consensus::Raft& raft = nodes_[i];
+  if (raft.role() == consensus::Role::kLeader && raft.log().last_index() > raft.commit()) {
+    note(Situation::kLeaderCrashedWithUncommittedEntries);
+  }
+  if (raft.recovering()) {
+    note(Situation::kCrashWhileRecovering);
+  }
+  if (storages_[i].saving_snapshot()) {
+    note(Situation::kCrashWhileSavingSnapshot);
+  }
+  const auto down = 1 + std::ranges::count(up_, false);
+  if (static_cast<std::size_t>(down) * 2 > nodes_.size()) {
+    note(Situation::kMajorityDown);
+  }
+}
+
+void Cluster::note_leader(std::size_t i) {
+  for (std::size_t j = 0; j < nodes_.size(); ++j) {
+    if (j != i && up_[j] && nodes_[j].role() == consensus::Role::kLeader) {
+      note(Situation::kTwoLeadersAtOnce);
+    }
+    if (j != i && lost_[j]) {
+      note(Situation::kLeaderElectedWhileANodeRecovers);
+    }
+  }
 }
 
 }  // namespace rme::sim

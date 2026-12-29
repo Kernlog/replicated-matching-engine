@@ -60,6 +60,9 @@ class Build:
     def work(self):
         return sum(a["seconds"] for a in self.ran())
 
+    def avoided(self):
+        return sum(a["seconds"] for a in self.actions if a["cached"])
+
     def critical_path(self):
         """The costliest chain of dependent actions, by time spent running and not queueing.
 
@@ -115,10 +118,15 @@ def change(base, head):
     return f"{percent:+.0f}% " + ("faster" if percent < 0 else "**slower**")
 
 
+def work_avoided(build):
+    total = build.avoided() + build.work()
+    return f"{build.avoided() / total:.0%} ({build.avoided():.0f} of {total:.0f} s)" if total else "-"
+
+
 def overview(head, base):
     versus = "Base | Head | Change" if base else "Head"
-    yield f"| Build | {versus} | Actions run | From cache |"
-    yield "|---|" + "---|" * (3 if base else 1) + "---|---|"
+    yield f"| Build | {versus} | Actions run | From cache | Work avoided |"
+    yield "|---|" + "---|" * (3 if base else 1) + "---|---|---|"
     for name, title in BUILDS.items():
         if name not in head:
             continue
@@ -128,7 +136,7 @@ def overview(head, base):
             old = base[name].wall if name in base else None
             cells = [f"{old:.1f} s" if old is not None else "-", *cells, change(old, build.wall)]
         yield (f"| {title} | " + " | ".join(cells)
-               + f" | {len(build.ran())} | {len(build.actions) - len(build.ran())} |")
+               + f" | {len(build.ran())} | {len(build.actions) - len(build.ran())} | {work_avoided(build)} |")
 
 
 def critical_path(chain):
@@ -179,6 +187,10 @@ def report(head, base):
     yield "### Build time" + (" (base against head)" if base else "")
     yield ""
     yield from overview(head, base)
+    yield ""
+    yield ("Work avoided counts seconds instead of actions: what the cached actions cost whoever ran them"
+           " first, out of that plus what ran here. When it is well below the share of actions from the"
+           " cache, the few misses were the expensive ones.")
     yield ""
     yield (f"The clean build did {cold.work():.0f} s of work in {cold.wall:.0f} s. Its longest chain"
            f" of dependent actions took {longest:.0f} s: more cores or machines cannot get the build"

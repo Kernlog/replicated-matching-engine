@@ -12,6 +12,8 @@ tools/buck2 tidy                                          # clang-tidy on every 
 
 `release` is optimized without link-time optimization, which keeps a small edit to about a second
 instead of most of a minute. `lto` adds it, for binaries that ship or are benchmarked; CI tests both.
+The image and every [release](release.md) are `lto`, built without the cache on the toolchain the
+`Dockerfile` pins.
 
 `tools/buck2` downloads a pinned Buck2 and, on Linux, a pinned clang, both checked by hash. There it
 also needs zstd and the packages `tools/llvm.py packages` prints, for Ubuntu 24.04, and clang-tidy-18

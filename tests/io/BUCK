@@ -21,6 +21,7 @@ rme_cxx_tests(
     deps = [
         ":crash_points",
         ":temp_dir",
+        "//codec:crc32c",
         "//io:io",
         "//tests/consensus:cluster",
         "//third_party:asio",
