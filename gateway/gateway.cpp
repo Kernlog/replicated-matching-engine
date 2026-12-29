@@ -284,10 +284,9 @@ void Gateway::drain() {
       connection = found->second.lock();
     }
     if (connection && !connection->closed) {
-      // An ack that answers nothing in flight is either such a one or the earlier connection's. All
-      // of them go out, up to half the limit: two windows of results come to 7 MB, since each fill
-      // uses up an order, and the other half keeps acks of the earlier connection from closing this
-      // one.
+      // Acks that answer nothing in flight are such ones or the earlier connection's. They go out
+      // up to half the limit. Two full windows come to 7 MB, since each fill uses up an order, so
+      // none is lost to a client that reads; and the earlier connection's cannot close this one.
       const bool registered = ack->result == engine::SessionResult::kRegistered;
       if (!connection->answered({registered ? engine::kRegisterClient : ack->client, ack->seq}) &&
           connection->unsent() > kMaxUnsentBytes / 2) {
