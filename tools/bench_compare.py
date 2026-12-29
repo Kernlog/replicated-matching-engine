@@ -34,12 +34,11 @@ def metrics(directory):
                 values["time_ns"] = b["real_time"] * TO_NS[b["time_unit"]]
             for metric, value in values.items():
                 samples.setdefault((name, metric), []).append(value)
-    out = {key: statistics.median(vals) for key, vals in samples.items()}
     sizes = pathlib.Path(directory) / "sizes.json"
     if sizes.exists():
         for name, value in json.loads(sizes.read_text()).items():
-            out[("binary size", name)] = value
-    return out
+            samples[("binary size", name)] = [value]
+    return samples
 
 
 def higher_is_better(metric):
@@ -64,11 +63,14 @@ def label(metric):
     return {"items_per_second": "throughput", "bytes_per_second": "throughput"}.get(metric, metric)
 
 
-def change_cell(metric, base, head):
+def change_cell(metric, bases, heads):
+    base, head = statistics.median(bases), statistics.median(heads)
     if base == 0:
         return "+0.0%" if head == 0 else "new nonzero"
     change = (head - base) / base * 100
-    if abs(change) < NOISE:
+    # The same code run twice often moves 5%, but rarely past every run of the other side.
+    overlap = min(bases) <= max(heads) and min(heads) <= max(bases)
+    if abs(change) < NOISE or overlap:
         return f"{change:+.1f}%"
     better = change > 0 if higher_is_better(metric) else change < 0
     word = ("faster" if better else "**slower**") if metric.endswith(("_second", "_ns")) else (
@@ -86,18 +88,19 @@ def main():
         "| Benchmark | Metric | Base | Head | Change |",
         "|---|---|---|---|---|",
     ]
+
+    def median(metric, values):
+        return fmt(metric, statistics.median(values)) if values else "-"
+
     for name, metric in sorted(base.keys() | head.keys()):
         b, h = base.get((name, metric)), head.get((name, metric))
-        if b is not None and h is not None:
-            cells = [fmt(metric, b), fmt(metric, h), change_cell(metric, b, h)]
-        else:
-            cells = [fmt(metric, b) if b is not None else "-",
-                     fmt(metric, h) if h is not None else "-", "new" if h is not None else "removed"]
+        change = change_cell(metric, b, h) if b and h else "new" if h else "removed"
+        cells = [median(metric, b), median(metric, h), change]
         lines.append(f"| `{name}` | {label(metric)} | " + " | ".join(cells) + " |")
     lines += [
         "",
         f"Medians of alternated base/head runs on pinned cores of a shared GitHub runner;"
-        f" changes within ±{NOISE:.0f}% are noise. Latency includes one `steady_clock` read per"
+        f" a change is named only past {NOISE:.0f}% and when no base run overlaps a head run. Latency includes one `steady_clock` read per"
         f" command. Raw JSON is attached to the run as the `bench-results` artifact.",
     ]
     print("\n".join(lines))
