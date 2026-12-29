@@ -53,6 +53,15 @@ toolchain=$(tools/toolchain.sh "$cxx" "$ar")
 id=$(sha256 <<< "$toolchain${RME_SALT:-}" | cut -c1-16)
 args=(-c "rme.cxx=$cxx" -c "rme.ar=$ar" -c "rme.toolchain_id=$id")
 
+# Actions get no network, so none can fetch something its key does not name.
+if [ "$(uname -s)" = Linux ]; then
+  if unshare --user --net true 2>/dev/null; then
+    args+=(-c rme.network=none)
+  else
+    echo "tools/buck2: no user namespaces here, so build actions keep the network" >&2
+  fi
+fi
+
 # Buck2 waits indefinitely for a cache that does not answer, so it is offered only one that speaks
 # HTTP/2 within a second.
 address=$({ cat .buckconfig; [ ! -f .buckconfig.local ] || cat .buckconfig.local; } |

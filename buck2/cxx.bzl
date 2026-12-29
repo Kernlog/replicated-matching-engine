@@ -94,6 +94,11 @@ def _gtest_impl(ctx: AnalysisContext) -> list[Provider]:
         ExternalRunnerTestInfo(
             type = "gtest",
             command = command,
+            default_executor = None if ctx.attrs.deterministic else CommandExecutorConfig(
+                local_enabled = True,
+                network_access = "all",
+                remote_enabled = False,
+            ),
             labels = ctx.attrs.labels,
             run_from_project_root = True,
             supports_test_execution_caching = False,
