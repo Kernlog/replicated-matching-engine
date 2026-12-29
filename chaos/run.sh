@@ -9,6 +9,7 @@ seed=${SEED:-1}
 out=${OUT:-chaos/runs/$faults-$seed}
 client=${CLIENT:-build/release/tools/chaos_client}
 mkdir -p "$out"
+docker build -q -t rme-chaos-tools:local chaos >/dev/null
 docker compose down -v --remove-orphans >/dev/null 2>&1 || true
 docker compose up -d --wait >/dev/null
 "$client" --member 127.0.0.1:7001 --member 127.0.0.1:7002 --member 127.0.0.1:7003 \
