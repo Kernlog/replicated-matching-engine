@@ -1,0 +1,181 @@
+name: release
+
+# Makes and signs a release of a v* tag; by hand, a dry run of any commit. It publishes nothing:
+# docs/release.md says what to do with the artifact it leaves.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  # Twice on separate machines, from nothing: no cache is configured here and none is restored.
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        builder: [first, second]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - if: github.ref_type == 'tag'
+        name: the tag is on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - run: tools/release.sh "$RUNNER_TEMP/release"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ matrix.builder }}
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+
+  identical:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-*
+      - run: |
+          diff -r build-first build-second
+          cat build-first/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      # The one copy every later job tests and signs.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate
+          path: build-first
+          if-no-files-found: error
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build -q --target toolchain -t toolchain .
+      - name: every test, in the mode and on the toolchain that ship
+        run: |
+          # The storage tests write WAL segments to /dev/shm, which docker keeps to 64 MB.
+          docker run --rm --shm-size 4g -v "$PWD:/src" -w /src -e RME_CACHE=off toolchain bash -ec '
+            test="tools/buck2 test --target-platforms //buck2:lto //tests/..."
+            $test --include deterministic
+            $test -j 1 --include real_io'
+
+  replay:
+    needs: identical
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/candidate
+      - name: the shipped binary starts, drains and answers
+        run: |
+          tests/node/sigterm_test.sh "$CANDIDATE/rme_node"
+          tests/node/cli_test.sh "$CANDIDATE/rme_node"
+      # Another compiler, no link-time optimization and no Buck2, so a shared mistake is unlikely.
+      - name: 10M commands give the book a gcc build gives
+        run: |
+          mkdir reference replayed
+          for tool in gen_log replay; do
+            g++-13 -std=c++20 -O2 -DNDEBUG -march=x86-64-v3 -I. -o "reference/$tool" \
+              "tools/$tool.cpp" engine/*.cpp log/*.cpp core/*.cpp
+          done
+          reference/gen_log 1 10000000 reference/log
+          reference/replay reference/log | tee reference/result
+          "$CANDIDATE/test-tools/gen_log" 1 10000000 replayed/log
+          docker run --rm -v "$CANDIDATE/test-tools:/tools:ro" -v "$PWD/replayed:/replayed:ro" \
+            --entrypoint /tools/replay "$RME_IMAGE" /replayed/log | tee replayed/result
+          grep -q book_hash reference/result
+          diff -r reference/result replayed/result
+          cmp reference/log replayed/log
+
+  chaos:
+    needs: identical
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        faults: [kill, partition, wipe, "kill,partition,latency,pause,wipe"]
+    env:
+      FAULTS: ${{ matrix.faults }}
+      SECONDS_PER_RUN: 40
+      # The audit needs whole logs, and nodes compact theirs after 100,000 entries: two clients
+      # reach that on a hosted runner.
+      WORKERS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.22"
+          cache: false
+      - uses: ./.github/actions/candidate
+      - run: |
+          export CLIENT="$CANDIDATE/test-tools/chaos_client" AUDIT="$CANDIDATE/test-tools/audit"
+          for seed in 1 2 3; do
+            SEED=$seed OUT="chaos/runs/$seed" chaos/run.sh
+            chaos/check.sh "chaos/runs/$seed"
+          done
+      - name: what ran is what ships
+        run: |
+          for node in node1 node2 node3; do
+            docker compose cp "$node:/usr/local/bin/rme_node" "ran-$node"
+            cmp "ran-$node" "$CANDIDATE/rme_node"
+          done
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chaos-${{ strategy.job-index }}
+          path: chaos/runs
+
+  # Only this job can sign, and it runs none of the project's code.
+  attest:
+    needs: [test, replay, chaos]
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate
+          path: release
+      - name: name everything that ships by its hash
+        run: |
+          rm -r release/test-tools
+          cd release
+          sha256sum -c SHA256SUMS
+          # A registry knows an image by its manifest, not by the file it came in.
+          manifest=$(tar -xOf rme_node.image.tar index.json | jq -er '.manifests[0].digest')
+          { cat SHA256SUMS; echo "${manifest#sha256:}  rme-node"; } > "$RUNNER_TEMP/subjects"
+      - id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/subjects
+      - id: sbom
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/subjects
+          sbom-path: release/rme_node.cdx.json
+      - run: |
+          cp "${{ steps.provenance.outputs.bundle-path }}" release/provenance.sigstore.json
+          cp "${{ steps.sbom.outputs.bundle-path }}" release/sbom.sigstore.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release
+          if-no-files-found: error
+      # PUBLISHING IS THE OWNER'S STEP and is not automated. docs/release.md has the commands.
+      - run: echo "Signed and tested, not published. Next step in docs/release.md." >> "$GITHUB_STEP_SUMMARY"
