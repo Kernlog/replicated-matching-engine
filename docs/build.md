@@ -9,8 +9,8 @@ tools/buck2 test --target-platforms //buck2:tsan //tests/...   # or :asan, :fuzz
 tools/buck2 run //tools:sim -- --seeds 1..100
 ```
 
-`release` is optimized without link-time optimization; `lto` adds it, for binaries that ship or are
-benchmarked.
+`release` is optimized without link-time optimization, which keeps a small edit to about a second
+instead of most of a minute. `lto` adds it, for binaries that ship or are benchmarked; CI tests both.
 
 `tools/buck2` downloads a pinned Buck2, checked by hash. It needs clang 18, lld 18, zstd and
 python3 on Linux (`clang-18 lld-18 llvm-18 zstd`). On macOS `//...` covers the engine, consensus and
