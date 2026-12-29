@@ -88,6 +88,7 @@ struct AppendRequest {
 
 struct AppendResponse {
   bool success = false;
+  // How far the logs agree, or for a rejection the prev_index it refused.
   Index match;
   Index conflict_index;
   Term conflict_term;

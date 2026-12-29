@@ -46,6 +46,7 @@ TEST(ConsistencyTest, LogFindsTermBoundaries) {
 TEST(ConsistencyTest, ShortFollowerReportsItsLength) {
   const AppendResponse reject = reject_from({1, 1, 2}, 7, 3);
   EXPECT_FALSE(reject.success);
+  EXPECT_EQ(reject.match, Index(7));
   EXPECT_EQ(reject.conflict_index, Index(4));
   EXPECT_EQ(reject.conflict_term, Term(0));
 }
@@ -54,6 +55,7 @@ TEST(ConsistencyTest, ConflictingFollowerReportsFirstIndexOfItsTerm) {
   const AppendResponse reject = reject_from({1, 1, 4, 4, 4, 4}, 6, 5);
   EXPECT_FALSE(reject.success);
   EXPECT_EQ(reject.conflict_term, Term(4));
+  EXPECT_EQ(reject.match, Index(6));
   EXPECT_EQ(reject.conflict_index, Index(3));
 }
 

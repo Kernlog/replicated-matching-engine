@@ -84,7 +84,10 @@ struct SlowLink {
   std::deque<Message> link;
   std::size_t credit = 0;
   bool connected = false;
-  Index delivered;
+  // Answers take this long to come back.
+  int reply_ticks = 0;
+  std::deque<std::pair<int, Message>> replies{};
+  int now = 0;
   int repeats = 0;
   int snapshots = 0;
 
@@ -125,18 +128,33 @@ struct SlowLink {
       credit -= size_of(message);
       if (const auto* append = std::get_if<AppendRequest>(&message.body)) {
         for (const Entry& entry : append->entries) {
-          repeats += entry.index <= delivered ? 1 : 0;
-          delivered = std::max(delivered, entry.index);
+          const RaftLog& log = follower.raft.log();
+          repeats += entry.index <= log.snapshot_index() || log.matches(entry.index, entry.term);
         }
       }
       follower.raft.step(message);
       for (const Message& reply : follower.run()) {
         if (reply.to == kLeader) {
-          leader.raft.step(reply);
+          replies.emplace_back(now + reply_ticks, reply);
         }
       }
+      answer();
+    }
+    answer();
+  }
+
+  void answer() {
+    for (; !replies.empty() && replies.front().first <= now; replies.pop_front()) {
+      leader.raft.step(replies.front().second);
       pump_leader();
     }
+  }
+
+  // Whatever is on its way in either direction is gone.
+  void disconnect() {
+    link.clear();
+    replies.clear();
+    connected = false;
   }
 
   void run(int ticks, bool commit = true) {
@@ -147,6 +165,7 @@ struct SlowLink {
       }
       pump_leader();
       deliver();
+      ++now;
     }
   }
 
@@ -199,6 +218,48 @@ TEST(SlowLinkTest, EntriesLostWithTheConnectionAreSentAgain) {
   EXPECT_EQ(slow.follower.raft.log().last_index(), slow.leader.raft.log().last_index());
 }
 
+// Everything sent between the loss and the first refusal is refused too, for the same gap.
+TEST(SlowLinkTest, OneGapIsFilledOnce) {
+  SlowLink slow({}, 0, 100 * kEntryBytes);
+  slow.reply_ticks = 5;
+  slow.connected = true;
+  slow.run(100);
+  slow.disconnect();
+  slow.run(5);
+  slow.connected = true;
+  slow.run(100);
+  EXPECT_TRUE(slow.follower.raft.log().last_index() + Index(20) >
+              slow.leader.raft.log().last_index());
+  EXPECT_LE(slow.repeats, 64);
+}
+
+// The connection drops, comes back, and drops again before the follower has caught up; then the
+// leader has nothing more to send. What was lost must arrive all the same, by entries or snapshot.
+TEST(SlowLinkTest, NothingLostStaysLostOnAnIdleLeader) {
+  for (const std::uint64_t interval : {0U, 6U, 7U, 100U}) {
+    for (const int reply_ticks : {0, 1, 2, 3, 2 * kElectionTicks}) {
+      for (const int away : {1, 2, 3, 4, 60, 700}) {
+        for (int second = 1; second <= 30; ++second) {
+          SlowLink slow({.entries = interval}, 0, 4 * kEntryBytes);
+          slow.reply_ticks = reply_ticks;
+          slow.connected = true;
+          slow.run(20);
+          slow.disconnect();
+          slow.run(away);
+          slow.connected = true;
+          slow.run(second);
+          slow.disconnect();
+          slow.connected = true;
+          slow.run(60 * kElectionTicks, false);
+          EXPECT_EQ(slow.follower.raft.log().last_index(), slow.leader.raft.log().last_index())
+              << "interval " << interval << " reply " << reply_ticks << " away " << away
+              << " second " << second;
+        }
+      }
+    }
+  }
+}
+
 // The leader cannot tell what a follower that stopped answering still holds, so it keeps the log
 // for one more interval before a snapshot becomes the only way back.
 TEST(SlowLinkTest, FollowerThatStoppedAnsweringHoldsTheCutBack) {
@@ -227,15 +288,22 @@ TEST(SlowLinkTest, ProbeCarriesItsEntriesOnce) {
   EXPECT_EQ(slow.follower.raft.log().last_index(), slow.leader.raft.log().last_index());
 }
 
-std::vector<Entry> entries_of_term(std::uint64_t term, std::uint64_t count) {
+struct Stretch {
+  std::uint64_t term;
+  std::uint64_t count;
+};
+
+std::vector<Entry> log_of(const std::vector<Stretch>& runs) {
   std::vector<Entry> log;
-  for (std::uint64_t index = 1; index <= count; ++index) {
-    log.push_back(Entry{Term(term), Index(index), EntryType::kCommand, {}});
+  for (const Stretch& run : runs) {
+    for (std::uint64_t i = 0; i < run.count; ++i) {
+      log.push_back(Entry{Term(run.term), Index(log.size() + 1), EntryType::kCommand, {}});
+    }
   }
   return log;
 }
 
-// A leader elected in term 2 and follower 3, over a link that takes some ticks each way.
+// A leader just elected and follower 3, over a link that takes some ticks each way.
 struct NewLeader {
   Raft leader;
   Raft follower;
@@ -245,9 +313,10 @@ struct NewLeader {
   int now = 0;
   std::size_t entries_sent = 0;
 
-  NewLeader(std::uint64_t leader_holds, std::uint64_t follower_holds, int ticks)
-      : leader(config(kLeader), {Term(1), std::nullopt}, entries_of_term(1, leader_holds)),
-        follower(config(kFollower), {Term(1), std::nullopt}, entries_of_term(1, follower_holds)),
+  NewLeader(const std::vector<Stretch>& leader_holds, const std::vector<Stretch>& follower_holds,
+            int ticks)
+      : leader(config(kLeader), {Term(100), std::nullopt}, log_of(leader_holds)),
+        follower(config(kFollower), {Term(100), std::nullopt}, log_of(follower_holds)),
         ticks_each_way(ticks) {
     while (leader.role() != Role::kCandidate) {
       leader.tick();
@@ -285,7 +354,7 @@ struct NewLeader {
 };
 
 TEST(SlowLinkTest, FollowerThatMissedTheFirstProbeIsNotSentWhatItHolds) {
-  NewLeader slow(200, 200, 1);
+  NewLeader slow({{1, 200}}, {{1, 200}}, 1);
   slow.leader.ready();
   slow.run(kElectionTicks);
   EXPECT_EQ(slow.follower.log().last_index(), Index(201));
@@ -295,9 +364,7 @@ TEST(SlowLinkTest, FollowerThatMissedTheFirstProbeIsNotSentWhatItHolds) {
 // The leader asks about the middle of its log, where the follower may hold more than the request
 // proves: here 4..10 are from a deposed leader.
 TEST(SlowLinkTest, FollowerClaimsAndCommitsOnlyWhatAnEmptyRequestProves) {
-  std::vector<Entry> log = entries_of_term(1, 10);
-  std::for_each(log.begin() + 3, log.end(), [](Entry& entry) { entry.term = Term(2); });
-  Raft follower(config(kFollower), {Term(2), std::nullopt}, log);
+  Raft follower(config(kFollower), {Term(2), std::nullopt}, log_of({{1, 3}, {2, 7}}));
   const auto ask = [&](Index at, Term term) {
     follower.step({kLeader, kFollower, Term(3),
                    AppendRequest{at, term, {}, Index(9), Incarnation(kFollower.value())}});
@@ -313,10 +380,32 @@ TEST(SlowLinkTest, FollowerClaimsAndCommitsOnlyWhatAnEmptyRequestProves) {
 
 // Every heartbeat on its way when the follower first says how far it got is rejected too.
 TEST(SlowLinkTest, RejectionsStillOnTheirWayDoNotRepeatEntries) {
-  NewLeader slow(300, 100, 5);
+  NewLeader slow({{1, 300}}, {{1, 100}}, 5);
   slow.run(10 * kElectionTicks);
   EXPECT_EQ(slow.follower.log().last_index(), Index(301));
   EXPECT_EQ(slow.entries_sent, 1U + 201U);
+}
+
+// The logs part at 1101, but the follower first shows a term the leader lacks and then the end of
+// one they share. Each step back is refused once per heartbeat already on its way.
+TEST(SlowLinkTest, EachStepBackSendsOneBatch) {
+  NewLeader slow({{1, 1000}, {2, 100}, {4, 1000}}, {{1, 1000}, {2, 600}, {3, 500}}, 5);
+  slow.run(10 * kElectionTicks);
+  EXPECT_EQ(slow.follower.log().last_index(), Index(2101));
+  EXPECT_EQ(slow.entries_sent, 1U + 64U + 1001U);
+}
+
+// Longer than an election timeout each way, so the leader cannot wait for an answer to go by.
+TEST(SlowLinkTest, StepsBackThroughManyTermsOverALongLinkSendOneBatchEach) {
+  constexpr std::uint64_t kTerms = 20;
+  std::vector<Stretch> diverged{{1, 1000}};
+  for (std::uint64_t term = 2; term < 2 + kTerms; ++term) {
+    diverged.push_back({term, 50});
+  }
+  NewLeader slow({{1, 1000}, {50, 1000}}, diverged, 2 * kElectionTicks);
+  slow.run(100 * kElectionTicks);
+  EXPECT_EQ(slow.follower.log().last_index(), slow.leader.log().last_index());
+  EXPECT_LE(slow.entries_sent, kTerms * 64 + 1001U);
 }
 
 }  // namespace

@@ -190,3 +190,10 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Root cause: the leader took a slow link for a lossy one. When acks did not advance for an election timeout, which a full window of large entries needs to drain, it went back to the last ack and sent the window again, and while probing it sent a whole batch on every heartbeat. A snapshot counted as lost when acks for entries queued ahead of it kept arriving
 - Fix: links keep order, so the leader asks instead. An empty request right behind the last entry is answered only after everything before it arrived or was lost, and entries go out again only when the follower says they are missing. Only an answer to a heartbeat sent behind a snapshot counts toward the snapshot being lost
 - Regression: `SlowLinkTest.*`
+
+## B-030: one gap in a follower's log makes the leader send a window again for every request behind it
+- Found by: review of the fix for B-027, on three real nodes with a link of 30 ms that drops five times: up to 147 MB of 64 KB entries sent again
+- Symptom: after a dropped connection the leader repeats entries the follower already has, and the queue grows with every request that was on its way
+- Root cause: every request behind the gap is refused, and the leader moved back for each refusal as if it were news. Heartbeats answered in between ended the probe, so each time it had sent a whole window again
+- Fix: a refusal names the `prev_index` it answers. One at or past `next` was sent before the leader moved back and is ignored. So is one at or past the place it last moved back to, until an ack covers something sent since or an election timeout passes without one, which is how entries lost a second time are noticed. That timeout now also runs when only the end of a compacted log is missing; with nothing more to send, the leader would otherwise wait for good
+- Regression: `SlowLinkTest.OneGapIsFilledOnce`, `SlowLinkTest.EachStepBackSendsOneBatch`, `SlowLinkTest.StepsBackThroughManyTermsOverALongLinkSendOneBatchEach`, `SlowLinkTest.NothingLostStaysLostOnAnIdleLeader`
