@@ -1,10 +1,13 @@
 #include "io/disk_storage.hpp"
 
 #include <fcntl.h>
+#include <sys/file.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 
@@ -86,25 +89,42 @@ consensus::Index index_of(const std::optional<consensus::Snapshot>& snapshot) no
   return snapshot ? snapshot->index : consensus::Index(0);
 }
 
+std::filesystem::path data_dir(const std::filesystem::path& given) {
+  // A trailing slash would make the directory its own parent.
+  std::filesystem::path dir = std::filesystem::absolute(given / "wal").parent_path();
+  create_directories_durably(dir);
+  return dir;
+}
+
+// Opening repairs files in place, so a second process would undo what the first one writes.
+log::File lock(const std::filesystem::path& dir) {
+  log::File file(dir, O_RDONLY | O_DIRECTORY);
+  if (::flock(file.fd(), LOCK_EX | LOCK_NB) != 0) {
+    if (errno == EWOULDBLOCK) {
+      throw std::runtime_error(dir.string() + " is in use by another process");
+    }
+    throw_errno("lock " + dir.string());
+  }
+  return file;
+}
+
 // Makes durable what a killed process may have left in the page cache alone, a rename included,
 // before any of it is read: once the node has acted on a vote, a power loss must not take it back.
-std::filesystem::path settle(const std::filesystem::path& given) {
-  // A trailing slash would make the directory its own parent.
-  const std::filesystem::path dir = std::filesystem::absolute(given / "wal").parent_path();
+log::File take_over(const std::filesystem::path& dir) {
+  log::File held = lock(dir);
   const std::filesystem::path wal = dir / "wal";
   const bool used =
       std::filesystem::exists(dir / "hard_state") || std::filesystem::exists(dir / "snapshot");
   if (used && (!std::filesystem::exists(wal) || std::filesystem::is_empty(wal))) {
     refuse_damaged("no wal segments in " + wal.string());
   }
-  create_directories_durably(dir);
   for (const auto& item : std::filesystem::directory_iterator(dir)) {
     if (item.is_regular_file()) {
       sync_file(log::File(item.path(), O_RDONLY).fd());
     }
   }
   sync_dir(dir);
-  return dir;
+  return held;
 }
 
 // Applies a snapshot the log was never marked with: the snapshot replaces the entries it covers,
@@ -132,7 +152,8 @@ void cover(std::vector<consensus::Entry>& log, const consensus::Snapshot& snapsh
 }  // namespace
 
 DiskStorage::DiskStorage(const std::filesystem::path& dir, WalOptions wal)
-    : hard_state_path_(settle(dir) / "hard_state"),
+    : hard_state_path_(data_dir(dir) / "hard_state"),
+      lock_(take_over(hard_state_path_.parent_path())),
       snapshot_path_(hard_state_path_.parent_path() / "snapshot"),
       recovered_{.state = load_hard_state(hard_state_path_),
                  .log = {},

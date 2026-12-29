@@ -6,7 +6,9 @@
 #include <exception>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -33,6 +35,7 @@ struct Stats {
   std::uint64_t crashed_opens = 0;
   std::uint64_t compactions = 0;
   std::uint64_t installs = 0;
+  std::uint64_t failed_syncs = 0;
 };
 
 std::uint64_t base_of(const Durable& state) {
@@ -74,6 +77,10 @@ class Lives {
     disk_.write_to(root.path());
     std::unique_ptr<DiskStorage> storage;
     std::string refusal;
+    std::optional<FailSync> bad_disk;
+    if (rng_.below(16) == 0) {
+      bad_disk.emplace(1 + static_cast<int>(rng_.below(4)));
+    }
     std::vector<Disk> points = crash_points(root.path(), disk_, [&] {
       try {
         storage = std::make_unique<DiskStorage>(root.path() / "data", options);
@@ -82,6 +89,12 @@ class Lives {
       }
     });
     ++stats_->opens;
+    if (bad_disk && FailSync::failed()) {
+      ++stats_->failed_syncs;
+      crash({points.back()});
+      return storage ? "ignored a failed sync" : "";
+    }
+    bad_disk.reset();
     if (!storage) {
       return "refused: " + refusal;
     }
@@ -98,10 +111,24 @@ class Lives {
     for (std::uint64_t left = 1 + rng_.below(6); left != 0; --left) {
       disk_ = points.back();
       allowed_ = {now};
+      if (rng_.below(16) == 0) {
+        bad_disk.emplace(1 + static_cast<int>(rng_.below(3)));
+      }
+      bool threw = false;
       points = crash_points(root.path(), disk_, [&] {
         work(*storage, now);
-        storage->sync();
+        try {
+          storage->sync();
+        } catch (const std::system_error&) {
+          threw = true;
+        }
       });
+      if (bad_disk && FailSync::failed()) {
+        ++stats_->failed_syncs;
+        crash({points.back()});
+        return threw ? "" : "ignored a failed sync";
+      }
+      bad_disk.reset();
       if (rng_.below(3) == 0) {
         crash(points);
         return {};
@@ -225,7 +252,8 @@ TEST(CrashFuzz, NothingActedOnIsEverLost) {
   }
   std::cout << "opens=" << stats.opens << " kills=" << stats.kills
             << " power_losses=" << stats.power_losses << " crashed_opens=" << stats.crashed_opens
-            << " compactions=" << stats.compactions << " installs=" << stats.installs << '\n';
+            << " failed_syncs=" << stats.failed_syncs << " compactions=" << stats.compactions
+            << " installs=" << stats.installs << '\n';
 }
 
 }  // namespace
