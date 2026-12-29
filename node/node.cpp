@@ -41,7 +41,7 @@ engine::Replica restore_replica(const consensus::Snapshot* snapshot,
   }
   std::optional<engine::Replica> replica = engine::Replica::restore(snapshot->data, config);
   if (!replica) {
-    throw std::runtime_error("snapshot does not decode");
+    throw std::runtime_error("snapshot does not decode, or is past the limits of this version");
   }
   return std::move(*replica);
 }

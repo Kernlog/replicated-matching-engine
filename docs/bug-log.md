@@ -183,3 +183,10 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Root cause: the gateway accepted every connection, took any number for a session, and had no bound over all connections. A client whose host is gone kept its connection until TCP gave up, or for ever if nothing was being sent. A failed accept was tried again at once, and the connection it failed on was still there
 - Fix: a limit on clients, which leaves the node its files; on the sessions of one connection; and on the replies that all clients leave unread. The kernel closes a connection whose client takes nothing for 15 seconds or does not answer keepalives, and a failed accept is tried again after 100 ms
 - Regression: `GatewayLimits.*`
+
+## B-029: a large replicated state ends every node, for good
+- Found by: an attack on B-028 with 2,200,000 sessions
+- Symptom: a node aborts in `encode_frame` as soon as its snapshot has to be sent, to a client or to a follower that was away. The next leader sends the same follower the same snapshot and aborts as well, and starting the nodes again repeats it, so the cluster does not come back
+- Root cause: a frame holds 64 MB and nothing kept a snapshot below that. One entry can register over a thousand sessions, so the TTL of 2^20 entries does not bound their number, and each session stores its last result, which can hold an event for every order of the book: 26 sessions that each swept a full one are enough
+- Fix: the replica forgets the least recently used session past 524,288 of them, and drops the least recently used results past 1,048,576 events, which keeps the largest snapshot at 58 MB. The rule changes what an entry does, so the Raft frame type is now 3 and all nodes must be upgraded together
+- Regression: `StateLimits.*`, `Protocol.TheLargestStateFitsAFrame`, `ClusterTest.ReplicasAgreeOnWhatTheyForgetAtTheirLimits`, and a quarter of the simulator's seeds
