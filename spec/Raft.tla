@@ -86,7 +86,8 @@ ClientRequest(s, v) ==
     /\ matchIndex' = [matchIndex EXCEPT ![s][s] = Len(log'[s])]
     /\ UNCHANGED <<currentTerm, role, votedFor, commitIndex, votes, msgs, elected, committed>>
 
-SendAppend(s, t, prev) ==
+\* n = 0 asks whether t holds the log up to prev, wherever that is in the leader's log.
+SendAppend(s, t, prev, n) ==
     /\ role[s] = "Leader"
     /\ t # s
     /\ prev <= Len(log[s])
@@ -94,7 +95,7 @@ SendAppend(s, t, prev) ==
          {[type |-> "Append", term |-> currentTerm[s], src |-> s, dst |-> t,
            prevIndex |-> prev,
            prevTerm |-> IF prev = 0 THEN 0 ELSE log[s][prev].term,
-           entries |-> SubSeq(log[s], prev + 1, Min(prev + 1, Len(log[s]))),
+           entries |-> SubSeq(log[s], prev + 1, Min(prev + n, Len(log[s]))),
            commit |-> commitIndex[s]]}
     /\ UNCHANGED <<currentTerm, role, votedFor, log, commitIndex, votes, matchIndex, elected,
                    committed>>
@@ -158,7 +159,7 @@ Next ==
     \/ \E s \in Servers : Timeout(s) \/ BecomeLeader(s) \/ Restart(s)
     \/ \E s \in Servers, i \in 1..MaxLogLen : AdvanceCommit(s, i)
     \/ \E s \in Servers, v \in Values : ClientRequest(s, v)
-    \/ \E s, t \in Servers, prev \in 0..MaxLogLen : SendAppend(s, t, prev)
+    \/ \E s, t \in Servers, prev \in 0..MaxLogLen, n \in 0..1 : SendAppend(s, t, prev, n)
     \/ \E m \in msgs : \/ UpdateTerm(m) \/ HandleVoteRequest(m) \/ HandleVoteReply(m)
                        \/ HandleAppend(m) \/ HandleAppendReply(m) \/ Drop(m)
 

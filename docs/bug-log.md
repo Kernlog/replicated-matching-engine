@@ -7,7 +7,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: no node applied past the heal-time log end within 20,000 time units; seed 161 accepted 32,360 commands while only 13,148 were applied
 - Root cause: `propose` accepted every command on the leader regardless of how far commit lagged, so under sustained overload the uncommitted suffix (and its memory) grew without limit and recovery meant draining all of it at the replication rate
 - Fix: the leader refuses proposals once it holds `max_uncommitted_entries` (256) uncommitted entries; clients see backpressure and retry
-- Regression: `BatchingTest.LeaderRefusesProposalsPastTheUncommittedLimit`; the six seeds run in the sim suite. Since the simulator gained slow storage they no longer reach the bug; seed 160 does
+- Regression: `BatchingTest.LeaderRefusesProposalsPastTheUncommittedLimit`; the six seeds run in the sim suite. Since the simulator gained slow storage they no longer reach the bug; seed 2025 does
 
 ## B-002: leader re-sends the same entries forever to a wiped follower
 - Found by: the simulator's wipe fault while lost-state recovery was being built
@@ -28,7 +28,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: `match` became `0 - 1`, and the leader tried to send a snapshot for an index below its log
 - Root cause: a rejection without a conflict hint (`conflict_index == 0`) went through the hint path and computed `hint - 1`
 - Fix: a rejection without a hint leaves progress alone; the next heartbeat probes again
-- Regression: `RecoveryTest.HintlessRejectionLeavesProgressAlone`; seed 29 in the sim suite, and seed 13965, which gets stuck when only the guard is removed from today's code
+- Regression: `RecoveryTest.HintlessRejectionLeavesProgressAlone`; seed 29 in the sim suite, and seed 25401, which gets stuck when only the guard is removed from today's code
 
 ## B-005: a recovered node helps elect a leader missing committed entries
 - Found by: 10,000 swarm seeds with wipes: 36 leader-completeness violations
@@ -133,7 +133,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: a leader commits an entry that only it and a recovering follower hold (seeds 76 and 96), or a wiped node votes again without an entry it had helped commit (seeds 175 and 251)
 - Root cause: nothing told one run of a node from the next. A late ack of the earlier run cleared `recovering` or raised `match` for a node that no longer held the entry, and a commit index or a term sent before the loss could end recovery although it said nothing about what the node did in between. A vote given to the earlier run's log could also elect the new one
 - Fix: every start of a node draws a unique incarnation. A request names the run it is meant for and the answer repeats it, so the leader drops acks that answer an earlier run and starts over for a new one, votes count only for the run that asked, and recovery ends only on terms and a commit index sent to this run. The Raft frame type is now 2, so all nodes must be upgraded together
-- Regression: `RecoveryTest.LateAckFromAnEarlierRun*`, `RecoveryTest.TrafficMeantForAnEarlierRunCannotEndRecovery`, `RecoveryTest.TermsToldToAnEarlierRunCannotEndRecovery`, `RecoveryTest.VoteForAnEarlierRunDoesNotElectThisOne`; the four seeds in the sim suite. Since the simulator gained slow storage 76 and 175 no longer reach the bug; 251 still does for the commit, 96 and 229 for the recovery
+- Regression: `RecoveryTest.LateAckFromAnEarlierRun*`, `RecoveryTest.TrafficMeantForAnEarlierRunCannotEndRecovery`, `RecoveryTest.TermsToldToAnEarlierRunCannotEndRecovery`, `RecoveryTest.VoteForAnEarlierRunDoesNotElectThisOne`; the four seeds in the sim suite. Since later changes to timing 76 and 251 no longer reach the bug; 229 still does for the commit and 175 for the recovery
 
 ## B-020: a node that lost its hard state file starts over at term 0 and can vote twice
 - Found by: review of B-016 to B-018
@@ -183,6 +183,13 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Root cause: the gateway accepted every connection, took any number for a session, and had no bound over all connections. A client whose host is gone kept its connection until TCP gave up, or for ever if nothing was being sent. A failed accept was tried again at once, and the connection it failed on was still there
 - Fix: a limit on clients, which leaves the node its files; on the sessions of one connection; and on the replies that all clients leave unread. The kernel closes a connection whose client takes nothing for 15 seconds or does not answer keepalives, and a failed accept is tried again after 100 ms
 - Regression: `GatewayLimits.*`
+
+## B-027: a leader sends the same entries again and again to a follower on a slow link
+- Found by: review of the byte limit on the log, in a model of a follower that returns over a link four times as fast as the commit rate; then on three real nodes with 64 KB entries
+- Symptom: the follower takes many times longer to catch up, or never does. On real nodes 9 of 14 returns had not finished after a minute, against at most 2.4 s with the fix, and the leader sent up to 3.5 GB of repeats with 1.9 GB queued
+- Root cause: the leader took a slow link for a lossy one. When acks did not advance for an election timeout, which a full window of large entries needs to drain, it went back to the last ack and sent the window again, and while probing it sent a whole batch on every heartbeat. A snapshot counted as lost when acks for entries queued ahead of it kept arriving
+- Fix: links keep order, so the leader asks instead. An empty request right behind the last entry is answered only after everything before it arrived or was lost, and entries go out again only when the follower says they are missing. Only an answer to a heartbeat sent behind a snapshot counts toward the snapshot being lost
+- Regression: `SlowLinkTest.*`
 
 ## B-028: snapshot requests hold the core and fill the leader's memory
 - Found by: review of B-026, whose limits leave out snapshot requests
