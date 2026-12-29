@@ -100,6 +100,13 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Fix: when Raft leaves recovery the core notes the sequence number of the last storage work handed out, and removes the marker once storage reports it synced; `NodeStatus::recovering` stays true until then
 - Regression: `Node.LostStateMarkerOutlivesTheWritesRecoveryDependsOn` (holds the disk back while recovery completes; without the fix the marker is already gone)
 
+## B-015: the log was not compacted while the node stayed busy
+- Found by: reading the node's core loop, then the open-loop load generator at 20k commands/s on three local nodes: with `--snapshot-every 1000` the leader got more than 28,000 entries past its last snapshot
+- Symptom: the in-memory log and the WAL grew for as long as writes kept overlapping; compaction ran only when the pipeline happened to drain
+- Root cause: compaction cut the log at Raft's applied index, which runs ahead of the replica while applies wait for storage, so it had to wait until nothing was held. Under steady load the next write is queued before the last one syncs, and that moment need never come
+- Fix: the log is cut at the replica's applied index (`Raft::compact` takes the index); entries are applied only after storage has synced them, so everything dropped is durable. A leader holds the cut back for up to one more interval while a follower still has to be sent those entries, which would otherwise cost that follower a snapshot
+- Regression: `Node.CompactsWhileWritesAreAlwaysInFlight` (the disk never syncs a batch until later entries wait behind it; without the fix the snapshot index stays at 0), `Node.DownFollowerHoldsTheCutBackOneIntervalAtMost`
+
 ## B-016: an old snapshot mark clears synced entries on replay
 - Found by: review of the fixes for B-011 to B-013; no crash is needed
 - Symptom: with 1..14 synced and snapshots taken at 1 and then 13, the node reopens at snapshot 13 with an empty log. With more entries after that it refuses to open instead
@@ -120,3 +127,10 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Root cause: replay took every irregular segment for the torn end of the log, and never checked that segment numbers are consecutive. Releasing several segments under one directory sync could itself leave such a hole after a power loss
 - Fix: only the last segment may be torn; anything else is refused with advice to rebuild the node with `--lost-state`. Each release is synced before the next, and a reopened segment is filled to its real size
 - Regression: `DiskStorage.Refuses*`, `DiskStorage.KeepsEveryEntryWhenTheSegmentSizeChanges`, `UnmarkedSnapshot.RefusesEntriesThatMayFollowTheSnapshot`
+
+## B-019: messages that outlive a lost disk are taken for messages of the node that replaced it
+- Found by: review of the snapshot resend change; then the simulator, once late messages could cross a wipe and it checked commit quorums and recovery directly: 33 of 1,961 seeds
+- Symptom: a leader commits an entry that only it and a recovering follower hold (seeds 76 and 96), or a wiped node votes again without an entry it had helped commit (seeds 175 and 251)
+- Root cause: nothing told one run of a node from the next. A late ack of the earlier run cleared `recovering` or raised `match` for a node that no longer held the entry, and a commit index or a term sent before the loss could end recovery although it said nothing about what the node did in between. A vote given to the earlier run's log could also elect the new one
+- Fix: every start of a node draws a unique incarnation. A request names the run it is meant for and the answer repeats it, so the leader drops acks that answer an earlier run and starts over for a new one, votes count only for the run that asked, and recovery ends only on terms and a commit index sent to this run. The Raft frame type is now 2, so all nodes must be upgraded together
+- Regression: `RecoveryTest.LateAckFromAnEarlierRun*`, `RecoveryTest.TrafficMeantForAnEarlierRunCannotEndRecovery`, `RecoveryTest.TermsToldToAnEarlierRunCannotEndRecovery`, `RecoveryTest.VoteForAnEarlierRunDoesNotElectThisOne`; the four seeds in the sim suite

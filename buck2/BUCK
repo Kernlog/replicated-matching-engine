@@ -4,9 +4,11 @@ load(":platform.bzl", "exec_platform")
 # identity is in every key. tools/buck2 passes it; without it the cache stays off.
 exec_platform(
     name = "exec",
+    network_access = read_config("rme", "network", "all"),
     platform = "prelude//platforms:default",
     remote_cache = read_config("rme", "remote_cache", "false") == "true" and
                    read_config("rme", "toolchain_id", "") != "",
+    remote_execution = read_config("rme", "remote_execution", "false") == "true",
     visibility = ["PUBLIC"],
 )
 

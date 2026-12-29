@@ -17,16 +17,29 @@ import time
 NODES = ["node1", "node2", "node3"]
 
 
-def sh(*args, check=True):
-    return subprocess.run(args, check=check, capture_output=True, text=True).stdout.strip()
+def sh(*args):
+    """Fails the run when a command does, so no fault is logged that did not happen."""
+    done = subprocess.run(args, capture_output=True, text=True)
+    if done.returncode != 0:
+        sys.exit(f"{' '.join(args)}: {done.stderr.strip()}")
+    return done.stdout.strip()
 
 
 def container(node):
-    return sh("docker", "compose", "ps", "-q", node)
+    return sh("docker", "compose", "ps", "-aq", node)
 
 
-def root(node, *args):
-    sh("docker", "exec", "-u", "root", container(node), *args, check=False)
+def beside(script, *flags):
+    """Runs a script next to a node, so the node's own image needs neither tools nor privileges."""
+    return sh("docker", "run", "--rm", *flags, "rme-chaos-tools:local", "sh", "-ec", script)
+
+
+def network(node, script):
+    beside(script, "--network", f"container:{container(node)}", "--cap-add", "NET_ADMIN")
+
+
+def volume(node, script):
+    return beside(script, "--volumes-from", container(node), "--network", "none", "--user", "10001")
 
 
 def ip_of(node):
@@ -49,7 +62,7 @@ class Nemesis:
 
     def kill(self):
         node = self.rng.choice(NODES)
-        sh("docker", "kill", "-s", "KILL", container(node), check=False)
+        sh("docker", "kill", "-s", "KILL", container(node))
         self.note(f"kill {node}")
         return lambda: (sh("docker", "compose", "start", node), self.note(f"start {node}"))
 
@@ -57,51 +70,46 @@ class Nemesis:
         alone = self.rng.choice(NODES)
         rest = [n for n in NODES if n != alone]
         ips = {n: ip_of(n) for n in NODES}
-        for other in rest:
-            root(alone, "iptables", "-A", "INPUT", "-s", ips[other], "-j", "DROP")
-            root(alone, "iptables", "-A", "OUTPUT", "-d", ips[other], "-j", "DROP")
+        network(alone, "\n".join(f"iptables -A INPUT -s {ips[other]} -j DROP\n"
+                                 f"iptables -A OUTPUT -d {ips[other]} -j DROP" for other in rest))
         self.note(f"partition {alone} | {' '.join(rest)}")
 
         def heal():
-            root(alone, "iptables", "-F")
+            network(alone, "iptables -F")
             self.note("heal partition")
         return heal
 
     def latency(self):
         node = self.rng.choice(NODES)
         delay = self.rng.choice([20, 50, 100])
-        root(node, "tc", "qdisc", "replace", "dev", "eth0", "root", "netem", "delay",
-             f"{delay}ms", f"{delay // 2}ms")
+        network(node, f"tc qdisc replace dev eth0 root netem delay {delay}ms {delay // 2}ms")
         self.note(f"latency {node} {delay}ms")
 
         def heal():
-            root(node, "tc", "qdisc", "del", "dev", "eth0", "root")
+            network(node, "tc qdisc del dev eth0 root")
             self.note(f"heal latency {node}")
         return heal
 
     def wipe(self):
         # Two lost nodes out of three cannot elect anyone, so one recovers before the next goes.
-        recovering = [n for n in NODES if subprocess.run(
-            ["docker", "compose", "exec", "-T", n, "test", "-f", "/data/LOST_STATE"],
-            capture_output=True).returncode == 0]
+        recovering = [n for n in NODES if volume(n, "ls /data/LOST_STATE 2>/dev/null || true")]
         if recovering:
             self.note(f"wipe skipped: {' '.join(recovering)} still recovering")
             return lambda: None
         node = self.rng.choice(NODES)
-        sh("docker", "kill", "-s", "KILL", container(node), check=False)
+        sh("docker", "kill", "-s", "KILL", container(node))
         # With compaction on, this disk may hold the last record of some committed entries.
         self.wipes += 1
         sh("docker", "compose", "cp", f"{node}:/data", str(self.out / f"wiped-{self.wipes}-{node}"))
-        sh("docker", "compose", "run", "--rm", "--no-deps", "--entrypoint", "sh", node, "-c",
-           "rm -rf /data/* && touch /data/LOST_STATE")
+        volume(node, "rm -rf /data/* && touch /data/LOST_STATE")
         self.note(f"wipe {node}")
         return lambda: (sh("docker", "compose", "start", node), self.note(f"start {node}"))
 
     def pause(self):
         node = self.rng.choice(NODES)
-        sh("docker", "pause", container(node), check=False)
+        sh("docker", "pause", container(node))
         self.note(f"pause {node}")
-        return lambda: (sh("docker", "unpause", container(node), check=False),
+        return lambda: (sh("docker", "unpause", container(node)),
                         self.note(f"unpause {node}"))
 
 

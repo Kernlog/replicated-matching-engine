@@ -3,6 +3,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <random>
 #include <stdexcept>
 #include <variant>
 
@@ -17,6 +18,7 @@ namespace {
 
 constexpr std::size_t kSpinsBeforeSleep = 20'000;
 constexpr auto kIdleSleep = std::chrono::microseconds(50);
+constexpr auto kReportEvery = std::chrono::seconds(5);
 
 // Dropped by an operator (or --lost-state) after the node's disk was lost, and removed only once
 // recovery is durable, so a crash partway through recovery cannot skip it.
@@ -52,6 +54,11 @@ consensus::RaftConfig raft_config(const NodeConfig& config) {
   raft.id = config.id;
   // Nodes that draw the same timeouts stand for election together and split the vote.
   raft.seed += config.id.value();
+  if (raft.incarnation == consensus::Incarnation(0)) {
+    std::random_device entropy;
+    raft.incarnation =
+        consensus::Incarnation(std::uint64_t{entropy()} << 32U | std::uint64_t{entropy()});
+  }
   raft.members.clear();
   for (const io::PeerAddress& member : config.members) {
     raft.members.push_back(member.id);
@@ -141,6 +148,7 @@ void Node::run(const std::stop_token& stop) {
     if (const auto now = Clock::now(); now >= next_tick) {
       raft_.tick();
       next_tick = std::max(next_tick + config_.tick, now);
+      report_refused_matches(now);
       busy = true;
     }
     if (raft_.has_ready()) {
@@ -224,18 +232,27 @@ io::StorageThread& Node::storage_thread() noexcept {
   return *storage_thread_;  // NOLINT(bugprone-unchecked-optional-access)
 }
 
-// The image must be taken at the index Raft reports as applied, so compaction waits until every
-// handed-out entry has been applied. The snapshot goes through the storage thread like any other
-// write; until it is durable a restart replays the log the snapshot replaces.
+// Raft counts an entry as applied once it is handed out, but the replica applies it only when
+// storage has synced everything before it. Under load something is always held, so the log is cut
+// where the replica is: the image matches that index, and every entry dropped is already durable.
+// The snapshot goes through the storage thread like any other write; until it is durable a restart
+// replays the log the snapshot replaces.
 void Node::maybe_compact() {
-  if (config_.snapshot_every == 0 || !held_.empty() ||
-      (raft_.applied() - raft_.log().snapshot_index()).value() < config_.snapshot_every) {
+  const consensus::Index applied(replica_.applied_index());
+  const consensus::Index compacted = raft_.log().snapshot_index();
+  // The replica is behind the log's snapshot point while an installed snapshot is held.
+  if (config_.snapshot_every == 0 || applied <= compacted ||
+      (applied - compacted).value() < config_.snapshot_every) {
     return;
   }
-  RME_ASSERT(replica_.applied_index() == raft_.applied().value());
+  // Cutting entries a live follower is about to be sent would cost it a snapshot; one that is down
+  // or slow holds the cut back for one more interval at most.
+  if (!raft_.sent_to_all(applied) && (applied - compacted).value() < 2 * config_.snapshot_every) {
+    return;
+  }
   io::StorageWork work;
   work.seq = ++seq_;
-  work.snapshot = raft_.compact(replica_.snapshot());
+  work.snapshot = raft_.compact(applied, replica_.snapshot());
   storage_thread().submit(std::move(work));
 }
 
@@ -294,6 +311,17 @@ void Node::apply(const consensus::Entry& entry) {
   if (on_entry_) {
     on_entry_(entry, first_seq);
   }
+}
+
+void Node::report_refused_matches(std::chrono::steady_clock::time_point now) {
+  const std::uint64_t refused = raft_.refused_matches();
+  if (refused == reported_refusals_ || now < next_report_) {
+    return;
+  }
+  spdlog::error("node {}: followers rejected entries they had acknowledged {} times",
+                config_.id.value(), refused);
+  reported_refusals_ = refused;
+  next_report_ = now + kReportEvery;
 }
 
 void Node::publish() {

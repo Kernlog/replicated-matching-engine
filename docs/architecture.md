@@ -65,8 +65,12 @@ on separate 128-byte lines, acquire/release only, batch push and pop.
   could drop synced entries. A zeroed sector in the last segment cannot be told from a torn write.
 - Hard state and snapshot files are replaced with write, fsync, rename, fsync directory.
 - Every `--snapshot-every` applied entries (default 100,000) the core snapshots the replica and
-  compacts the log behind it. Closed WAL segments whose entries all sit below the latest snapshot
-  mark are deleted after the next sync, and synced segments are dropped from the page cache.
+  compacts the log behind it. The cut is the replica's applied index, which trails Raft's while
+  applies are held for storage, so compaction keeps up under continuous load and drops only entries
+  that are already durable. A leader that has yet to send some follower those entries waits for up
+  to one more interval, so while a node is down the log holds at most twice as much. Closed WAL
+  segments whose entries all sit below the latest snapshot mark are deleted after the next sync, and
+  synced segments are dropped from the page cache.
 - The replica counts sequenced records and its snapshot carries the count, so market data seqs
   continue across restarts and installed snapshots.
 
@@ -85,6 +89,15 @@ one.
 A node that refuses to open a damaged data directory is brought back the same way: clear the
 directory, then start it with `--lost-state`.
 
+Messages can outlive the disk they were about. Every start of a node draws a random 64-bit
+incarnation; a request names the incarnation it is meant for and the answer repeats it, so acks,
+votes, terms and commit indexes from before the loss are not taken for current ones. This assumes
+only that two starts of one node never draw the same number.
+
+The incarnation changed the peer protocol, and nodes speak only one version of it: a node cuts off a
+peer that speaks another and logs an error naming it. Upgrade all nodes together, since a cluster
+with mixed versions has only as many voters as run the same one.
+
 ## Verification
 
 | Layer | Tool | Where |
@@ -93,6 +106,7 @@ directory, then start it with `--lost-state`.
 | consensus | deterministic simulator: fake clock, network, disk; swarm fault schedules; invariant checker | `sim/`, 500 seeds plus every bug-log seed per PR, a new block of 100,000 nightly |
 | engine | replay of 10M commands built with clang and gcc must produce the same book hash | `replay-gate` |
 | wire | libFuzzer over record, frame and Raft message decoders | `fuzz/` |
+| real IO tests | every one run hundreds of times, also starved of CPU and of disk | `tools/stress.py`, nightly |
 | threads | TSan over the whole suite | `tsan` |
 | real IO | Docker chaos: kill, partition, latency, pause, disk wipe, each with whole logs and with nodes compacting every 1,000 entries; state audit and Porcupine | `chaos/`, nightly |
 
