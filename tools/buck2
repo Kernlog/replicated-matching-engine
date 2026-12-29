@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Buck2 at a pinned version, with a cache that cannot return another compiler's output or hang.
-#   tools/buck2 build //...        tools/buck2 test //tests/...
+#   tools/buck2 build //...        tools/buck2 test //tests/...        tools/buck2 tidy
 # RME_CACHE=off skips the cache. RME_CXX picks the compiler. RME_SALT=x starts an empty cache.
 set -euo pipefail
 version=2026-12-15
@@ -33,7 +33,7 @@ buck2=("$buck2" --isolation-dir rme)
 command=${1:-help}
 [ $# -eq 0 ] || shift
 case "$command" in
-  build | test | run | install | targets | cquery | aquery) ;;
+  build | test | run | install | targets | cquery | aquery | tidy) ;;
   *) exec "${buck2[@]}" "$command" "$@" ;;
 esac
 
@@ -72,5 +72,11 @@ elif python3 -c "$probe" "$address" 2>/dev/null; then
   args+=(-c rme.remote_cache=true)
 else
   echo "tools/buck2: no cache at $address, building without one" >&2
+fi
+
+if [ "$command" = tidy ]; then
+  tidy=$(find_tool "$([ "$(uname -s)" = Linux ] && echo clang-tidy-18 || echo clang-tidy)")
+  tidy_id=$(tools/toolchain.sh "$cxx" "$ar" "$tidy" | sha256 | cut -c1-16)
+  exec "${buck2[@]}" bxl "${args[@]}" -c rme.pch=false "$@" //tools/tidy.bxl:tidy -- --tool "$tidy" --id "$tidy_id"
 fi
 exec "${buck2[@]}" "$command" "${args[@]}" "$@"
