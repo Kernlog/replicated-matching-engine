@@ -470,6 +470,15 @@ TEST_F(AuditTest, CompactingRunThatNeverCompactedIsRefused) {
   EXPECT_THAT(report.text, HasSubstr("never compacted"));
 }
 
+TEST_F(AuditTest, ARunningNodesDirectoryIsLeftAlone) {
+  write_all(whole_);
+  write_history();
+  const io::DiskStorage running(node(2), {.segment_bytes = whole_.segment_bytes});
+  const Report report = audit(0);
+  EXPECT_EQ(report.exit, kUnaudited) << report.text;
+  EXPECT_THAT(report.text, HasSubstr("node2 is in use by another process"));
+}
+
 TEST_F(AuditTest, UnreadableInputIsAMessageAndNotACrash) {
   write_all(compacted_);
   const Report no_history = audit(100);

@@ -134,3 +134,10 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Root cause: nothing told one run of a node from the next. A late ack of the earlier run cleared `recovering` or raised `match` for a node that no longer held the entry, and a commit index or a term sent before the loss could end recovery although it said nothing about what the node did in between. A vote given to the earlier run's log could also elect the new one
 - Fix: every start of a node draws a unique incarnation. A request names the run it is meant for and the answer repeats it, so the leader drops acks that answer an earlier run and starts over for a new one, votes count only for the run that asked, and recovery ends only on terms and a commit index sent to this run. The Raft frame type is now 2, so all nodes must be upgraded together
 - Regression: `RecoveryTest.LateAckFromAnEarlierRun*`, `RecoveryTest.TrafficMeantForAnEarlierRunCannotEndRecovery`, `RecoveryTest.TermsToldToAnEarlierRunCannotEndRecovery`, `RecoveryTest.VoteForAnEarlierRunDoesNotElectThisOne`; the four seeds in the sim suite
+
+## B-023: a second process on a data directory can erase synced entries
+- Found by: review of B-021, whose fix writes the last segment over itself on open
+- Symptom: a second node or an audit opens a directory that a node is using. With the node at 1..5 when the other one reads the last segment, and at 1..9 when it writes that back, the log is 1..5 again
+- Root cause: nothing kept two processes out of one directory, although open repairs files in place and both append to the same segment
+- Fix: open takes an exclusive lock on the directory before reading it, holds it until the storage closes, and refuses if another process has it. The kernel releases it when the owner dies
+- Regression: `DiskStorage.RefusesADirectoryThatIsOpen`, `DiskStorage.AKilledOwnerLeavesItsDirectoryFree`, `AuditTest.ARunningNodesDirectoryIsLeftAlone`

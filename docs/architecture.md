@@ -57,6 +57,9 @@ on separate 128-byte lines, acquire/release only, batch push and pop.
 - A full segment is synced before the next one is created, and segments are removed from the front
   one at a time, each removal synced, so a crash can only damage the end of the last segment. There
   a record with an all-zero sector is a torn write: the log ends at it and the tail is zeroed.
+- A process holds a lock on its data directory for as long as it is open, so a second node, or an
+  audit, on the same directory is refused before it reads or repairs anything. The kernel drops the
+  lock when the process ends, however it ends.
 - Open syncs every file and directory it recovers from before reading them. A killed process can
   leave writes and renames in the page cache alone, and once Raft has acted on them a later power
   loss must not take them back.

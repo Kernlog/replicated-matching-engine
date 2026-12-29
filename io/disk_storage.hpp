@@ -9,6 +9,7 @@
 #include "consensus/concepts.hpp"
 #include "consensus/types.hpp"
 #include "io/wal.hpp"
+#include "log/command_log.hpp"
 
 namespace rme::io {
 
@@ -39,6 +40,8 @@ class DiskStorage {
   void adopt(const consensus::Snapshot& snapshot);
 
   std::filesystem::path hard_state_path_;
+  // Keeps other processes out while open, and goes with this one however it ends.
+  log::File lock_;
   std::filesystem::path snapshot_path_;
   Durable recovered_;
   Wal wal_;
