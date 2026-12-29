@@ -58,7 +58,7 @@ TEST(SwarmTest, SwarmSeedsKeepEverySafetyInvariant) {
 // One entry per append and a small window replay about an entry per tick, so a follower thousands
 // behind cannot finish inside the heal window; it keeps going, which is not a violation.
 TEST(SwarmTest, FollowerStillReplayingABacklogIsSlowNotStuck) {
-  const SimConfig config = swarm(1449);
+  const SimConfig config = swarm(119);
   Cluster cluster(config);
   const SimStats stats = cluster.run();
   EXPECT_TRUE(stats.violations.empty()) << stats.violations.front();

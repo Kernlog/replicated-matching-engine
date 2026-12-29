@@ -168,7 +168,8 @@ const Snapshot& Raft::compact(Index index, std::vector<std::byte> data) {
 
 bool Raft::sent_to_all(Index index) const noexcept {
   return std::ranges::none_of(progress_, [&](const Progress& peer) {
-    return peer.id != config_.id && (peer.probing || peer.next <= index);
+    return peer.id != config_.id &&
+           (peer.probing || peer.next <= index || peer.stalled_ticks >= config_.election_ticks);
   });
 }
 
@@ -299,28 +300,29 @@ void Raft::replicate(Progress& peer) {
   }
 }
 
-// Heartbeats carry the commit index from the last known match. A follower that makes no
-// progress for an election timeout is probed again, so lost appends cannot wedge it. While a
-// snapshot is in flight they carry index 0, which every log matches: any later index would be
-// rejected by a follower that still lacks the prefix.
+// Heartbeats carry the commit index from the last known match. While a snapshot is in flight they
+// carry index 0, which every log matches: any later index would be rejected by a follower that
+// still lacks the prefix. A follower that is being probed, or made no progress for an election
+// timeout, is asked instead whether it holds everything sent so far. Links are FIFO, so its answer
+// comes after all of that arrived or was lost, however long the queue takes to drain. Entries go
+// out again only after a no, but one gap can bring several: each request behind it is rejected too.
 void Raft::heartbeat(Progress& peer) {
   if (peer.snapshot > Index(0) && !snapshot_lost(peer)) {
     send(peer.id, AppendRequest{Index(0), Term(0), {}, commit_, peer.incarnation});
     return;
   }
-  if (peer.probing) {
+  if (peer.probing && peer.next <= log_.snapshot_index()) {
     peer.probe_sent = false;
     replicate(peer);
     return;
   }
   // Its acks may trail a log cut since; whether it holds the cut decides if it needs the snapshot.
   const Index known = std::max(peer.match, log_.snapshot_index());
-  if (peer.next > known + Index(1) && ++peer.stalled_ticks >= config_.election_ticks) {
-    probe_from(peer, known + Index(1));
-    return;
-  }
+  const bool stalled =
+      peer.next > known + Index(1) && ++peer.stalled_ticks % config_.election_ticks == 0;
+  const Index at = peer.probing || stalled ? peer.next - Index(1) : known;
   send(peer.id,
-       AppendRequest{known, log_.term_at(known).value_or(Term(0)), {}, commit_, peer.incarnation});
+       AppendRequest{at, log_.term_at(at).value_or(Term(0)), {}, commit_, peer.incarnation});
 }
 
 void Raft::probe_from(Progress& peer, Index next) {
@@ -544,7 +546,8 @@ void Raft::on(const Message& message, const AppendResponse& response) {
       peer.next = response.match + Index(1);
     }
   }
-  peer.answered = true;
+  // Heartbeats behind a snapshot carry index 0, so entries sent ahead of it are not taken for them.
+  peer.answered = peer.answered || (response.success && response.match == Index(0));
   if (response.success) {
     peer.recovering = response.recovering;
     if (response.match > peer.match) {
