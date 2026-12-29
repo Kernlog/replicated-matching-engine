@@ -156,7 +156,7 @@ struct Gateway::Connection {
   [[nodiscard]] double speed(Clock::time_point now) {
     int in_kernel = 0;
     ::ioctl(socket.native_handle(), SIOCOUTQ, &in_kernel);  // NOLINT(*-vararg)
-    const std::size_t taken = passed_on - std::min<std::size_t>(passed_on, in_kernel);
+    const std::size_t taken = passed_on - std::min(passed_on, static_cast<std::size_t>(in_kernel));
     const std::chrono::duration<double> time = now - sent_since;
     return static_cast<double>(taken + kSendChunk) / (time.count() + 1e-6);
   }
