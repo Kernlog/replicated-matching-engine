@@ -133,6 +133,15 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: a leader commits an entry that only it and a recovering follower hold (seeds 76 and 96), or a wiped node votes again without an entry it had helped commit (seeds 175 and 251)
 - Root cause: nothing told one run of a node from the next. A late ack of the earlier run cleared `recovering` or raised `match` for a node that no longer held the entry, and a commit index or a term sent before the loss could end recovery although it said nothing about what the node did in between. A vote given to the earlier run's log could also elect the new one
 - Fix: every start of a node draws a unique incarnation. A request names the run it is meant for and the answer repeats it, so the leader drops acks that answer an earlier run and starts over for a new one, votes count only for the run that asked, and recovery ends only on terms and a commit index sent to this run. The Raft frame type is now 2, so all nodes must be upgraded together
+- Regression: `RecoveryTest.LateAckFromAnEarlierRun*`, `RecoveryTest.TrafficMeantForAnEarlierRunCannotEndRecovery`, `RecoveryTest.TermsToldToAnEarlierRunCannotEndRecovery`, `RecoveryTest.VoteForAnEarlierRunDoesNotElectThisOne`; the four seeds in the sim suite
+
+## B-020: a client that does not read its acks fills the leader's memory
+- Found by: a load client that sent commands without reading; the leader grew from 17 MB to 1.3 GB in 10 seconds
+- Symptom: the leader's memory grows by the size of every ack the client leaves unread, until the node is killed
+- Root cause: the gateway kept reading and submitting a connection's commands whatever its client had yet to take, and queued every ack without a limit. Stopping to read is not enough on its own: commands already in the pipeline still owe their acks, and resending one 64-byte command can owe megabytes again. The ring that carries acks from the core was bounded by their number, not their size, on every node
+- Fix: a connection is not read while more than 256 KB wait for its client or 16,384 of its commands are unanswered, and is closed past 16 MB. Acks that an earlier connection of a session is still owed are dropped rather than counted against the new one. The core drops an ack that would take the ring past 16 MB, as it does when the ring is full. A connection also gets one snapshot at a time, and is closed for a frame longer than any client sends
+- Regression: `GatewayBacklog.*`, `Gateway.LargeAcksCannotFillTheRing`, `Gateway.UnansweredCommandsDoNotKeepAClientFromItsRedirect`
+
 - Regression: `RecoveryTest.LateAckFromAnEarlierRun*`, `RecoveryTest.TrafficMeantForAnEarlierRunCannotEndRecovery`, `RecoveryTest.TermsToldToAnEarlierRunCannotEndRecovery`, `RecoveryTest.VoteForAnEarlierRunDoesNotElectThisOne`; the four seeds in the sim suite. Since the simulator gained slow storage 76 and 175 no longer reach the bug; 96 and 251 still do for the commit, 160 and 229 for the recovery
 
 ## B-025: resending one command with a large result exhausts memory on every node and costs the leader its place
