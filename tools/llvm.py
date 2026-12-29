@@ -110,7 +110,10 @@ def fetch(home):
         print(f"tools/llvm.py: fetching clang {VERSION}, {SIZE_MB} MB", file=sys.stderr)
         try:
             with ThreadPoolExecutor() as pool:
-                list(pool.map(lambda part: unpack(part, partial), PARTS))
+                try:
+                    list(pool.map(lambda part: unpack(part, partial), PARTS))
+                except KeyboardInterrupt:
+                    os._exit(130)  # leaving the pool would wait for the downloads
             for name, target in LINKS.items():
                 (partial / "bin" / name).symlink_to(target.format(VERSION.partition(".")[0]))
             if tree_hash(partial) != TREE:
