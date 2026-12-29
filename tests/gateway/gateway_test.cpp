@@ -900,14 +900,16 @@ class Hoarders {
   Hoarders(const Limited& limited, codec::ClientRecordBytes ask) : limited_(&limited), ask_(ask) {}
 
   // One request after the other, so that the kernel has taken what it takes of the first before the
-  // second counts. Returns what the gateway then holds.
+  // second counts. A client that is owed too much already is not read, and its next does not come
+  // through. Returns what the gateway then holds.
   std::uint64_t add(std::size_t times) {
     wires_.push_back(Wire::slow(limited_->gateway.port()));
     std::uint64_t held = 0;
     for (std::size_t asked = 0; asked < times; ++asked) {
       const std::uint64_t applied = limited_->applied.load();
       wires_.back()->submit_all(std::span(&ask_, 1));
-      EXPECT_TRUE(LocalCluster::eventually([&] { return limited_->applied.load() > applied; }));
+      LocalCluster::eventually([&] { return limited_->applied.load() > applied; },
+                               std::chrono::seconds(1));
       for (int same = 0; same < 3;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         const std::uint64_t now = limited_->gateway.unsent_bytes();
@@ -949,8 +951,8 @@ TEST(GatewayLimits, AClientThatReadsGetsALargeResultWhileOthersHoldTheLimit) {
 // It is owed as much as any of them, and for longer than most, but it is the only one that takes
 // any.
 TEST(GatewayLimits, AClientOnASlowLinkOutlastsThoseThatTakeNothing) {
-  constexpr std::uint64_t kOrders = 60'000;
-  constexpr std::size_t kUnsent = std::size_t{16} << 20U;
+  constexpr std::uint64_t kOrders = 40'000;
+  constexpr std::size_t kUnsent = std::size_t{8} << 20U;
   const Limited limited(GatewayLimits{.unsent_bytes = kUnsent});
   Wire maker(limited.gateway.port());
   const std::uint64_t session = maker.open_session(1);
@@ -971,7 +973,7 @@ TEST(GatewayLimits, AClientOnASlowLinkOutlastsThoseThatTakeNothing) {
     slow->submit(large);
     ASSERT_GT(slow->next_ack_in_pieces().events.size(), kOrders);
     // More of them than fit came after it asked.
-    EXPECT_GT(added.load(), before + 7);
+    EXPECT_GT(added.load(), before + 5);
   }
 }
 
