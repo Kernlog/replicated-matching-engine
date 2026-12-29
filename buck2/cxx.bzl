@@ -59,7 +59,8 @@ def _pch_impl(ctx: AnalysisContext) -> list[Provider]:
         identifier = ctx.attrs.src.short_path,
         allow_cache_upload = True,
     )
-    return [DefaultInfo(pch)]
+    # Clang looks for the original header again wherever the precompiled one is used.
+    return [DefaultInfo(pch.with_associated_artifacts([ctx.attrs.src]))]
 
 # The prelude's cxx_precompiled_header works for libraries only: binaries ignore it without a word.
 rme_pch = rule(
