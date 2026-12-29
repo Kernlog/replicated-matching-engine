@@ -134,6 +134,27 @@ TEST(DiskTest, TornCrashKeepsOnlyAStrictPrefixOfUnsyncedWrites) {
   EXPECT_EQ(lengths.size(), 8U);
 }
 
+TEST(DiskTest, TornSnapshotDoesNotKeepALogThatDisagreesWithIt) {
+  bool kept_snapshot = false;
+  for (std::uint64_t seed = 1; seed <= 50; ++seed) {
+    Disk disk(seed);
+    disk.append(batch(1, 9, 1));
+    disk.sync();
+    disk.save_snapshot({Index(5), Term(3), {}});
+    disk.append(batch(6, 2, 3));
+    disk.crash(Crash::kTornTail);
+    if (disk.snapshot()) {
+      kept_snapshot = true;
+      for (const Entry& entry : disk.log()) {
+        EXPECT_EQ(entry.term, Term(3)) << seed;
+      }
+    } else {
+      EXPECT_EQ(disk.log().size(), 9U) << seed;
+    }
+  }
+  EXPECT_TRUE(kept_snapshot);
+}
+
 TEST(DiskTest, TornCrashWithNothingUnsyncedKeepsEverything) {
   Disk disk(1);
   disk.save(HardState{Term(4), NodeId(2)});

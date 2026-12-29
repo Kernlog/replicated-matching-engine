@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -20,7 +21,8 @@ namespace rme::sim {
 // book hash at every applied index) and per-node commit monotonicity.
 class Checker {
  public:
-  explicit Checker(std::size_t nodes) : commit_floor_(nodes), committed_at_wipe_(nodes) {}
+  explicit Checker(std::size_t nodes)
+      : commit_floor_(nodes), committed_at_wipe_(nodes), recovered_at_(nodes) {}
 
   void on_leader(consensus::NodeId node, consensus::Term term, const consensus::RaftLog& log);
   void on_leader_commit(consensus::Term term, consensus::Index commit,
@@ -29,7 +31,9 @@ class Checker {
   void on_restart(consensus::NodeId node);
   // The node lost its disk; it must not vote again before it holds what was committed by now.
   void on_wipe(consensus::NodeId node);
-  void on_recovered(consensus::NodeId node, consensus::Index commit);
+  void on_recovered(consensus::NodeId node, consensus::Term term, consensus::Index commit);
+  // The node would now restart as a voter, so its disk must hold what let it leave recovery.
+  void on_unmarked(consensus::NodeId node, const Disk& disk);
   // A commit needs a majority of voters holding the entry, however the acks for it were counted.
   void on_quorum(consensus::Index commit, std::size_t holders);
   // Whatever a message or an apply tells the outside world must be on the node's disk by then.
@@ -64,6 +68,8 @@ class Checker {
   std::vector<Committed> ledger_;
   std::vector<consensus::Index> commit_floor_;
   std::vector<consensus::Index> committed_at_wipe_;
+  // Term and commit index at which each node left recovery in its current run.
+  std::vector<std::optional<std::pair<consensus::Term, consensus::Index>>> recovered_at_;
   std::vector<std::string> violations_;
   std::map<std::pair<std::uint64_t, std::uint64_t>, consensus::Index> took_effect_;
 };

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -127,6 +128,70 @@ TEST(SelfAckTest, LeaderCountsItselfOnlyAfterPersist) {
   EXPECT_EQ(raft.commit(), committed);
   raft.persisted(index);
   EXPECT_EQ(raft.commit(), index);
+}
+
+// Storage that reports only what the test says is durable.
+struct ManualStorage {
+  std::vector<Write> writes;
+  std::uint64_t durable = 0;
+  void submit(Write write) { writes.push_back(std::move(write)); }
+  [[nodiscard]] std::uint64_t synced() const { return durable; }
+};
+
+TEST(ReadyQueueTest, RepliesWaitForTheirOwnWriteAndEveryEarlierOne) {
+  Raft raft(RaftConfig{.id = NodeId(1), .members = {NodeId(1), NodeId(2), NodeId(3)}});
+  ManualStorage storage;
+  Recorder recorder;
+  ReadyQueue queue;
+  const std::vector<Entry> one = {Entry{Term(1), Index(1), EntryType::kCommand, {}}};
+  raft.step({NodeId(2), NodeId(1), Term(1),
+             AppendRequest{Index(0), Term(0), one, Index(0), Incarnation(0)}});
+  queue.take(raft, storage, recorder);
+  // Acknowledges entry 1 again and writes nothing itself.
+  raft.step({NodeId(2), NodeId(1), Term(1),
+             AppendRequest{Index(1), Term(1), {}, Index(1), Incarnation(0)}});
+  queue.take(raft, storage, recorder);
+  EXPECT_EQ(storage.writes.size(), 1U);
+  EXPECT_FALSE(queue.release(raft, storage, recorder, recorder));
+  EXPECT_TRUE(recorder.events.empty());
+  storage.durable = 1;
+  EXPECT_TRUE(queue.release(raft, storage, recorder, recorder));
+  EXPECT_EQ(recorder.events, (std::vector<std::string>{"send", "send", "apply"}));
+}
+
+// The write of entries another leader replaced meanwhile completes after this node leads again.
+TEST(ReadyQueueTest, ReplacedEntriesDoNotCountTowardTheLeadersOwnMatch) {
+  Raft raft = leader_of_three();
+  ManualStorage storage;
+  Recorder recorder;
+  ReadyQueue queue;
+  const std::array command{std::byte{1}};
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_TRUE(raft.propose(command));
+    queue.take(raft, storage, recorder);
+  }
+  const Index before = raft.commit();
+  const std::uint64_t replaced = storage.writes.size();
+  const Term next = raft.term() + Term(1);
+  const std::vector<Entry> other = {Entry{next, before + Index(1), EntryType::kNoop, {}}};
+  raft.step({NodeId(2), NodeId(1), next,
+             AppendRequest{before, raft.log().at(before).term, other, before, Incarnation(0)}});
+  queue.take(raft, storage, recorder);
+  while (raft.role() != Role::kCandidate) {
+    raft.tick();
+  }
+  raft.step({NodeId(2), NodeId(1), raft.term(), VoteResponse{true, false}});
+  ASSERT_EQ(raft.role(), Role::kLeader);
+  ASSERT_TRUE(raft.propose(command));
+  queue.take(raft, storage, recorder);
+  raft.step({NodeId(2), NodeId(1), raft.term(),
+             AppendResponse{true, before + Index(2), Index(0), Term(0)}});
+  storage.durable = replaced;
+  queue.release(raft, storage, recorder, recorder);
+  EXPECT_EQ(raft.commit(), before);
+  storage.durable = storage.writes.size();
+  queue.release(raft, storage, recorder, recorder);
+  EXPECT_EQ(raft.commit(), before + Index(2));
 }
 
 TEST(SelfAckTest, FollowersAloneFormAMajorityBeforeLeaderFsync) {

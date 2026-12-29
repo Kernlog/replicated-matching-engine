@@ -311,8 +311,11 @@ void Cluster::process(std::size_t i) {
   }
   observe(i);
   if (lost_[i] && !raft.recovering()) {
-    checker_.on_recovered(raft.id(), raft.commit());
-    lost_[i] = !queues_[i].recovery_durable(raft, storage);
+    checker_.on_recovered(raft.id(), raft.term(), raft.commit());
+    if (queues_[i].recovery_durable(raft, storage)) {
+      lost_[i] = false;
+      checker_.on_unmarked(raft.id(), storage.disk());
+    }
   }
   if (queues_[i].compact(raft, storage, machines_[i].applied(), config_.workload.snapshot_every,
                          [&] { return machines_[i].snapshot(); })) {

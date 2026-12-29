@@ -45,6 +45,24 @@ TEST(ClusterTest, CrashesInsideSyncRecover) {
   EXPECT_GE(up, 2U);
 }
 
+TEST(ClusterTest, SlowSyncsAreSharedAndReplicasStillAgree) {
+  SimConfig config;
+  config.duration = Time(20'000);
+  config.workload.stop_at = Time(18'000);
+  config.heal_window = Time(0);
+  config.faults.crash_one_in = 0;
+  config.storage.max_sync = Time(60);
+  Cluster cluster(config);
+  const SimStats stats = cluster.run();
+  EXPECT_TRUE(stats.violations.empty()) << stats.violations.front();
+  EXPECT_GT(stats.writes, stats.syncs * 3 / 2);
+  EXPECT_GT(stats.clients.acked, 100U);
+  for (std::size_t i = 0; i < cluster.size(); ++i) {
+    EXPECT_EQ(cluster.machine(i).applied(), cluster.machine(0).applied()) << i;
+    EXPECT_EQ(cluster.machine(i).book_hash(), cluster.machine(0).book_hash()) << i;
+  }
+}
+
 TEST(ClusterTest, FiveNodesRun) {
   SimConfig config;
   config.nodes = 5;

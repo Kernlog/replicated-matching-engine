@@ -123,10 +123,10 @@ void Disk::tear() {
     durable_.snapshot = written_.snapshot;
     --kept;
     // As on a real restart, a log that disagrees with the snapshot does not outlive it.
-    const std::size_t at = durable_.snapshot ? durable_.snapshot->index.value() : 0;
-    if (durable_.entries.size() > at &&
-        durable_.entries[at - 1].term != written_.entries[at - 1].term) {
-      persist(at, {});
+    if (const auto& snapshot = durable_.snapshot;
+        snapshot && durable_.entries.size() > snapshot->index.value() &&
+        durable_.entries[snapshot->index.value() - 1].term != snapshot->term) {
+      persist(snapshot->index.value(), {});
     }
   }
   if (kept > 0) {

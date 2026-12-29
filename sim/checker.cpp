@@ -86,18 +86,34 @@ void Checker::on_commit(consensus::NodeId node, consensus::Index commit) {
 
 void Checker::on_restart(consensus::NodeId node) {
   commit_floor_.at(node.value() - 1) = consensus::Index(0);
+  recovered_at_.at(node.value() - 1).reset();
 }
 
 void Checker::on_wipe(consensus::NodeId node) {
   committed_at_wipe_.at(node.value() - 1) = consensus::Index(ledger_.size());
 }
 
-void Checker::on_recovered(consensus::NodeId node, consensus::Index commit) {
+void Checker::on_recovered(consensus::NodeId node, consensus::Term term, consensus::Index commit) {
+  auto& recovered_at = recovered_at_.at(node.value() - 1);
+  if (recovered_at) {
+    return;
+  }
+  recovered_at = {term, commit};
   const consensus::Index needed = committed_at_wipe_.at(node.value() - 1);
   if (commit < needed) {
     fail("recovery: node " + std::to_string(node.value()) + " votes again at commit " +
          std::to_string(commit.value()) + " but index " + std::to_string(needed.value()) +
          " was committed before it lost its disk");
+  }
+}
+
+void Checker::on_unmarked(consensus::NodeId node, const Disk& disk) {
+  const auto [term, commit] =
+      recovered_at_.at(node.value() - 1).value_or(std::pair<consensus::Term, consensus::Index>{});
+  const consensus::HardState& state = disk.state();
+  if (disk.last_index() < commit || state.term < term || (state.term == term && !state.vote)) {
+    fail("recovery: " + node_name(node) + " would restart as a voter without the state of term " +
+         std::to_string(term.value()) + at(commit) + " that ended its recovery");
   }
 }
 
