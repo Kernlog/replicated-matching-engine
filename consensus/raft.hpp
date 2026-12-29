@@ -99,6 +99,8 @@ class Raft {
     std::uint32_t snapshot_ticks = 0;
     std::uint32_t snapshot_wait = 0;
     bool answered = false;
+    // Where a rejection last sent next back to.
+    Index rewound = Index(0);
   };
 
   void check_quorum();

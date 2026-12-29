@@ -28,7 +28,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: `match` became `0 - 1`, and the leader tried to send a snapshot for an index below its log
 - Root cause: a rejection without a conflict hint (`conflict_index == 0`) went through the hint path and computed `hint - 1`
 - Fix: a rejection without a hint leaves progress alone; the next heartbeat probes again
-- Regression: `RecoveryTest.HintlessRejectionLeavesProgressAlone`; seed 29 in the sim suite, and seed 25401, which gets stuck when only the guard is removed from today's code
+- Regression: `RecoveryTest.HintlessRejectionLeavesProgressAlone`; seed 29 in the sim suite, and seed 2136, which gets stuck when only the guard is removed from today's code
 
 ## B-005: a recovered node helps elect a leader missing committed entries
 - Found by: 10,000 swarm seeds with wipes: 36 leader-completeness violations
@@ -98,7 +98,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: `LOST_STATE` was gone while the term, vote and entries that ended recovery were still queued for the storage thread. A crash in that window restarts the node with neither the marker nor the state, free to vote in terms it already voted in and without entries it helped commit
 - Root cause: the core removed the marker as soon as `Raft::recovering()` turned false, which happens inside `step()`, before the Ready that carries that state is even handed to storage
 - Fix: when Raft leaves recovery the core notes the sequence number of the last storage work handed out, and removes the marker once storage reports it synced; `NodeStatus::recovering` stays true until then
-- Regression: `Node.LostStateMarkerOutlivesTheWritesRecoveryDependsOn` (holds the disk back while recovery completes; without the fix the marker is already gone); the simulator runs the same code since it gained slow storage, and seed 14 fails without the fix
+- Regression: `Node.LostStateMarkerOutlivesTheWritesRecoveryDependsOn` (holds the disk back while recovery completes; without the fix the marker is already gone); the simulator runs the same code since it gained slow storage, and seed 43 fails without the fix
 
 ## B-015: the log was not compacted while the node stayed busy
 - Found by: reading the node's core loop, then the open-loop load generator at 20k commands/s on three local nodes: with `--snapshot-every 1000` the leader got more than 28,000 entries past its last snapshot
@@ -133,7 +133,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: a leader commits an entry that only it and a recovering follower hold (seeds 76 and 96), or a wiped node votes again without an entry it had helped commit (seeds 175 and 251)
 - Root cause: nothing told one run of a node from the next. A late ack of the earlier run cleared `recovering` or raised `match` for a node that no longer held the entry, and a commit index or a term sent before the loss could end recovery although it said nothing about what the node did in between. A vote given to the earlier run's log could also elect the new one
 - Fix: every start of a node draws a unique incarnation. A request names the run it is meant for and the answer repeats it, so the leader drops acks that answer an earlier run and starts over for a new one, votes count only for the run that asked, and recovery ends only on terms and a commit index sent to this run. The Raft frame type is now 2, so all nodes must be upgraded together
-- Regression: `RecoveryTest.LateAckFromAnEarlierRun*`, `RecoveryTest.TrafficMeantForAnEarlierRunCannotEndRecovery`, `RecoveryTest.TermsToldToAnEarlierRunCannotEndRecovery`, `RecoveryTest.VoteForAnEarlierRunDoesNotElectThisOne`; the four seeds in the sim suite. Since later changes to timing 76 and 251 no longer reach the bug; 229 still does for the commit and 175 for the recovery
+- Regression: `RecoveryTest.LateAckFromAnEarlierRun*`, `RecoveryTest.TrafficMeantForAnEarlierRunCannotEndRecovery`, `RecoveryTest.TermsToldToAnEarlierRunCannotEndRecovery`, `RecoveryTest.VoteForAnEarlierRunDoesNotElectThisOne`; the four seeds in the sim suite. Of these only 251 still reaches the bug since later changes to timing, for the commit; seed 294 does for the recovery
 
 ## B-020: a node that lost its hard state file starts over at term 0 and can vote twice
 - Found by: review of B-016 to B-018
@@ -204,3 +204,10 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Root cause: a frame holds 64 MB and nothing kept a snapshot below that. One entry can register over a thousand sessions, so the TTL of 2^20 entries does not bound their number, and each session stores its last result, which can hold an event for every order of the book: 26 sessions that each swept a full one are enough
 - Fix: the replica forgets the least recently used session past 524,288 of them, and drops the least recently used results past 524,288 events, which keeps the largest snapshot at 38 MB. The rule changes what an entry does, so the Raft frame type is now 3 and all nodes must be upgraded together
 - Regression: `StateLimits.*`, `Protocol.TheLargestStateFitsAFrame`, `ClusterTest.ReplicasAgreeOnWhatTheyForgetAtTheirLimits`, and a quarter of the simulator's seeds
+
+## B-030: one gap in a follower's log makes the leader send a window again for every request behind it
+- Found by: review of the fix for B-027, on three real nodes with a link of 30 ms that drops five times: up to 147 MB of 64 KB entries sent again
+- Symptom: after a dropped connection the leader repeats entries the follower already has, and the queue grows with every request that was on its way
+- Root cause: every request behind the gap is refused, and the leader moved back for each refusal as if it were news. Heartbeats answered in between ended the probe, so each time it had sent a whole window again
+- Fix: a refusal names the `prev_index` it answers. One at or past `next` was sent before the leader moved back and is ignored. So is one at or past the place it last moved back to, until an ack covers something sent since or an election timeout passes without one, which is how entries lost a second time are noticed. That timeout now also runs when only the end of a compacted log is missing; with nothing more to send, the leader would otherwise wait for good
+- Regression: `SlowLinkTest.OneGapIsFilledOnce`, `SlowLinkTest.EachStepBackSendsOneBatch`, `SlowLinkTest.StepsBackThroughManyTermsOverALongLinkSendOneBatchEach`, `SlowLinkTest.NothingLostStaysLostOnAnIdleLeader`
