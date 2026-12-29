@@ -19,6 +19,12 @@ runs:
       with:
         path: ~/.cache/rme-buck2
         key: buck2-${{ runner.os }}-${{ hashFiles('tools/buck2') }}
+    # Ubuntu denies user namespaces to unprivileged programs, and tools/buck2 needs one to take the
+    # network away from build actions. Failing here keeps it from building without.
+    - shell: bash
+      run: |
+        sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
+        unshare --user --net true
     - if: inputs.cache-key != ''
       uses: actions/cache/restore@v6
       with:

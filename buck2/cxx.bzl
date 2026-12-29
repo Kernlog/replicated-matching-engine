@@ -71,6 +71,9 @@ rme_pch = rule(
     },
 )
 
+# clang-tidy takes what a precompiled header declares for our code, so tools/buck2 tidy goes without.
+_TEST_PCH = [] if read_config("rme", "pch", "true") == "false" else ["-Xclang", "-include-pch", "-Xclang", "$(location //tests:test_pch)"]
+
 def _gtest_impl(ctx: AnalysisContext) -> list[Provider]:
     binary = ctx.attrs.binary[RunInfo]
     command = [binary]
@@ -91,6 +94,11 @@ def _gtest_impl(ctx: AnalysisContext) -> list[Provider]:
         ExternalRunnerTestInfo(
             type = "gtest",
             command = command,
+            default_executor = None if ctx.attrs.deterministic else CommandExecutorConfig(
+                local_enabled = True,
+                network_access = "all",
+                remote_enabled = False,
+            ),
             labels = ctx.attrs.labels,
             run_from_project_root = True,
             supports_test_execution_caching = False,
@@ -119,7 +127,7 @@ def rme_cxx_tests(srcs, deps, deterministic, **kwargs):
             name = name + "_bin",
             srcs = [src],
             deps = deps + ["//third_party:gtest_main"],
-            compiler_flags = _WARNINGS + ["-Xclang", "-include-pch", "-Xclang", "$(location //tests:test_pch)"],
+            compiler_flags = _WARNINGS + _TEST_PCH,
             **kwargs
         )
         _gtest(
