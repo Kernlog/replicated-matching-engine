@@ -146,8 +146,11 @@ void Node::run(const std::stop_token& stop) {
       busy = true;
     }
     busy = propose_commands() || busy;
-    busy = serve_snapshot() || busy;
-    if (const auto now = Clock::now(); now >= next_tick) {
+    const auto now = Clock::now();
+    if (now >= next_snapshot_) {
+      busy = serve_snapshot(now) || busy;
+    }
+    if (now >= next_tick) {
       raft_.tick();
       next_tick = std::max(next_tick + config_.tick, now);
       report_refused_matches(now);
@@ -200,11 +203,7 @@ bool Node::propose_commands() {
   }
 }
 
-bool Node::serve_snapshot() {
-  const auto begun = std::chrono::steady_clock::now();
-  if (begun < next_snapshot_) {
-    return false;
-  }
+bool Node::serve_snapshot(std::chrono::steady_clock::time_point begun) {
   const std::optional<SnapshotHandler> done = snapshots_.try_pop();
   if (!done) {
     return false;

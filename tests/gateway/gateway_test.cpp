@@ -41,6 +41,13 @@ class Wire {
   explicit Wire(std::uint16_t port) : Wire() { connect(port); }
   // Has its file, but no connection yet.
   Wire() : socket_(io_, asio::ip::tcp::v4()) {}
+  // Leaves what it is sent with the gateway, rather than in the kernel's buffers, until it reads.
+  static std::unique_ptr<Wire> slow(std::uint16_t port) {
+    auto wire = std::make_unique<Wire>();
+    wire->socket_.set_option(asio::socket_base::receive_buffer_size(4096));
+    wire->connect(port);
+    return wire;
+  }
 
   void connect(std::uint16_t port) { socket_.connect({asio::ip::make_address("127.0.0.1"), port}); }
 
@@ -78,13 +85,29 @@ class Wire {
     asio::write(socket_, asio::buffer(bytes.data(), bytes.size()));
   }
 
-  // The gateway has read all that was sent before once this returns, committed or not. Only for a
-  // connection that is owed nothing else.
-  void await_snapshot() {
+  void ask_snapshot() {
     std::vector<std::byte> request;
     io::encode_frame(static_cast<std::uint16_t>(FrameType::kSnapshotRequest), {}, request);
     write(request);
-    EXPECT_EQ(next_frame().first, static_cast<std::uint16_t>(FrameType::kSnapshot));
+  }
+
+  FeedSnapshot next_snapshot() {
+    const auto [type, body] = next_frame();
+    EXPECT_EQ(type, static_cast<std::uint16_t>(FrameType::kSnapshot));
+    return decode_snapshot(body).value_or(FeedSnapshot{});
+  }
+
+  // The gateway has read all that was sent before once this returns, committed or not. Only for a
+  // connection that is owed nothing else.
+  void await_snapshot() {
+    ask_snapshot();
+    next_snapshot();
+  }
+
+  // The next frame has begun to arrive.
+  void await_start() {
+    const std::span<std::byte> space = decoder_.writable();
+    decoder_.commit(socket_.read_some(asio::buffer(space.data(), 64)));
   }
 
   void hang_up() {
@@ -922,6 +945,124 @@ TEST(GatewayLimits, ClosesAConnectionWhoseClientTakesNothing) {
                                        3 * Gateway::kSilentTimeout));
   EXPECT_TRUE(answers(honest, session, 1));
   deaf.hang_up();
+}
+
+// A gateway whose snapshots are about 1 MB.
+struct GatewaySnapshots : ::testing::Test {
+  void start(GatewayLimits limits = {}) {
+    limited.emplace(limits);
+    Wire maker(port());
+    const std::uint64_t session = maker.open_session(1);
+    for (std::uint64_t seq = 1; seq <= kOrders;) {
+      std::vector<codec::ClientRecordBytes> orders;
+      for (; orders.size() < 1000; ++seq) {
+        orders.push_back(command(
+            session, seq, engine::LimitOrder{OrderId(seq), Side::kSell, Price(100), Qty(1)}));
+      }
+      ASSERT_EQ(maker.submit_all(orders), orders.size());
+      for (std::size_t i = 0; i < orders.size(); ++i) {
+        maker.next_ack();
+      }
+    }
+    maker.ask_snapshot();
+    const FeedSnapshot snapshot = maker.next_snapshot();
+    image = snapshot.image;
+    ASSERT_GT(image.size(), std::size_t{900'000});
+    ASSERT_TRUE(LocalCluster::eventually([&] { return unsent() == 0; }));
+  }
+  [[nodiscard]] std::uint16_t port() const { return limited->gateway.port(); }
+  [[nodiscard]] std::uint64_t unsent() const { return limited->gateway.unsent_bytes(); }
+
+  static constexpr std::uint64_t kOrders = 40'000;
+  std::optional<Limited> limited;
+  std::vector<std::byte> image;
+};
+
+TEST_F(GatewaySnapshots, OneServesAllThatWait) {
+  constexpr std::size_t kClients = 20;
+  start();
+  std::vector<std::unique_ptr<Wire>> clients;
+  while (clients.size() < kClients) {
+    clients.push_back(Wire::slow(port()));
+  }
+  for (const auto& client : clients) {
+    client->ask_snapshot();
+  }
+  for (const auto& client : clients) {
+    client->await_start();
+  }
+  // One for the first to ask, and one for the rest unless this machine is slow.
+  EXPECT_GE(unsent(), image.size());
+  EXPECT_LE(unsent(), 5 * (image.size() + 1024));
+  for (const auto& client : clients) {
+    EXPECT_EQ(client->next_snapshot().image, image);
+  }
+  EXPECT_TRUE(LocalCluster::eventually([&] { return unsent() == 0; }));
+}
+
+// A feed subscriber asks because it missed messages, so one from before them is no use to it.
+TEST_F(GatewaySnapshots, NoneIsOlderThanItsRequest) {
+  start();
+  std::atomic<bool> stop{false};
+  std::jthread others([&] {
+    Wire wire(port());
+    while (!stop.load()) {
+      wire.await_snapshot();
+    }
+  });
+  Wire wire(port());
+  const std::uint64_t session = wire.open_session(2);
+  for (std::uint64_t seq = 1; seq <= 50; ++seq) {
+    wire.submit(command(session, seq, engine::Cancel{OrderId(kOrders + 1)}));
+    const Ack ack = wire.next_ack();
+    wire.ask_snapshot();
+    EXPECT_GE(wire.next_snapshot().applied, ack.index);
+  }
+  stop.store(true);
+}
+
+TEST_F(GatewaySnapshots, ThoseLeftUnreadStayWithinTheLimit) {
+  constexpr std::size_t kUnsent = std::size_t{4} << 20U;
+  start(GatewayLimits{.unsent_bytes = kUnsent});
+  std::vector<std::unique_ptr<Wire>> deaf;
+  std::uint64_t most = 0;
+  while (deaf.size() < 12) {
+    deaf.push_back(Wire::slow(port()));
+    deaf.back()->ask_snapshot();
+    deaf.back()->await_start();
+    most = std::max(most, unsent());
+  }
+  EXPECT_GT(most, kUnsent / 2);
+  EXPECT_LE(most, kUnsent + 2 * (image.size() + 1024));
+  // The last to ask was not closed for what the others had left.
+  EXPECT_EQ(deaf.back()->next_snapshot().image, image);
+}
+
+// Building one holds the core, and nothing else is done meanwhile.
+TEST_F(GatewaySnapshots, LeaveTheCoreMostOfItsTime) {
+  start();
+  const std::optional<engine::Replica> replica = engine::Replica::restore(image);
+  ASSERT_TRUE(replica.has_value());
+  using Clock = std::chrono::steady_clock;
+  Clock::duration each = std::chrono::hours(1);
+  for (int i = 0; i < 20; ++i) {
+    const auto begun = Clock::now();
+    EXPECT_EQ(replica->snapshot().size(), image.size());  // NOLINT(*-unchecked-optional-access)
+    each = std::min(each, Clock::now() - begun);
+  }
+  int built = 0;
+  const auto begun = Clock::now();
+  while (Clock::now() - begun < std::chrono::seconds(1)) {
+    std::atomic<bool> done{false};
+    limited->node->request_snapshot(
+        [&](std::uint64_t, std::uint64_t, const std::vector<std::byte>&) { done.store(true); });
+    while (!done.load()) {
+      std::this_thread::yield();
+    }
+    ++built;
+  }
+  EXPECT_GT(built, 0);
+  EXPECT_LT(built * each, (Clock::now() - begun) / 4);
 }
 
 // Lowers the limit on open files to those open now.

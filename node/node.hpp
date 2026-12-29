@@ -122,7 +122,7 @@ class Node {
 
   void run(const std::stop_token& stop);
   bool propose_commands();
-  bool serve_snapshot();
+  bool serve_snapshot(std::chrono::steady_clock::time_point begun);
   void finish_recovery();
   void apply(const consensus::Entry& entry);
   void report_refused_matches(std::chrono::steady_clock::time_point now);
