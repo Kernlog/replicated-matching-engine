@@ -42,7 +42,7 @@ class Wire {
   explicit Wire(std::uint16_t port) : Wire() { connect(port); }
   // Has its file, but no connection yet.
   Wire() : socket_(io_, asio::ip::tcp::v4()) {}
-  // Leaves what it is sent with the gateway, rather than in the kernel's buffers, until it reads.
+  // Leaves little of what it is sent in its own buffer.
   static std::unique_ptr<Wire> slow(std::uint16_t port) {
     auto wire = std::make_unique<Wire>();
     wire->socket_.set_option(asio::socket_base::receive_buffer_size(4096));
@@ -103,12 +103,6 @@ class Wire {
   void await_snapshot() {
     ask_snapshot();
     next_snapshot();
-  }
-
-  // The next frame has begun to arrive.
-  void await_start() {
-    const std::span<std::byte> space = decoder_.writable();
-    decoder_.commit(socket_.read_some(asio::buffer(space.data(), 64)));
   }
 
   void hang_up() {
@@ -982,29 +976,46 @@ struct GatewaySnapshots : ::testing::Test {
   [[nodiscard]] std::uint16_t port() const { return limited->gateway.port(); }
   [[nodiscard]] std::uint64_t unsent() const { return limited->gateway.unsent_bytes(); }
 
+  // Asks without reading for more than the kernel's buffers take, so the gateway keeps the rest.
+  std::unique_ptr<Wire> deaf_client() const {
+    std::unique_ptr<Wire> wire = Wire::slow(port());
+    for (std::size_t i = 0; i < kAsked; ++i) {
+      wire->ask_snapshot();
+    }
+    return wire;
+  }
+  // What the gateway keeps once nobody takes any more.
+  [[nodiscard]] std::uint64_t settled() const {
+    std::uint64_t kept = 0;
+    for (int same = 0; same < 10;) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      const std::uint64_t now = unsent();
+      same = now == kept ? same + 1 : 0;
+      kept = now;
+    }
+    return kept;
+  }
+
   static constexpr std::uint64_t kOrders = 40'000;
+  static constexpr std::size_t kAsked = 10;
   std::optional<Limited> limited;
   std::vector<std::byte> image;
 };
 
 TEST_F(GatewaySnapshots, OneServesAllThatWait) {
-  constexpr std::size_t kClients = 20;
   start();
   std::vector<std::unique_ptr<Wire>> clients;
-  while (clients.size() < kClients) {
-    clients.push_back(Wire::slow(port()));
+  while (clients.size() < 20) {
+    clients.push_back(deaf_client());
   }
+  const std::uint64_t kept = settled();
+  EXPECT_GE(kept, image.size());
+  // One for all, but for those the kernel took more or less from.
+  EXPECT_LE(kept, 8 * (image.size() + 1024));
   for (const auto& client : clients) {
-    client->ask_snapshot();
-  }
-  for (const auto& client : clients) {
-    client->await_start();
-  }
-  // One for the first to ask, and one for the rest unless this machine is slow.
-  EXPECT_GE(unsent(), image.size());
-  EXPECT_LE(unsent(), 5 * (image.size() + 1024));
-  for (const auto& client : clients) {
-    EXPECT_EQ(client->next_snapshot().image, image);
+    for (std::size_t i = 0; i < kAsked; ++i) {
+      ASSERT_EQ(client->next_snapshot().image, image);
+    }
   }
   EXPECT_TRUE(LocalCluster::eventually([&] { return unsent() == 0; }));
 }
@@ -1036,15 +1047,15 @@ TEST_F(GatewaySnapshots, ThoseLeftUnreadStayWithinTheLimit) {
   std::vector<std::unique_ptr<Wire>> deaf;
   std::uint64_t most = 0;
   while (deaf.size() < 12) {
-    deaf.push_back(Wire::slow(port()));
-    deaf.back()->ask_snapshot();
-    deaf.back()->await_start();
-    most = std::max(most, unsent());
+    deaf.push_back(deaf_client());
+    most = std::max(most, settled());
   }
   EXPECT_GT(most, kUnsent / 2);
-  EXPECT_LE(most, kUnsent + 2 * (image.size() + 1024));
+  EXPECT_LE(most, kUnsent + image.size() + 1024);
   // The last to ask was not closed for what the others had left.
-  EXPECT_EQ(deaf.back()->next_snapshot().image, image);
+  for (std::size_t i = 0; i < kAsked; ++i) {
+    ASSERT_EQ(deaf.back()->next_snapshot().image, image);
+  }
 }
 
 // Building one holds the core, and nothing else is done meanwhile.
