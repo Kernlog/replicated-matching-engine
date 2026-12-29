@@ -3,6 +3,8 @@
 #include <gtest/gtest.h>
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
+#include <sys/resource.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -14,10 +16,12 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <ctime>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "io/frame.hpp"
@@ -217,6 +221,44 @@ TEST(Transport, PeerOnAnOlderVersionIsRefusedAndNamedOnce) {
             std::string::npos)
       << text;
   EXPECT_EQ(std::ranges::count(text, '\n'), 1) << text;
+}
+
+TEST(Transport, WaitsForAFreeFileWithoutSpinning) {
+  Inbox inbox;
+  Transport transport(NodeId(1), "127.0.0.1", 0,
+                      [&](Message&& message) { inbox.push(std::move(message)); });
+  transport.start();
+  asio::io_context io;
+  asio::ip::tcp::socket peer(io, asio::ip::tcp::v4());
+  const auto cpu_in_a_second = [] {
+    const std::clock_t before = std::clock();
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    return std::clock() - before;
+  };
+  const std::clock_t idle = cpu_in_a_second();
+
+  // As many files as are open now, and no more.
+  rlimit before{};
+  ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &before), 0);
+  const int next = ::dup(STDERR_FILENO);
+  ASSERT_GE(next, 0);
+  ::close(next);
+  rlimit none = before;
+  none.rlim_cur = static_cast<rlim_t>(next);
+  ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &none), 0);
+  asio::error_code error;
+  peer.connect({asio::ip::make_address("127.0.0.1"), transport.port()}, error);
+  const std::clock_t waiting = cpu_in_a_second();
+  ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &before), 0);
+  ASSERT_FALSE(error);
+  EXPECT_LT(waiting, idle + CLOCKS_PER_SEC / 2);
+
+  std::vector<std::byte> body;
+  encode_message(append(2, 1, 1), body);
+  std::vector<std::byte> frame;
+  encode_frame(kRaftFrame, body, frame);
+  asio::write(peer, asio::buffer(frame));
+  EXPECT_TRUE(inbox.wait_for(1));
 }
 
 TEST(Transport, DropsMessagesAddressedToAnotherNode) {
