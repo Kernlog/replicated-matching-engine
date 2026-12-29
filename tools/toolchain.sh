@@ -2,10 +2,11 @@
 # Lists what the toolchain adds to a build that no action declares: the tools and the libraries that
 # hold most of their code, the target, every system header we read, and every file a link reads.
 # tools/buck2 keys the cache by it. tools/check_reproducible.sh checks that no header is missing.
-# usage: tools/toolchain.sh CXX AR
+# With clang-tidy as a third tool the list covers what a check reads too.
+# usage: tools/toolchain.sh CXX AR [CLANG_TIDY]
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cxx=$1 ar=$2
+cxx=$1 ar=$2 tidy=${3:-}
 hash_files() { if linux; then xargs -0 sha256sum; else xargs -0 shasum -a 256; fi; }
 clean() { env -u CPATH -u C_INCLUDE_PATH -u CPLUS_INCLUDE_PATH -u LIBRARY_PATH "$cxx" "$@"; }
 linux() { [ "$(uname -s)" = Linux ]; }
@@ -41,10 +42,12 @@ linked() {
 list() {
   local ld libraries
   ld=$("$cxx" -print-prog-name="$(linux && echo ld.lld || echo ld)")
-  printf '%s\n' "$cxx" "$ar" "$ld"
+  printf '%s\n' "$cxx" "$ar" "$ld" ${tidy:+"$tidy"}
   headers
+  # It finds clang's own headers beside itself, which need not be the compiler's.
+  [ -z "$tidy" ] || find "$(dirname "$(realpath "$tidy")")/../lib/clang/" -path '*/include/*' -type f | sort
   if linux; then
-    ldd "$cxx" "$ar" "$ld" | sed -n 's|.* => \(/[^ ]*\).*|\1|p' | sort -u
+    ldd "$cxx" "$ar" "$ld" ${tidy:+"$tidy"} | sed -n 's|.* => \(/[^ ]*\).*|\1|p' | sort -u
     libraries=$(linked)
     [[ "$libraries" == *libc.so* && "$libraries" == *libstdc++* ]] || { echo "$0: cannot list what a link reads" >&2; exit 2; }
     printf '%s\n' "$libraries"
@@ -57,7 +60,7 @@ state() {
   sed -n 's|^[0-9a-f]\{64\}  \(/.*\)|\1|p' | while read -r file; do printf '%s\n%s\n' "$file" "${file%/*}"; done |
     sort -u | if linux; then xargs stat -L -c '%n %s %Z %i'; else xargs stat -L -f '%N %z %c %i'; fi
 }
-memo=${XDG_CACHE_HOME:-$HOME/.cache}/rme-buck2/toolchain-$({ echo "$cxx $ar $includes"; cat tools/toolchain.sh; } | git hash-object --stdin | cut -c1-16)
+memo=${XDG_CACHE_HOME:-$HOME/.cache}/rme-buck2/toolchain-$({ echo "$cxx $ar $tidy $includes"; cat tools/toolchain.sh; } | git hash-object --stdin | cut -c1-16)
 if [ -f "$memo" ] && [ "$(state < "$memo" 2>/dev/null)" = "$(cat "$memo.state" 2>/dev/null)" ]; then
   cat "$memo"
   exit
