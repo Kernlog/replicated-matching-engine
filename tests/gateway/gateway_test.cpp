@@ -309,7 +309,7 @@ TEST_F(GatewayBacklog, StaysBoundedForAClientThatNeverReads) {
 TEST_F(GatewayBacklog, LosesNoAckOfASlowClientThatCatchesUp) {
   Wire slow(cluster.client_port(1));
   const std::vector<codec::ClientRecordBytes> flood = cancels(slow.open_session(1), kFlood);
-  std::jthread sender([&] { EXPECT_EQ(slow.submit_all(flood), kFlood); });
+  const std::jthread sender([&] { EXPECT_EQ(slow.submit_all(flood), kFlood); });
   EXPECT_TRUE(LocalCluster::eventually([&] {
     return gateway->paused() == 1 && gateway->unsent_bytes() > Gateway::kPauseUnsentBytes;
   }));
@@ -338,8 +338,8 @@ TEST_F(GatewayBacklog, DisconnectsAClientWhoseFewCommandsOweTooMuch) {
   const codec::ClientRecordBytes sweep =
       command(session, 1, engine::MarketOrder{OrderId(kMakers + 1), Side::kBuy, Qty(kMakers)});
   greedy.submit_all(std::vector<codec::ClientRecordBytes>(kResends, sweep));
-  EXPECT_TRUE(LocalCluster::eventually([&] { return gateway->routes() == 1; }));
-  EXPECT_EQ(gateway->unsent_bytes(), 0U);
+  EXPECT_TRUE(LocalCluster::eventually(
+      [&] { return gateway->routes() == 1 && gateway->unsent_bytes() == 0; }));
 
   // The acks still owed to the old connection follow the session, but must not cost it the new one.
   Wire again(cluster.client_port(1));
