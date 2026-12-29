@@ -44,14 +44,14 @@ MarketOrder sweep(std::uint64_t id, std::int64_t qty) {
   return {OrderId(id), Side::kBuy, Qty(qty)};
 }
 
-std::vector<Outcome> apply(Replica& replica, const Bytes& entry) {
+std::vector<Outcome> run(Replica& replica, const Bytes& entry) {
   std::vector<Outcome> out;
   replica.apply(replica.applied_index() + 1, entry, out);
   return out;
 }
 
 Outcome apply_one(Replica& replica, const codec::ClientRecordBytes& record) {
-  const std::vector<Outcome> out = apply(replica, batch({record}));
+  const std::vector<Outcome> out = run(replica, batch({record}));
   EXPECT_EQ(out.size(), 1U);
   return out.empty() ? Outcome{} : out.front();
 }
@@ -85,7 +85,7 @@ TEST(StateLimits, OneEntryCannotOpenMoreSessionsThanAreKept) {
     const codec::ClientRecordBytes record = codec::encode_register();
     flood.insert(flood.end(), record.begin(), record.end());
   }
-  const std::vector<Outcome> opened = apply(replica, flood);
+  const std::vector<Outcome> opened = run(replica, flood);
   ASSERT_EQ(opened.size(), 1000U);
   EXPECT_LE(replica.snapshot().size(), max_snapshot_bytes(config));
   EXPECT_EQ(apply_one(replica, from(opened.at(995).client, 1, sell(1))).result,
@@ -144,14 +144,14 @@ TEST(StateLimits, ResultsOfOneEntryAreDroppedAsAfterARestore) {
   const auto cancel = [](std::uint64_t client, std::uint64_t seq) {
     return from(client, seq, Cancel{OrderId(1)});
   };
-  apply(replica, batch({cancel(middle, 1), cancel(high, 1), cancel(low, 1), cancel(low, 2)}));
+  run(replica, batch({cancel(middle, 1), cancel(high, 1), cancel(low, 1), cancel(low, 2)}));
   EXPECT_LE(replica.snapshot().size(), max_snapshot_bytes(config));
   std::optional<Replica> restored = Replica::restore(replica.snapshot(), config);
   if (!restored) {
     FAIL() << "valid snapshot rejected";
   }
   const Bytes next = batch({cancel(middle, 2), cancel(low, 3), cancel(high, 2), cancel(low, 3)});
-  EXPECT_EQ(apply(*restored, next), apply(replica, next));
+  EXPECT_EQ(run(*restored, next), run(replica, next));
   EXPECT_EQ(restored->snapshot(), replica.snapshot());
 }
 
