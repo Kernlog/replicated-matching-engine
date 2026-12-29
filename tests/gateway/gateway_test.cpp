@@ -888,6 +888,7 @@ TEST(GatewayLimits, KeepsAClientOwedLittleWhileAnotherHoldsTheLimit) {
   }
   ASSERT_TRUE(held());
   std::vector<codec::ClientRecordBytes> more;
+  more.reserve(500);
   for (int i = 0; i < 500; ++i) {
     more.push_back(command(session, ++seq, engine::Cancel{OrderId(1)}));
   }
