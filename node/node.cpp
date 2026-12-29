@@ -157,7 +157,7 @@ void Node::run(const std::stop_token& stop) {
     if (busy) {
       publish();
       idle = 0;
-    } else if (++idle == 1) {
+    } else if (++idle == 1 && config_.publish_hash) {
       published_.replica_hash.store(replica_.hash(), std::memory_order_relaxed);
     } else if (config_.busy_poll || idle < kSpinsBeforeSleep) {
       cpu_relax();
@@ -224,18 +224,27 @@ io::StorageThread& Node::storage_thread() noexcept {
   return *storage_thread_;  // NOLINT(bugprone-unchecked-optional-access)
 }
 
-// The image must be taken at the index Raft reports as applied, so compaction waits until every
-// handed-out entry has been applied. The snapshot goes through the storage thread like any other
-// write; until it is durable a restart replays the log the snapshot replaces.
+// Raft counts an entry as applied once it is handed out, but the replica applies it only when
+// storage has synced everything before it. Under load something is always held, so the log is cut
+// where the replica is: the image matches that index, and every entry dropped is already durable.
+// The snapshot goes through the storage thread like any other write; until it is durable a restart
+// replays the log the snapshot replaces.
 void Node::maybe_compact() {
-  if (config_.snapshot_every == 0 || !held_.empty() ||
-      (raft_.applied() - raft_.log().snapshot_index()).value() < config_.snapshot_every) {
+  const consensus::Index applied(replica_.applied_index());
+  const consensus::Index compacted = raft_.log().snapshot_index();
+  // The replica is behind the log's snapshot point while an installed snapshot is held.
+  if (config_.snapshot_every == 0 || applied <= compacted ||
+      (applied - compacted).value() < config_.snapshot_every) {
     return;
   }
-  RME_ASSERT(replica_.applied_index() == raft_.applied().value());
+  // Cutting entries a live follower is about to be sent would cost it a snapshot; one that is down
+  // or slow holds the cut back for one more interval at most.
+  if (!raft_.sent_to_all(applied) && (applied - compacted).value() < 2 * config_.snapshot_every) {
+    return;
+  }
   io::StorageWork work;
   work.seq = ++seq_;
-  work.snapshot = raft_.compact(replica_.snapshot());
+  work.snapshot = raft_.compact(applied, replica_.snapshot());
   storage_thread().submit(std::move(work));
 }
 

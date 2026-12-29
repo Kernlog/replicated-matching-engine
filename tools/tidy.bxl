@@ -1,0 +1,48 @@
+load("@prelude//cxx:comp_db.bzl", "CxxCompilationDbInfo")
+
+# The prelude has this action too, but does not make the .clang-tidy files inputs of it, so a pass
+# would outlive a change to them.
+def _configs(ctx: bxl.Context, src: str) -> list[Artifact]:
+    """The .clang-tidy files that clang-tidy looks for: in the source's directory and those above."""
+    parts = src.split("/")[:-1]
+    paths = ["/".join(parts[:depth] + [".clang-tidy"]) for depth in range(len(parts) + 1)]
+    return [ctx.fs.source(path) for path in paths if ctx.fs.exists(path)]
+
+def _impl(ctx: bxl.Context):
+    actions = ctx.bxl_actions().actions
+    for label, analysis in ctx.analysis(ctx.configured_targets("//...")).items():
+        info = analysis.providers().get(CxxCompilationDbInfo)
+        if not info or label.package == "third_party":
+            continue
+        for src, compile in info.info.items():
+            if compile.is_header:
+                continue
+            path = ctx.fs.project_rel_path(src)
+            log = actions.declare_output(path + ".log")
+            actions.run(
+                [
+                    info.toolchain.internal_tools.clang_tidy_wrapper,
+                    cmd_args(log.as_output(), format = "--output={}"),
+                    "--clang-tidy=" + ctx.cli_args.tool,
+                    cmd_args(src, format = "--source={}"),
+                    "--",
+                    compile.cxx_compile_cmd.base_compile_cmd,
+                    compile.cxx_compile_cmd.argsfile.cmd_form,
+                    compile.args,
+                    cmd_args(hidden = _configs(ctx, path)),
+                ],
+                category = "clang_tidy",
+                identifier = path,
+                env = {"RME_TIDY_ID": ctx.cli_args.id},
+                allow_cache_upload = True,
+            )
+            ctx.output.ensure(log)
+
+tidy = bxl_main(
+    doc = "Runs clang-tidy on every source file that //... compiles, one cached action each.",
+    impl = _impl,
+    cli_args = {
+        "id": cli_args.string(doc = "identity of clang-tidy, for the cache key"),
+        "tool": cli_args.string(doc = "absolute path of clang-tidy"),
+    },
+)

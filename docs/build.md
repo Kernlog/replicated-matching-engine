@@ -7,14 +7,15 @@ tools/buck2 build //...                                   # everything this plat
 tools/buck2 test //tests/...                              # every test
 tools/buck2 test --target-platforms //buck2:tsan //tests/...   # or :asan, :fuzz
 tools/buck2 run //tools:sim -- --seeds 1..100
+tools/buck2 tidy                                          # clang-tidy on every file
 ```
 
 `release` is optimized without link-time optimization, which keeps a small edit to about a second
 instead of most of a minute. `lto` adds it, for binaries that ship or are benchmarked; CI tests both.
 
 `tools/buck2` downloads a pinned Buck2, checked by hash. It needs clang 18, lld 18, zstd and
-python3 on Linux (`clang-18 lld-18 llvm-18 zstd`). On macOS `//...` covers the engine, consensus and
-the simulator, and skips what uses Linux system calls.
+python3 on Linux (`clang-18 clang-tidy-18 lld-18 llvm-18 zstd`). On macOS `//...` covers the engine,
+consensus and the simulator, and skips what uses Linux system calls.
 
 ## Layout
 
@@ -23,6 +24,7 @@ the simulator, and skips what uses Linux system calls.
 | `buck2/toolchains/BUCK` | the compiler, and the flags of each mode |
 | `buck2/BUCK` | the modes (`release`, `lto`, `asan`, `tsan`, `fuzz`) and where actions run |
 | `buck2/cxx.bzl` | `rme_cxx_library`, `rme_cxx_binary`, `rme_cxx_tests`: our warnings and cache policy |
+| `tools/tidy.bxl` | the clang-tidy action of each source file |
 | `third_party/BUCK` | the releases vcpkg's baseline uses, pinned by content, without its patches |
 | `*/BUCK` | targets; a header is visible only to targets that depend on the one that owns it |
 
@@ -39,16 +41,21 @@ bazel-remote --dir ~/.cache/rme-build-cache --max_size 5 --grpc_address 127.0.0.
 `.buckconfig.local`. What keeps it safe:
 
 - **A new toolchain gets new keys.** Commands name their tools but a key does not cover what those
-  tools are, so `tools/buck2` hashes the compiler, linker, archiver and the system headers into
-  every compile and link. Plain `buck2` passes no hash and gets no cache.
+  tools are, so `tools/toolchain.sh` lists them with the libraries that hold their code, the system
+  headers and every file a link reads, and `tools/buck2` puts a hash of that list into every compile,
+  link and cached test run. Plain `buck2` passes no hash and gets no cache.
 - **The environment stays out.** Compilers read variables such as `CPATH`, which no key covers, so
   `tools/buck2` starts its own daemon with a fixed environment.
+- **Build actions have no network** on Linux, so none can fetch what its key does not name.
+  `//tests/sandbox:no_network` is an action that tries. Tests marked `deterministic = False` keep it.
 - **A missing cache costs nothing.** Buck2 waits forever for a server that does not answer, so
   `tools/buck2` greets it first and builds without a cache if it stays silent. If the server dies
   during a build, interrupt it and set `RME_CACHE=off`.
 - **Only `main` writes in CI.** Pull requests read what `main` built.
-- **Reproducibility is checked every night.** `tools/check_reproducible.sh` builds `//...` twice in
-  release mode, in two directories, and compares every target's output byte for byte.
+- **Keys are checked every night.** `tools/check_reproducible.sh MODE` builds `//...` twice, in two
+  directories, and compares every target's output byte for byte. It also fails if a compile or a link
+  read a file outside the tree that `tools/toolchain.sh` does not list. It runs in every mode, since
+  the sanitizers bring files of their own.
 
 ## Tests
 
@@ -64,6 +71,23 @@ Tests do not see your environment. To replay a seed, run the binary:
 `RME_SEED=7 tools/buck2 run //tests/engine:differential_test_bin`.
 
 A flaky test is a bug in the test or the code and is fixed, not retried.
+
+## clang-tidy
+
+`tools/buck2 tidy` checks every file `//...` compiles, with the flags of its compile and one action
+per file. A pass comes from the cache until an input changes: the source, a header of a library it
+depends on, a flag, the toolchain, or
+
+- a `.clang-tidy` in the file's directory or above it, one that is added later included
+- clang-tidy itself, the libraries it loads and its built-in headers
+
+A finding fails the build and is never cached. Buck2's own C++ rules can run clang-tidy too, but
+their key leaves out `.clang-tidy`, so a pass would outlive a stricter configuration;
+`tools/tidy.bxl` runs their wrapper with their compile command and adds the missing inputs.
+
+Two limits. A header is an input of every file that may include it, not only of those that do, so a
+change to one in `core` checks everything again. And headers are read through `buck-out`, so naming
+rules for them come from the root `.clang-tidy` only; other checks follow the source file.
 
 ## Where build time goes
 

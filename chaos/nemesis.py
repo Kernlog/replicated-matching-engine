@@ -44,9 +44,11 @@ def ip_of(node):
 
 
 class Nemesis:
-    def __init__(self, rng, log):
+    def __init__(self, rng, log, out):
         self.rng = rng
         self.log = log
+        self.out = out
+        self.wipes = 0
         self.start = time.monotonic()
 
     def note(self, what):
@@ -92,6 +94,9 @@ class Nemesis:
             return lambda: None
         node = self.rng.choice(NODES)
         sh("docker", "kill", "-s", "KILL", container(node), check=False)
+        # With compaction on, this disk may hold the last record of some committed entries.
+        self.wipes += 1
+        sh("docker", "compose", "cp", f"{node}:/data", str(self.out / f"wiped-{self.wipes}-{node}"))
         volume(node, "rm -rf /data/* && touch /data/LOST_STATE")
         self.note(f"wipe {node}")
         return lambda: (sh("docker", "compose", "start", node), self.note(f"start {node}"))
@@ -114,7 +119,7 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     rng = random.Random(args.seed)
     with open(args.out / "nemesis.tsv", "w") as log:
-        nemesis = Nemesis(rng, log)
+        nemesis = Nemesis(rng, log, args.out)
         faults = [getattr(nemesis, name) for name in args.faults.split(",")]
         deadline = time.monotonic() + args.seconds
         while time.monotonic() < deadline:
