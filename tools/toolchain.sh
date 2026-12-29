@@ -17,7 +17,7 @@ includes=$({
     grep -rhoE '^#include <[^>]+>' --include='*.[ch]pp' --exclude-dir={buck-out,build,vcpkg,vcpkg_installed} .
   printf '#include <%s>\n' bits/stdc++.h coroutine cxxabi.h experimental/{source_location,string_view} \
     linux/{futex,version}.h net/if.h netdb.h netinet/tcp.h poll.h regex.h sanitizer/common_interface_defs.h stdio.h \
-    sys/{epoll,eventfd,ioctl,personality,stat,timerfd,un,wait}.h
+    sys/{epoll,eventfd,ioctl,personality,stat,timerfd,un,wait}.h termios.h
 } | sort -u)
 
 # As C++ and, for the C files of a dependency, as C: the C library's headers differ between them.
