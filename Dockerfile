@@ -31,7 +31,8 @@ COPY --from=runtime /var/lib/dpkg/status.d /status.d
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN RME_CACHE=off tools/buck2 cquery --target-platforms //buck2:lto "kind('^http_archive$', deps(//node:rme_node))" \
       --json --output-attribute "^(urls|sha256)$" \
-    | python3 tools/sbom.py /out/release/rme_node /status.d > /out/release/rme_node.cdx.json
+    | python3 tools/sbom.py /out/release/rme_node /status.d > /out/release/rme_node.cdx.json \
+    && RME_CACHE=off tools/licenses.sh > /out/release/LICENSES.txt
 
 # What tools/release.sh takes out: the files to ship, and the tools that test them.
 FROM scratch AS release
@@ -47,6 +48,7 @@ LABEL org.opencontainers.image.source=https://github.com/Kernlog/replicated-matc
 # The uid that owns every data volume written so far.
 COPY --from=build --chown=10001:10001 /out/data /data
 COPY --from=build /out/release/rme_node /usr/local/bin/rme_node
+COPY --from=sbom /out/release/LICENSES.txt /usr/share/doc/rme_node/LICENSES.txt
 USER 10001:10001
 EXPOSE 7000 7100
 HEALTHCHECK --interval=10s --timeout=2s --start-period=30s --start-interval=1s \
