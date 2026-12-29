@@ -73,6 +73,12 @@ SimConfig swarm(std::uint64_t seed) {
     config.storage.max_stall = Time(election * (1 + storage.below(8)));
     config.storage.batch_one_in = static_cast<std::uint32_t>(2 + storage.below(8));
   }
+  // Likewise, with a constant that leaves it off for every seed pinned in the tests. An entry holds
+  // up to 24 commands of 48 bytes.
+  Rng size(seed ^ 0x007B007B007B007BULL);
+  if (size.chance(1, 4) && config.workload.snapshot_every != 0) {
+    config.workload.snapshot_every_bytes = 1024 + size.below(32'768);
+  }
   return config;
 }
 
@@ -96,6 +102,7 @@ std::string describe(const SimConfig& config) {
          std::to_string(config.storage.batch_one_in) +
          " clients=" + std::to_string(config.workload.clients.count) +
          " snapshot_every=" + std::to_string(config.workload.snapshot_every) +
+         " snapshot_every_bytes=" + std::to_string(config.workload.snapshot_every_bytes) +
          " propose=" + std::to_string(config.workload.propose_per_mille) + "/1000" +
          " election=" + std::to_string(config.raft.election_ticks) +
          " per_append=" + std::to_string(config.raft.max_entries_per_append) +

@@ -35,6 +35,8 @@ class Checker {
   void on_recovered(consensus::NodeId node, consensus::Term term, consensus::Index commit);
   // The node would now restart as a voter, so its disk must hold what let it leave recovery.
   void on_unmarked(consensus::NodeId node, const Disk& disk);
+  // The bytes a node counted towards its next cut must be what the cut takes from its log.
+  void on_cut(const consensus::Raft& raft, consensus::Index applied, std::uint64_t counted);
   // A commit needs a majority of voters holding the entry, however the acks for it were counted.
   void on_quorum(consensus::Index commit, std::size_t holders);
   // Whatever a message or an apply tells the outside world must be on the node's disk by then.

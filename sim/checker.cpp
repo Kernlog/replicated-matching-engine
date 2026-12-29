@@ -117,6 +117,18 @@ void Checker::on_unmarked(consensus::NodeId node, const Disk& disk) {
   }
 }
 
+void Checker::on_cut(const consensus::Raft& raft, consensus::Index applied, std::uint64_t counted) {
+  std::uint64_t held = 0;
+  for (consensus::Index i = raft.log().snapshot_index() + consensus::Index(1); i <= applied;
+       i += consensus::Index(1)) {
+    held += sizeof(consensus::Entry) + raft.log().at(i).data.size();
+  }
+  if (counted != held) {
+    fail("compaction: " + node_name(raft.id()) + " counted " + std::to_string(counted) +
+         " bytes for a cut of " + std::to_string(held) + at(applied));
+  }
+}
+
 void Checker::on_quorum(consensus::Index commit, std::size_t holders) {
   if (holders * 2 <= commit_floor_.size()) {
     fail("commit quorum: index " + std::to_string(commit.value()) + " committed with " +

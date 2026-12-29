@@ -80,6 +80,24 @@ TEST(BatchingTest, LeaderRefusesProposalsPastTheUncommittedLimit) {
   EXPECT_TRUE(cluster.node(leader).propose(payload));
 }
 
+TEST(BatchingTest, EntriesHoldNoSpareCapacity) {
+  Raft raft(RaftConfig{.id = NodeId(1), .members = {NodeId(1)}});
+  while (raft.role() != Role::kLeader) {
+    raft.tick();
+  }
+  for (std::size_t size = 1; size <= 1000; ++size) {
+    const std::vector<std::byte> payload(size);
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_TRUE(raft.propose(payload));
+    }
+    const Ready ready = raft.ready();
+    raft.persisted(raft.log().last_index());
+    const std::vector<std::byte>& data = raft.log().at(raft.log().last_index()).data;
+    ASSERT_EQ(data.size(), 3 * size);
+    ASSERT_EQ(data.capacity(), data.size());
+  }
+}
+
 TEST(BatchingTest, MalformedBatchVisitsNothing) {
   std::vector<std::byte> batch;
   for (const auto& command : commands(3)) {
