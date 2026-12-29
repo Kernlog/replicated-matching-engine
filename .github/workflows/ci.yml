@@ -113,7 +113,6 @@ jobs:
       - uses: ./.github/actions/buck2
         with:
           cache-key: build-cache-tidy
-      - run: sudo apt-get install -y -q clang-tidy-18 libtinfo6 libzstd1
       - run: tools/buck2 tidy
       - if: github.ref == 'refs/heads/main'
         uses: actions/cache/save@v6
@@ -211,7 +210,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update -q && sudo apt-get install -y -q clang-format-18
       - run: git ls-files '*.cpp' '*.hpp' | xargs -r clang-format-18 --dry-run --Werror
       - run: tools/check_determinism.sh
       - run: python3 -m unittest discover -s tools -p '*_test.py'

@@ -1,5 +1,5 @@
 name: buck2
-description: Install the toolchain and start a build cache on this runner
+description: Start a build cache on this runner
 inputs:
   cache-key:
     description: Restores the newest saved cache under this key; empty starts with none
@@ -7,13 +7,9 @@ inputs:
 runs:
   using: composite
   steps:
-    # Everything tools/toolchain.sh lists: the runner's image lags behind the archive, which would
-    # leave each image version with its own cache keys. tools/buck2 fetches the compiler itself, which
-    # takes 4 s and checks it; restoring it from a cache would take 2 s.
-    - shell: bash
-      run: |
-        sudo apt-get update -q
-        sudo apt-get install -y -q zstd $(tools/llvm.py packages)
+    # No packages: the runner's image has all that tools/llvm.py lists, and the package server can take
+    # half an hour. The image's C and C++ libraries are part of the cache's keys, so a new image that
+    # brings others builds everything once.
     - uses: actions/cache@v6
       with:
         path: ~/.cache/rme-buck2
