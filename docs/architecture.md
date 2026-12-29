@@ -53,6 +53,9 @@ on separate 128-byte lines, acquire/release only, batch push and pop.
 4. An ack leaves only after the command's entry is applied on the leader. Retries carry the same
    (session, seq); the replica answers a duplicate from the session cache with the original events.
 
+Rules 1 and 2 live in `ReadyQueue` (`consensus/node.hpp`). The node runs it over its storage thread,
+the simulator over a fake disk whose syncs take time, cover several writes and can be torn.
+
 ## Storage
 
 - WAL segments are preallocated, written with one `pwritev` per batch and made durable with
