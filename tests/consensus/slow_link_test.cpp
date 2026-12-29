@@ -86,7 +86,7 @@ struct SlowLink {
   bool connected = false;
   // Answers take this long to come back.
   int reply_ticks = 0;
-  std::deque<std::pair<int, Message>> replies{};
+  std::deque<std::pair<int, Message>> replies;
   int now = 0;
   int repeats = 0;
   int snapshots = 0;
@@ -129,7 +129,8 @@ struct SlowLink {
       if (const auto* append = std::get_if<AppendRequest>(&message.body)) {
         for (const Entry& entry : append->entries) {
           const RaftLog& log = follower.raft.log();
-          repeats += entry.index <= log.snapshot_index() || log.matches(entry.index, entry.term);
+          repeats +=
+              entry.index <= log.snapshot_index() || log.matches(entry.index, entry.term) ? 1 : 0;
         }
       }
       follower.raft.step(message);
