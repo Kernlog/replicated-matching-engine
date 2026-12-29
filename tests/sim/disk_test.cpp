@@ -108,7 +108,7 @@ TEST(DiskTest, CrashUndoesAnUnsyncedTruncation) {
   EXPECT_EQ(disk.entries(), batch(1, 5, 1));
 }
 
-TEST(DiskTest, TornCrashKeepsOnlyAStrictPrefixOfUnsyncedWrites) {
+TEST(DiskTest, TornCrashKeepsAPrefixOfUnsyncedWritesUpToAllOfThem) {
   const HardState old_state{Term(1), NodeId(1)};
   const HardState new_state{Term(2), NodeId(2)};
   const std::vector<Entry> written = concat(batch(1, 2, 1), batch(3, 8, 2));
@@ -124,14 +124,14 @@ TEST(DiskTest, TornCrashKeepsOnlyAStrictPrefixOfUnsyncedWrites) {
 
     const std::vector<Entry>& kept = disk.entries();
     ASSERT_GE(kept.size(), 2U);
-    ASSERT_LT(kept.size(), written.size());
+    ASSERT_LE(kept.size(), written.size());
     EXPECT_TRUE(std::equal(kept.begin(), kept.end(), written.begin()));
     if (kept.size() > 2) {
       EXPECT_EQ(disk.state(), new_state);
     }
     lengths.insert(kept.size());
   }
-  EXPECT_EQ(lengths.size(), 8U);
+  EXPECT_EQ(lengths.size(), 9U);
 }
 
 TEST(DiskTest, TornSnapshotDoesNotKeepALogThatDisagreesWithIt) {

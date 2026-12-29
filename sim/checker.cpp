@@ -125,7 +125,8 @@ void Checker::on_quorum(consensus::Index commit, std::size_t holders) {
   }
 }
 
-void Checker::on_send(const consensus::Message& message, const Disk& disk) {
+void Checker::on_send(const consensus::Message& message, const consensus::Raft& raft,
+                      const Disk& disk) {
   const auto* request = std::get_if<consensus::VoteRequest>(&message.body);
   const auto* vote = std::get_if<consensus::VoteResponse>(&message.body);
   const auto* ack = std::get_if<consensus::AppendResponse>(&message.body);
@@ -141,8 +142,15 @@ void Checker::on_send(const consensus::Message& message, const Disk& disk) {
   } else if ((request != nullptr && state.vote != message.from) ||
              (vote != nullptr && vote->granted && state.vote != message.to)) {
     missing = "its vote";
-  } else if (ack != nullptr && ack->success && disk.last_index() < ack->match) {
-    missing = "the entries it acknowledges";
+  } else if (ack != nullptr && ack->success) {
+    // Within its term a follower never replaces what it acknowledged, so its log still tells which
+    // entry that was, unless it has been compacted.
+    const auto term = raft.term() == message.term && ack->match > consensus::Index(0)
+                          ? raft.log().term_at(ack->match)
+                          : std::nullopt;
+    if (term ? !disk.holds(ack->match, *term) : disk.last_index() < ack->match) {
+      missing = "the entries it acknowledges";
+    }
   }
   if (missing != nullptr) {
     fail("durability order: " + node_name(message.from) + " sent a message of term " +

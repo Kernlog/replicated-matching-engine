@@ -26,7 +26,7 @@ std::vector<consensus::NodeId> member_ids(std::uint32_t count) {
 }  // namespace
 
 void Cluster::Wire::send(consensus::Message&& message) const {
-  checker->on_send(message, *disk);
+  checker->on_send(message, *raft, *disk);
   network->send(std::move(message));
 }
 
@@ -166,14 +166,17 @@ bool Cluster::caught_up() const {
 
 // Every node has caught up and votes again.
 bool Cluster::recovered() const {
-  return caught_up() && !std::ranges::any_of(nodes_, [&](const consensus::Raft& node) {
-           return overdue_recovery(node);
-         });
+  for (std::size_t i = 0; i < nodes_.size(); ++i) {
+    if (in_recovery(i)) {
+      return false;
+    }
+  }
+  return caught_up();
 }
 
-// Without snapshots a wiped node replays the whole log first, which can outlast the window.
-bool Cluster::overdue_recovery(const consensus::Raft& node) const {
-  return config_.workload.snapshot_every != 0 && node.recovering();
+// Raft has not left recovery, or a restart would still find the node marked as recovering.
+bool Cluster::in_recovery(std::size_t i) const {
+  return nodes_[i].recovering() || lost_[i];
 }
 
 // A majority must have recovered when the window ends. Any other node may still be replaying a long
@@ -183,7 +186,7 @@ void Cluster::check_liveness() {
   std::size_t past = 0;
   for (std::size_t i = 0; i < machines_.size(); ++i) {
     const bool idle = progressed_at_[i] + kStuckAfter <= queue_.now();
-    if (idle && overdue_recovery(nodes_[i])) {
+    if (idle && in_recovery(i)) {
       stats_.violations.push_back("liveness: node " + std::to_string(i + 1) +
                                   " is still recovering");
     }
@@ -297,7 +300,7 @@ void Cluster::process(std::size_t i) {
   }
   observe(i);
   const std::uint64_t before = machines_[i].applied().value();
-  Wire wire{&network_, &storage.disk(), &checker_};
+  Wire wire{&network_, &storage.disk(), &checker_, &raft};
   Applier applier{&machines_[i], &storage.disk(), &checker_,
                   &clients_,     raft.id(),       raft.role() == consensus::Role::kLeader};
   if (raft.has_ready()) {
@@ -324,7 +327,7 @@ void Cluster::process(std::size_t i) {
 }
 
 bool Cluster::sync(std::size_t i) {
-  if (!storages_[i].start_sync()) {
+  if (!storages_[i].start_sync(rng_)) {
     return true;
   }
   ++stats_.syncs;

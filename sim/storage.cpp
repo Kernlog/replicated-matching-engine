@@ -1,14 +1,18 @@
 #include "sim/storage.hpp"
 
 #include <cstddef>
+#include <iterator>
 
 namespace rme::sim {
 
-bool Storage::start_sync() {
+bool Storage::start_sync(Rng& rng) {
   if (queued_.empty() || !syncing_.empty()) {
     return false;
   }
-  syncing_ = std::exchange(queued_, {});
+  const std::size_t taken = queued_.size() == 1 ? 1 : 1 + rng.below(queued_.size());
+  const auto end = queued_.begin() + static_cast<std::ptrdiff_t>(taken);
+  syncing_.assign(std::make_move_iterator(queued_.begin()), std::make_move_iterator(end));
+  queued_.erase(queued_.begin(), end);
   return true;
 }
 

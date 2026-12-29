@@ -114,7 +114,7 @@ void Disk::tear() {
   if (writes == 0) {
     return;
   }
-  std::size_t kept = rng_.below(writes);
+  std::size_t kept = rng_.below(writes + 1);
   if (kept > 0 && state_dirty_) {
     durable_.state = written_.state;
     --kept;

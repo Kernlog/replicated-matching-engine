@@ -70,8 +70,7 @@ struct SimConfig {
   Time duration = Time(100'000);
   // After duration every fault stops, slow storage included, and down nodes restart. Within this
   // window a majority must then apply an entry past anything that existed before the heal, and no
-  // node may be stuck short of it or, when snapshots keep the log short, in recovery from a lost
-  // disk.
+  // node may be stuck short of it or in recovery from a lost disk.
   Time heal_window = Time(20'000);
   NetworkConfig network;
   FaultConfig faults;
@@ -119,6 +118,7 @@ class Cluster {
     Network* network = nullptr;
     const Disk* disk = nullptr;
     Checker* checker = nullptr;
+    const consensus::Raft* raft = nullptr;
     void send(consensus::Message&& message) const;
   };
 
@@ -149,7 +149,7 @@ class Cluster {
   void heal();
   [[nodiscard]] bool caught_up() const;
   [[nodiscard]] bool recovered() const;
-  [[nodiscard]] bool overdue_recovery(const consensus::Raft& node) const;
+  [[nodiscard]] bool in_recovery(std::size_t i) const;
   void check_liveness();
   bool step_until(Time end, bool stop_on_recovery);
   void crash(std::size_t i, Crash mode);

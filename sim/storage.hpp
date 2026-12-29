@@ -10,8 +10,9 @@
 
 namespace rme::sim {
 
-// A node's storage thread over a fake disk: writes queue while a sync runs, the next sync takes all
-// of them at once, and only a finished sync reports them. The cluster decides when it finishes.
+// A node's storage thread over a fake disk: writes queue while a sync runs, the next sync takes one
+// or more of them at once, and only a finished sync reports them. The cluster decides when it
+// finishes.
 class Storage {
  public:
   explicit Storage(Disk disk) : disk_(std::move(disk)) {}
@@ -19,8 +20,9 @@ class Storage {
   void submit(consensus::Write write) { queued_.push_back(std::move(write)); }
   [[nodiscard]] std::uint64_t synced() const noexcept { return synced_; }
 
-  // False when nothing is queued or a sync is still running.
-  bool start_sync();
+  // Takes a random number of queued writes, since the thread may wake between two submits. False
+  // when nothing is queued or a sync is still running.
+  bool start_sync(Rng& rng);
   // False when the disk crashed instead.
   bool finish_sync();
   // Loses everything unsynced. A torn crash keeps part of the sync it interrupts.
