@@ -40,9 +40,14 @@ class Gateway {
   [[nodiscard]] std::uint64_t dropped_acks() const noexcept {
     return dropped_acks_.load(std::memory_order_relaxed);
   }
+  // Sessions and pending registrations whose acks have a connection to go to.
+  [[nodiscard]] std::uint64_t routes() const noexcept {
+    return routes_.load(std::memory_order_relaxed);
+  }
 
  private:
   struct Connection;
+  using Routes = std::map<std::uint64_t, std::weak_ptr<Connection>>;
 
   asio::awaitable<void> accept();
   asio::awaitable<void> serve(std::shared_ptr<Connection> connection);
@@ -50,6 +55,7 @@ class Gateway {
   void on_snapshot_request(const std::shared_ptr<Connection>& connection);
   void on_submit(const std::shared_ptr<Connection>& connection, std::span<const std::byte> body);
   void drain();
+  void count_routes() noexcept;
 
   asio::io_context io_{1};
   asio::ip::tcp::acceptor acceptor_;
@@ -57,8 +63,9 @@ class Gateway {
   SpscQueue<Ack> acks_{8192};
   alignas(kFalseSharingRange) std::atomic<bool> drain_posted_{false};
   std::atomic<std::uint64_t> dropped_acks_{0};
-  std::map<std::uint64_t, std::weak_ptr<Connection>> registering_;
-  std::map<std::uint64_t, std::weak_ptr<Connection>> sessions_;
+  std::atomic<std::uint64_t> routes_{0};
+  Routes registering_;
+  Routes sessions_;
   std::jthread thread_;
 };
 

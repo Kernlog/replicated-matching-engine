@@ -8,6 +8,7 @@
 #include <asio/steady_timer.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -19,6 +20,27 @@ namespace {
 
 constexpr auto kNoThrow = asio::as_tuple(asio::use_awaitable);
 
+template <typename Routes, typename Connection>
+void take_route(Routes& routes, std::set<std::uint64_t>& keys, std::uint64_t key,
+                const std::shared_ptr<Connection>& connection) {
+  auto& owner = routes[key];
+  if (owner.lock() != connection) {
+    owner = connection;
+    keys.insert(key);
+  }
+}
+
+template <typename Routes, typename Connection>
+void drop_routes(Routes& routes, const std::set<std::uint64_t>& keys,
+                 const std::shared_ptr<Connection>& connection) {
+  for (const std::uint64_t key : keys) {
+    if (const auto found = routes.find(key);
+        found != routes.end() && found->second.lock() == connection) {
+      routes.erase(found);
+    }
+  }
+}
+
 }  // namespace
 
 struct Gateway::Connection {
@@ -29,6 +51,9 @@ struct Gateway::Connection {
   asio::steady_timer wake;
   std::vector<std::byte> queued;
   std::vector<std::byte> writing;
+  // Keys this connection was routed under; a newer connection may since have taken one over.
+  std::set<std::uint64_t> registering;
+  std::set<std::uint64_t> sessions;
   bool closed = false;
 };
 
@@ -117,6 +142,13 @@ asio::awaitable<void> Gateway::serve(std::shared_ptr<Connection> connection) {
   }
   connection->closed = true;
   connection->wake.cancel();
+  drop_routes(registering_, connection->registering, connection);
+  drop_routes(sessions_, connection->sessions, connection);
+  count_routes();
+}
+
+void Gateway::count_routes() noexcept {
+  routes_.store(registering_.size() + sessions_.size(), std::memory_order_relaxed);
 }
 
 void Gateway::on_snapshot_request(const std::shared_ptr<Connection>& connection) {
@@ -145,10 +177,12 @@ void Gateway::on_submit(const std::shared_ptr<Connection>& connection,
     connection->wake.cancel();
     return;
   }
-  auto& route = command->client == engine::kRegisterClient ? registering_ : sessions_;
-  const std::uint64_t key =
-      command->client == engine::kRegisterClient ? command->seq : command->client;
-  route[key] = connection;
+  if (command->client == engine::kRegisterClient) {
+    take_route(registering_, connection->registering, command->seq, connection);
+  } else {
+    take_route(sessions_, connection->sessions, command->client, connection);
+  }
+  count_routes();
   node_->submit({body.begin(), body.end()});
 }
 
@@ -160,7 +194,11 @@ void Gateway::drain() {
       if (const auto found = registering_.find(ack->seq); found != registering_.end()) {
         connection = found->second.lock();
         registering_.erase(found);
-        sessions_[ack->client] = connection;
+        if (connection) {
+          connection->registering.erase(ack->seq);
+          take_route(sessions_, connection->sessions, ack->client, connection);
+        }
+        count_routes();
       }
     } else if (const auto found = sessions_.find(ack->client); found != sessions_.end()) {
       connection = found->second.lock();

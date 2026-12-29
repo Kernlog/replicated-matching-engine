@@ -1,0 +1,52 @@
+name: build-profile
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/buck2
+      - name: profile base and head
+        run: |
+          git worktree add "$RUNNER_TEMP/base" "$BASE_SHA"
+          # Unmeasured, so the side that goes first does not pay for a cold disk.
+          RME_SALT=warm-up tools/buck2 build //... >/dev/null 2>&1
+          tools/buck2 kill
+          for side in base head; do
+            src=$([ "$side" = base ] && echo "$RUNNER_TEMP/base" || echo "$GITHUB_WORKSPACE")
+            [ -x "$src/tools/build_profile.sh" ] || continue
+            "$src/tools/build_profile.sh" "$RUNNER_TEMP/profile/$side"
+            (cd "$src" && tools/buck2 kill)
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: build-profile
+          path: |
+            ${{ runner.temp }}/profile
+            !${{ runner.temp }}/profile/**/*.jsonl
+      - name: comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          sides=("$RUNNER_TEMP/profile/head")
+          [ ! -d "$RUNNER_TEMP/profile/base" ] || sides+=("$RUNNER_TEMP/profile/base")
+          python3 tools/build_report.py "${sides[@]}" > comment.md
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+          tools/pr_comment.sh "<!-- rme-build -->" comment.md

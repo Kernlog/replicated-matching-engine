@@ -7,6 +7,7 @@
 #include <asio/read.hpp>
 #include <asio/write.hpp>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -118,6 +119,74 @@ TEST(Gateway, StoppedGatewayDropsAcksInsteadOfBlockingTheCore) {
   }
   EXPECT_GT(gateway.dropped_acks(), 0U);
   EXPECT_LT(gateway.dropped_acks(), kOutcomes);
+}
+
+TEST(Gateway, ClosedConnectionsLeaveNoRoutes) {
+  const Gateway* gateway = nullptr;
+  LocalCluster cluster(1,
+                       [&](std::uint32_t, node::Node&, Gateway& started) { gateway = &started; });
+  ASSERT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
+  {
+    std::vector<std::unique_ptr<Wire>> wires;
+    for (std::uint64_t nonce = 1; nonce <= 50; ++nonce) {
+      wires.push_back(std::make_unique<Wire>(cluster.client_port(1)));
+      wires.back()->submit(codec::encode_register(nonce));
+      ASSERT_EQ(wires.back()->next_ack().result, engine::SessionResult::kRegistered);
+    }
+    EXPECT_EQ(gateway->routes(), 50U);
+  }
+  EXPECT_TRUE(
+      LocalCluster::eventually([&] { return gateway->routes() == 0; }, std::chrono::seconds(5)))
+      << gateway->routes();
+}
+
+TEST(Gateway, RegistrationThatNeverCommitsIsFreedWithItsConnection) {
+  std::array<const Gateway*, 3> gateways{};
+  node::NodeConfig config;
+  config.raft.check_quorum = false;
+  config.raft.election_ticks = 100;
+  LocalCluster cluster(
+      3, [&](std::uint32_t id, node::Node&, Gateway& started) { gateways.at(id - 1) = &started; },
+      config);
+  ASSERT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
+  const std::uint32_t leader = cluster.leader().value_or(1);
+  cluster.stop(leader % 3 + 1);
+  cluster.stop((leader + 1) % 3 + 1);
+  const Gateway& gateway = *gateways.at(leader - 1);
+  {
+    Wire wire(cluster.client_port(leader));
+    wire.submit(codec::encode_register(1));
+    ASSERT_TRUE(LocalCluster::eventually([&] { return gateway.routes() == 1; }));
+  }
+  EXPECT_TRUE(
+      LocalCluster::eventually([&] { return gateway.routes() == 0; }, std::chrono::seconds(5)))
+      << gateway.routes();
+}
+
+TEST(Gateway, ClosingTheOldConnectionKeepsAMovedSessionsRoute) {
+  const Gateway* gateway = nullptr;
+  LocalCluster cluster(1,
+                       [&](std::uint32_t, node::Node&, Gateway& started) { gateway = &started; });
+  ASSERT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
+  auto old = std::make_unique<Wire>(cluster.client_port(1));
+  old->submit(codec::encode_register(1));
+  const std::uint64_t moved = old->next_ack().client;
+  old->submit(codec::encode_register(2));
+  old->next_ack();
+  Wire wire(cluster.client_port(1));
+  const auto submit = [&](std::uint64_t seq) {
+    wire.submit(codec::encode(
+        engine::ClientCommand{.client = moved, .seq = seq, .command = engine::Cancel{OrderId(1)}}));
+  };
+  submit(1);
+  EXPECT_EQ(wire.next_ack().seq, 1U);
+  EXPECT_EQ(gateway->routes(), 2U);
+  old.reset();
+  ASSERT_TRUE(
+      LocalCluster::eventually([&] { return gateway->routes() < 2; }, std::chrono::seconds(5)));
+  ASSERT_EQ(gateway->routes(), 1U);
+  submit(2);
+  EXPECT_EQ(wire.next_ack().seq, 2U);
 }
 
 TEST(Protocol, RedirectRoundTripsAndRejectsNonzeroPadding) {
