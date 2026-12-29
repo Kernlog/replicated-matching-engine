@@ -1,15 +1,18 @@
 #include "io/disk_storage.hpp"
 
+#include <fcntl.h>
+
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
-#include <stdexcept>
+#include <string>
 #include <type_traits>
 
 #include "codec/crc32c.hpp"
 #include "core/assert.hpp"
 #include "io/atomic_file.hpp"
 #include "io/fs.hpp"
+#include "log/command_log.hpp"
 
 namespace rme::io {
 
@@ -41,7 +44,7 @@ std::uint32_t crc_of(T header, std::span<const std::byte> body = {}) noexcept {
 template <typename T>
 T read_header(std::span<const std::byte> bytes, const std::filesystem::path& path) {
   if (bytes.size() < sizeof(T)) {
-    throw std::runtime_error("short file " + path.string());
+    refuse_damaged("short file " + path.string());
   }
   T header;
   std::memcpy(&header, bytes.data(), sizeof header);
@@ -55,7 +58,7 @@ consensus::HardState load_hard_state(const std::filesystem::path& path) {
   const std::vector<std::byte> bytes = read_file(path);
   const auto record = read_header<HardStateRecord>(bytes, path);
   if (record.crc != crc_of(record)) {
-    throw std::runtime_error("corrupt " + path.string());
+    refuse_damaged("corrupt " + path.string());
   }
   consensus::HardState state{.term = consensus::Term(record.term), .vote = std::nullopt};
   if (record.vote != 0) {
@@ -72,20 +75,54 @@ std::optional<consensus::Snapshot> load_snapshot(const std::filesystem::path& pa
   const auto header = read_header<SnapshotHeader>(bytes, path);
   const auto body = std::span(bytes).subspan(sizeof header);
   if (header.length != body.size() || header.crc != crc_of(header, body)) {
-    throw std::runtime_error("corrupt " + path.string());
+    refuse_damaged("corrupt " + path.string());
   }
   return consensus::Snapshot{.index = consensus::Index(header.index),
                              .term = consensus::Term(header.term),
                              .data = {body.begin(), body.end()}};
 }
 
-// Applies a snapshot whose WAL mark did not survive: the snapshot replaces the entries it covers,
-// and the rest too unless the log holds its index at its term.
+consensus::Index index_of(const std::optional<consensus::Snapshot>& snapshot) noexcept {
+  return snapshot ? snapshot->index : consensus::Index(0);
+}
+
+// Makes durable what a killed process may have left in the page cache alone, a rename included,
+// before any of it is read: once the node has acted on a vote, a power loss must not take it back.
+std::filesystem::path settle(const std::filesystem::path& given) {
+  // A trailing slash would make the directory its own parent.
+  const std::filesystem::path dir = std::filesystem::absolute(given / "wal").parent_path();
+  const std::filesystem::path wal = dir / "wal";
+  const bool used =
+      std::filesystem::exists(dir / "hard_state") || std::filesystem::exists(dir / "snapshot");
+  if (used && (!std::filesystem::exists(wal) || std::filesystem::is_empty(wal))) {
+    refuse_damaged("no wal segments in " + wal.string());
+  }
+  create_directories_durably(dir);
+  for (const auto& item : std::filesystem::directory_iterator(dir)) {
+    if (item.is_regular_file()) {
+      sync_file(log::File(item.path(), O_RDONLY).fd());
+    }
+  }
+  sync_dir(dir);
+  return dir;
+}
+
+// Applies a snapshot the log was never marked with: the snapshot replaces the entries it covers,
+// and the rest too unless they follow its index at its term.
 void cover(std::vector<consensus::Entry>& log, const consensus::Snapshot& snapshot) {
   const auto held = std::ranges::find_if(log, [&](const consensus::Entry& entry) {
     return entry.index == snapshot.index && entry.term == snapshot.term;
   });
   if (held == log.end()) {
+    // Entries appended on top of the snapshot have at least its term. A stale log can look the same
+    // only if a later leader lacked the snapshot's entry, so rarely that a rebuild is the better
+    // price than dropping entries that were synced.
+    if (std::ranges::any_of(log, [&](const consensus::Entry& entry) {
+          return entry.index > snapshot.index && entry.term >= snapshot.term;
+        })) {
+      refuse_damaged("wal entries follow a snapshot at " + std::to_string(snapshot.index.value()) +
+                     " that the wal does not mark");
+    }
     log.clear();
   } else {
     log.erase(log.begin(), held + 1);
@@ -95,21 +132,33 @@ void cover(std::vector<consensus::Entry>& log, const consensus::Snapshot& snapsh
 }  // namespace
 
 DiskStorage::DiskStorage(const std::filesystem::path& dir, WalOptions wal)
-    : hard_state_path_(dir / "hard_state"),
-      snapshot_path_(dir / "snapshot"),
-      wal_(dir / "wal", wal) {
-  recovered_.state = load_hard_state(hard_state_path_);
-  recovered_.snapshot = load_snapshot(snapshot_path_);
+    : hard_state_path_(settle(dir) / "hard_state"),
+      snapshot_path_(hard_state_path_.parent_path() / "snapshot"),
+      recovered_{.state = load_hard_state(hard_state_path_),
+                 .log = {},
+                 .snapshot = load_snapshot(snapshot_path_)},
+      wal_(hard_state_path_.parent_path() / "wal", wal, index_of(recovered_.snapshot)) {
   recovered_.log = wal_.take_entries();
-  const consensus::Index snapshot_index =
-      recovered_.snapshot ? recovered_.snapshot->index : consensus::Index(0);
-  if (snapshot_index < wal_.mark_index()) {
-    throw std::runtime_error("wal marks a snapshot newer than " + snapshot_path_.string());
+  if (index_of(recovered_.snapshot) < wal_.mark_index()) {
+    refuse_damaged("wal marks a snapshot newer than " + snapshot_path_.string());
   }
-  if (recovered_.snapshot && snapshot_index > wal_.mark_index()) {
-    cover(recovered_.log, *recovered_.snapshot);
+  if (recovered_.snapshot && recovered_.snapshot->index > wal_.mark_index()) {
+    adopt(*recovered_.snapshot);
   }
   state_ = recovered_.state;
+}
+
+// A crash between replacing the snapshot file and syncing its mark leaves a snapshot the WAL does
+// not know of. The mark goes in ahead of anything appended from here on, or those entries would be
+// read as following the old log. A log that already starts right after the snapshot was written by
+// a node that went on without the mark; marking it now would drop those entries.
+void DiskStorage::adopt(const consensus::Snapshot& snapshot) {
+  std::vector<consensus::Entry>& log = recovered_.log;
+  if (!log.empty() && log.front().index == snapshot.index + consensus::Index(1)) {
+    return;
+  }
+  cover(log, snapshot);
+  wal_.mark_snapshot(snapshot.index, snapshot.term);
 }
 
 void DiskStorage::save(const consensus::HardState& state) {

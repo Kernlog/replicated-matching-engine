@@ -54,8 +54,15 @@ on separate 128-byte lines, acquire/release only, batch push and pop.
 
 - WAL segments are preallocated, written with one `pwritev` per batch and made durable with
   `fdatasync`; truncation is an append of a lower index, compaction an append of a snapshot mark.
-- On open, a record with an all-zero sector is a torn write: the log ends there and the tail is
-  zeroed. Any other CRC failure is corruption and fails stop.
+- A full segment is synced before the next one is created, and segments are removed from the front
+  one at a time, each removal synced, so a crash can only damage the end of the last segment. There
+  a record with an all-zero sector is a torn write: the log ends at it and the tail is zeroed.
+- Open syncs every file and directory it recovers from before reading them. A killed process can
+  leave writes and renames in the page cache alone, and once Raft has acted on them a later power
+  loss must not take them back.
+- Anything a crash cannot explain (a missing segment, damage before the last segment, any other CRC
+  failure, entries that follow a snapshot the WAL does not mark) makes open refuse, since going on
+  could drop synced entries. A zeroed sector in the last segment cannot be told from a torn write.
 - Hard state and snapshot files are replaced with write, fsync, rename, fsync directory.
 - Every `--snapshot-every` applied entries (default 100,000) the core snapshots the replica and
   compacts the log behind it. Closed WAL segments whose entries all sit below the latest snapshot
@@ -75,6 +82,9 @@ point before that keeps the protection. Recover one node at a time, and wait for
 before the next: with two of three nodes recovering, no leader can be elected, and recovery needs
 one.
 
+A node that refuses to open a damaged data directory is brought back the same way: clear the
+directory, then start it with `--lost-state`.
+
 ## Verification
 
 | Layer | Tool | Where |
@@ -85,7 +95,7 @@ one.
 | wire | libFuzzer over record, frame and Raft message decoders | `fuzz/` |
 | real IO tests | every one run hundreds of times, also starved of CPU and of disk | `tools/stress.py`, nightly |
 | threads | TSan over the whole suite | `tsan` |
-| real IO | Docker chaos: kill, partition, latency, pause, disk wipe; WAL audit and Porcupine | `chaos/`, nightly |
+| real IO | Docker chaos: kill, partition, latency, pause, disk wipe, each with whole logs and with nodes compacting every 1,000 entries; state audit and Porcupine | `chaos/`, nightly |
 
 ## Replaying a failing seed
 
@@ -96,11 +106,18 @@ tools/buck2 run //tools:sim -- --seeds 4242 --verbose   # one seed with its faul
 tools/buck2 run //tools:sim -- --seeds 1..500            # the per-PR range
 ```
 
-A chaos run keeps its nemesis schedule, client history and every node's data directory:
+A chaos run keeps its nemesis schedule, client history, every node's data directory and a copy of
+each disk it wiped:
 
 ```sh
-FAULTS=kill,partition SEED=7 chaos/run.sh && chaos/check.sh chaos/runs/kill,partition-7
+FAULTS=kill,partition SEED=7 chaos/run.sh && chaos/check.sh chaos/runs/kill,partition-snap0-7
+SNAPSHOT_EVERY=1000 FAULTS=wipe SEED=7 chaos/run.sh && chaos/check.sh chaos/runs/wipe-snap1000-7
 ```
+
+The first form keeps whole logs, which the audit replays from index 1. In the second the nodes
+compact and install snapshots, and the audit checks each snapshot against a replay of the entries
+still present in the WAL files. It refuses a run whose files no longer hold every entry below the
+newest snapshot, since the acks there could not all be checked.
 
 ## Layout
 
