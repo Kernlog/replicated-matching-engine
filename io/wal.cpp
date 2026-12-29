@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -19,6 +20,8 @@ namespace rme::io {
 namespace {
 
 constexpr std::size_t kMaxStaged = 512;
+// The most a node packs into one entry by default.
+constexpr std::uint32_t kMaxEntryBytes = 64U << 10U;
 constexpr std::array<std::byte, 8> kZeros{};
 constexpr std::string_view kSuffix = ".wal";
 
@@ -72,17 +75,13 @@ bool next_would_fit(const std::filesystem::path& next, std::uint64_t space) {
   return !all_zero(std::as_bytes(std::span(&header, 1))) && record_bytes(header.length) <= space;
 }
 
-void zero_from(const std::filesystem::path& path, std::uint64_t from, std::uint64_t to) {
+// Writes a whole segment over itself. After a failed fsync the kernel keeps the pages that never
+// reached the disk as if they had, so a later fsync succeeds without writing them.
+void write_over(const std::filesystem::path& path, std::vector<std::byte>& data) {
   const log::File file(path, O_RDWR);
-  const std::vector<std::byte> zeros(std::min<std::uint64_t>(to - from, std::uint64_t{1} << 20U));
-  while (from < to) {
-    std::array<iovec, 1> iov{{{const_cast<std::byte*>(zeros.data()),  // NOLINT(*-const-cast)
-                               std::min<std::size_t>(zeros.size(), to - from)}}};
-    const std::size_t bytes = iov[0].iov_len;
-    pwritev_all(file.fd(), iov, static_cast<off_t>(from));
-    from += bytes;
-  }
-  sync_data(file.fd());
+  std::array<iovec, 1> iov{{{data.data(), data.size()}}};
+  pwritev_all(file.fd(), iov, 0);
+  sync_file(file.fd());
 }
 
 std::uint64_t sequence_of(const std::filesystem::path& segment) {
@@ -140,6 +139,25 @@ std::optional<Record> record_at(const std::filesystem::path& path, std::span<con
   return std::nullopt;
 }
 
+// The tail past end is dropped as a write that a crash tore. That is wrong if a record in it was
+// written after end had been synced: then this is damage, and what it took may have been acted on.
+// Longer records than a node writes are passed over, to bound what a hostile tail can cost.
+void check_unsynced(const std::filesystem::path& path, std::span<const std::byte> data,
+                    std::uint64_t end) {
+  for (std::uint64_t at = end; at + sizeof(RecordHeader) <= data.size(); at += kZeros.size()) {
+    RecordHeader header;
+    std::memcpy(&header, data.subspan(at).data(), sizeof header);
+    if (header.synced <= end || header.synced > at || header.length > kMaxEntryBytes ||
+        record_bytes(header.length) > data.size() - at) {
+      continue;
+    }
+    if (record_crc(header, data.subspan(at + sizeof header, header.length)) == header.crc) {
+      refuse_damaged("wal segment " + path.string() + " is damaged at " + std::to_string(end) +
+                     ", which was synced");
+    }
+  }
+}
+
 }  // namespace
 
 void refuse_damaged(const std::string& what) {
@@ -177,11 +195,12 @@ void Wal::replay() {
   released_ = !paths.empty() && sequence_of(paths.front()) > 1;
   for (std::size_t i = 0; i < paths.size(); ++i) {
     const bool last = i + 1 == paths.size();
-    const std::vector<std::byte> data = read_file(paths[i]);
+    std::vector<std::byte> data = read_file(paths[i]);
     if (i != 0) {
       // A crash right after a roll leaves a segment without a whole record. The next record may be
       // smaller than the one that caused the roll and belong in the segment before.
       if (last && !record_at(paths[i], data, 0)) {
+        check_unsynced(paths[i], data, 0);
         std::filesystem::remove(paths[i]);
         sync_dir(dir_);
         paths.pop_back();
@@ -200,9 +219,13 @@ void Wal::replay() {
       refuse_damaged("wal segment " + paths[i].string() + " lost its tail");
     }
     if (torn) {
+      check_unsynced(paths[i], data, offset_);
       // Unsynced, so dropped, and zeroed so that later appends cannot run into stale bytes.
-      zero_from(paths[i], offset_, data.size());
       truncated_ += rest.size();
+      std::ranges::fill(rest, std::byte{0});
+    }
+    if (last && !data.empty()) {
+      write_over(paths[i], data);
     }
   }
   if ((released_ && mark_index_ == consensus::Index(0)) ||
@@ -212,6 +235,7 @@ void Wal::replay() {
                    std::to_string(mark_index_.value()));
   }
   if (!paths.empty()) {
+    synced_ = offset_;
     current_.emplace(paths.back(), O_RDWR);
     capacity_ = std::filesystem::file_size(paths.back());
     if (capacity_ < options_.segment_bytes) {
@@ -305,6 +329,8 @@ void Wal::stage(const RecordHeader& header, std::span<const std::byte> body) {
     flush();
   }
   RecordHeader& staged = headers_.emplace_back(header);
+  staged.synced = static_cast<std::uint32_t>(
+      std::min<std::uint64_t>(synced_, std::numeric_limits<std::uint32_t>::max()));
   staged.crc = record_crc(staged, body);
   iov_.push_back({&staged, sizeof staged});
   if (!body.empty()) {
@@ -354,11 +380,13 @@ void Wal::roll() {
   sync_file(current().fd());
   sync_dir(dir_);
   offset_ = 0;
+  synced_ = 0;
 }
 
 void Wal::sync() {
   flush();
   sync_data(current().fd());
+  synced_ = offset_;
   ++stats_.syncs;
   release();
 }
