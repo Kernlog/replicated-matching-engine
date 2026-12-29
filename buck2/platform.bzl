@@ -7,6 +7,7 @@ def _exec_platform_impl(ctx: AnalysisContext) -> list[Provider]:
             remote_enabled = False,
             remote_cache_enabled = ctx.attrs.remote_cache,
             allow_cache_uploads = ctx.attrs.remote_cache,
+            network_access = ctx.attrs.network_access,
             remote_execution_use_case = "buck2-default",
         ),
     )
@@ -20,6 +21,7 @@ def _exec_platform_impl(ctx: AnalysisContext) -> list[Provider]:
 exec_platform = rule(
     impl = _exec_platform_impl,
     attrs = {
+        "network_access": attrs.enum(["all", "none"], default = "all"),
         "platform": attrs.dep(providers = [PlatformInfo]),
         "remote_cache": attrs.bool(default = False),
     },
