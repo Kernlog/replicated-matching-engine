@@ -36,7 +36,10 @@ rme_cxx_library(
 rme_cxx_library(
     name = "replica",
     srcs = ["replica.cpp"],
-    exported_headers = ["replica.hpp"],
+    exported_headers = [
+        "replica.hpp",
+        "session_table.hpp",
+    ],
     deps = ["//codec:codec"],
     exported_deps = [":engine"],
 )
