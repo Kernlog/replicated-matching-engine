@@ -9,7 +9,8 @@
 
 namespace rme::io {
 
-inline constexpr std::uint16_t kRaftFrame = 1;
+// 1 was the layout without incarnations; a peer still speaking it is disconnected, not misread.
+inline constexpr std::uint16_t kRaftFrame = 2;
 
 // Appends the message in a little-endian layout to out.
 void encode_message(const consensus::Message& message, std::vector<std::byte>& out);

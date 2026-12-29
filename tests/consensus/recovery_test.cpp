@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -10,12 +13,16 @@
 namespace rme::consensus {
 namespace {
 
+constexpr Incarnation kEarlierRun(6);
+constexpr Incarnation kThisRun(7);
+
 RaftConfig wiped(std::uint32_t id, std::uint32_t members) {
   std::vector<NodeId> ids;
   for (std::uint32_t i = 1; i <= members; ++i) {
     ids.emplace_back(i);
   }
-  return RaftConfig{.id = NodeId(id), .members = std::move(ids), .lost_state = true};
+  return RaftConfig{
+      .id = NodeId(id), .members = std::move(ids), .lost_state = true, .incarnation = kThisRun};
 }
 
 TEST(RecoveryTest, RecoveringNodeNeverCampaignsAndOnlyProbesTerms) {
@@ -99,16 +106,17 @@ TEST(RecoveryTest, StaleCandidateCannotWinWithAWipedVoter) {
 TEST(RecoveryTest, RecoveryWaitsForALeaderCommitInItsOwnTerm) {
   Raft raft(wiped(1, 3));
   for (const std::uint32_t peer : {2U, 3U}) {
-    raft.step({NodeId(peer), NodeId(1), Term(5), VoteResponse{false, true}});
+    raft.step({NodeId(peer), NodeId(1), Term(5), VoteResponse{false, true, kThisRun}});
   }
   const std::vector<Entry> old_entries = {Entry{Term(2), Index(1), EntryType::kCommand, {}},
                                           Entry{Term(2), Index(2), EntryType::kCommand, {}}};
-  raft.step(
-      {NodeId(2), NodeId(1), Term(5), AppendRequest{Index(0), Term(0), old_entries, Index(2)}});
+  raft.step({NodeId(2), NodeId(1), Term(5),
+             AppendRequest{Index(0), Term(0), old_entries, Index(2), kThisRun}});
   EXPECT_EQ(raft.commit(), Index(2));
   EXPECT_TRUE(raft.recovering());
   const std::vector<Entry> noop = {Entry{Term(5), Index(3), EntryType::kNoop, {}}};
-  raft.step({NodeId(2), NodeId(1), Term(5), AppendRequest{Index(2), Term(2), noop, Index(3)}});
+  raft.step(
+      {NodeId(2), NodeId(1), Term(5), AppendRequest{Index(2), Term(2), noop, Index(3), kThisRun}});
   EXPECT_FALSE(raft.recovering());
   EXPECT_EQ(raft.ready().hard_state, std::optional(HardState{Term(5), NodeId(2)}));
 }
@@ -158,6 +166,124 @@ TEST(RecoveryTest, StaleLeaderCannotCommitThroughARecoveringFollower) {
   EXPECT_TRUE(cluster.node(3).recovering());
   EXPECT_EQ(cluster.node(1).role(), Role::kLeader);
   EXPECT_EQ(cluster.node(1).commit(), committed);
+}
+
+// Leader 1 of term 1 with entries 1 to 4 durable, and nothing heard from the others since the vote.
+Raft leader_of_four() {
+  Raft raft(RaftConfig{.id = NodeId(1),
+                       .members = {NodeId(1), NodeId(2), NodeId(3)},
+                       .pre_vote = false,
+                       .check_quorum = false});
+  while (raft.role() != Role::kCandidate) {
+    raft.tick();
+  }
+  raft.step({NodeId(2), NodeId(1), raft.term(), VoteResponse{true, false}});
+  for (int i = 0; i < 3; ++i) {
+    raft.propose(std::array{std::byte{1}});
+    raft.ready();
+  }
+  raft.persisted(raft.log().last_index());
+  return raft;
+}
+
+AppendResponse ack(std::uint64_t match, bool recovering, Incarnation from, Incarnation asked) {
+  return {true, Index(match), Index(0), Term(0), recovering, from, asked};
+}
+
+// Follower 3 loses its disk; acks of its earlier run are delivered after those of the new one.
+TEST(RecoveryTest, LateAckFromAnEarlierRunDoesNotCountRecoveringAcks) {
+  Raft raft = leader_of_four();
+  const auto from_three = [&](const AppendResponse& response) {
+    raft.step({NodeId(3), NodeId(1), raft.term(), response});
+  };
+  from_three(ack(4, true, kThisRun, Incarnation(0)));
+  from_three(ack(1, false, kEarlierRun, Incarnation(0)));
+  EXPECT_EQ(raft.commit(), Index(0));
+  from_three(ack(4, false, kThisRun, kThisRun));
+  EXPECT_EQ(raft.commit(), Index(4));
+}
+
+TEST(RecoveryTest, LateAckFromAnEarlierRunDoesNotCountOnceRecoveryEnded) {
+  Raft raft = leader_of_four();
+  const auto from_three = [&](const AppendResponse& response) {
+    raft.step({NodeId(3), NodeId(1), raft.term(), response});
+  };
+  from_three(ack(2, false, kEarlierRun, Incarnation(0)));
+  EXPECT_EQ(raft.commit(), Index(2));
+  from_three(ack(1, true, kThisRun, kEarlierRun));
+  from_three(ack(2, false, kThisRun, kThisRun));
+  from_three(ack(4, false, kEarlierRun, kEarlierRun));
+  EXPECT_EQ(raft.commit(), Index(2));
+}
+
+// Before the loss node 3 acknowledged index 6 and the leader committed it. The snapshot at 5 and
+// the heartbeat committing 5 were sent before that and arrive after the loss.
+TEST(RecoveryTest, TrafficMeantForAnEarlierRunCannotEndRecovery) {
+  Raft raft(wiped(3, 3));
+  const auto from = [&](std::uint32_t peer, Body body) {
+    raft.step({NodeId(peer), NodeId(3), Term(1), std::move(body)});
+  };
+  from(1, VoteResponse{false, true, kThisRun});
+  from(2, VoteResponse{false, true, kThisRun});
+  from(1, InstallSnapshot{Snapshot{Index(5), Term(1), {}}, kEarlierRun});
+  from(1, AppendRequest{Index(5), Term(1), {}, Index(5), kEarlierRun});
+  EXPECT_EQ(raft.commit(), Index(5));
+  EXPECT_TRUE(raft.recovering());
+  const std::vector<Entry> six = {Entry{Term(1), Index(6), EntryType::kCommand, {}}};
+  from(1, AppendRequest{Index(5), Term(1), six, Index(6), kThisRun});
+  EXPECT_FALSE(raft.recovering());
+}
+
+// The node voted for 2 in term 7 before the loss; a term 2 reported before that proves nothing.
+TEST(RecoveryTest, TermsToldToAnEarlierRunCannotEndRecovery) {
+  Raft raft(wiped(3, 3));
+  const std::vector<Entry> noop = {Entry{Term(6), Index(1), EntryType::kNoop, {}}};
+  const Message caught_up{NodeId(1), NodeId(3), Term(6),
+                          AppendRequest{Index(0), Term(0), noop, Index(1), kThisRun}};
+  raft.step({NodeId(1), NodeId(3), Term(6), VoteResponse{false, true, kThisRun}});
+  raft.step({NodeId(2), NodeId(3), Term(6), VoteResponse{false, true, kEarlierRun}});
+  raft.step(caught_up);
+  EXPECT_TRUE(raft.recovering());
+  raft.step({NodeId(2), NodeId(3), Term(6), VoteResponse{false, true, kThisRun}});
+  raft.step(caught_up);
+  EXPECT_FALSE(raft.recovering());
+}
+
+// The vote was given to the log the earlier run asked with, which this run no longer holds.
+TEST(RecoveryTest, VoteForAnEarlierRunDoesNotElectThisOne) {
+  Raft raft(RaftConfig{.id = NodeId(1),
+                       .members = {NodeId(1), NodeId(2), NodeId(3)},
+                       .pre_vote = false,
+                       .incarnation = kThisRun});
+  while (raft.role() != Role::kCandidate) {
+    raft.tick();
+  }
+  raft.step({NodeId(2), NodeId(1), raft.term(), VoteResponse{true, false, kEarlierRun}});
+  EXPECT_EQ(raft.role(), Role::kCandidate);
+  raft.step({NodeId(2), NodeId(1), raft.term(), VoteResponse{true, false, kThisRun}});
+  EXPECT_EQ(raft.role(), Role::kLeader);
+}
+
+TEST(RecoveryTest, RestartWithTheDiskIntactResumesWhereItLeftOff) {
+  Cluster cluster(3);
+  ASSERT_TRUE(cluster.run_until([&] { return cluster.leader_id() != 0; }));
+  const std::uint32_t leader = cluster.leader_id();
+  const std::uint32_t follower = leader == 1 ? 2 : 1;
+  cluster.propose(leader, 200);
+  cluster.tick_all();
+  const std::size_t before = cluster.entries_sent();
+  cluster.restart(follower);
+  cluster.tick_all();
+  cluster.propose(leader, 5);
+  cluster.tick_all();
+  EXPECT_TRUE(cluster.logs_converged());
+  EXPECT_LT(cluster.entries_sent() - before, 20U);
+}
+
+TEST(RecoveryDeathTest, LostStateWithoutAnIncarnationAsserts) {
+  RaftConfig config = wiped(1, 3);
+  config.incarnation = Incarnation(0);
+  EXPECT_DEATH(Raft{config}, "assertion");
 }
 
 }  // namespace

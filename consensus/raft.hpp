@@ -27,6 +27,8 @@ struct RaftConfig {
   // The node restarted without its durable state (disk lost or wiped), so it may have voted in
   // terms it no longer remembers and lost entries it helped commit.
   bool lost_state = false;
+  // Must differ from that of every earlier run of this node; required with lost_state.
+  Incarnation incarnation = Incarnation(0);
 };
 
 enum class Role : std::uint8_t { kFollower, kPreCandidate, kCandidate, kLeader };
@@ -74,6 +76,7 @@ class Raft {
     NodeId id;
     Index next;
     Index match;
+    Incarnation incarnation = Incarnation(0);
     bool recent_active = false;
     bool recovering = false;
     bool probing = true;
@@ -97,6 +100,7 @@ class Raft {
   void note_term(NodeId peer, Term term);
   void probe_terms();
   void maybe_recover(Index leader_commit);
+  void answer(const Message& message, Incarnation asked, AppendResponse response);
   [[nodiscard]] bool is_quorum(std::size_t count) const noexcept;
   [[nodiscard]] HardState hard_state() const noexcept { return {term_, vote_}; }
 

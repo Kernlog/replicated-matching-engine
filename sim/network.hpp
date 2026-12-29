@@ -21,6 +21,10 @@ struct NetworkConfig {
   Time delay_spike = Time(50);
   std::uint32_t duplicate = 0;
   std::uint32_t reorder = 0;
+  // Held somewhere for up to late_by while later messages pass it, long enough to outlive the disk
+  // of its sender or receiver.
+  std::uint32_t late = 0;
+  Time late_by = Time(2000);
   bool partitions = false;
   Time min_partition_gap = Time(200);
   Time max_partition_gap = Time(1000);
@@ -34,6 +38,7 @@ struct NetworkStats {
   std::uint64_t delayed = 0;
   std::uint64_t duplicated = 0;
   std::uint64_t reordered = 0;
+  std::uint64_t late = 0;
   std::uint64_t cut = 0;
 };
 

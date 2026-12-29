@@ -31,6 +31,7 @@ void Network::heal() {
   config_.delay = 0;
   config_.duplicate = 0;
   config_.reorder = 0;
+  config_.late = 0;
   config_.partitions = false;
   isolated_.clear();
 }
@@ -54,6 +55,12 @@ void Network::send(consensus::Message message) {
   if (rng_.chance(config_.reorder, kPerMille)) {
     ++stats_.reordered;
     queue_->schedule(now + config_.min_latency, Delivery{std::move(message)});
+    return;
+  }
+  if (config_.late != 0 && rng_.chance(config_.late, kPerMille)) {
+    ++stats_.late;
+    queue_->schedule(now + sample(config_.max_latency, config_.late_by),
+                     Delivery{std::move(message)});
     return;
   }
   Time at = now + sample(config_.min_latency, config_.max_latency);
