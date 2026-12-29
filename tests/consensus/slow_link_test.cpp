@@ -195,7 +195,7 @@ TEST(SlowLinkTest, EntriesLostWithTheConnectionAreSentAgain) {
   slow.run(100);
   slow.connected = true;
   EXPECT_LT(slow.follower.raft.log().last_index() + Index(90), slow.leader.raft.log().last_index());
-  slow.run(100 * kEntryBytes / (4 * kEntryBytes) + 2 * kElectionTicks, false);
+  slow.run(100 * kEntryBytes / (4 * kEntryBytes) + std::size_t{2} * kElectionTicks, false);
   EXPECT_EQ(slow.follower.raft.log().last_index(), slow.leader.raft.log().last_index());
 }
 
