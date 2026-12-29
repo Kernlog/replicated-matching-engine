@@ -107,12 +107,13 @@ warning. A node refuses to start only if the snapshot itself is past a limit.
 
 If the state cannot have been past a limit, stop every node, then start all of them on the new version.
 Judge that by how many sessions clients open, not by the size of the `snapshot` files. Those show the
-state as it was up to 100,000 entries ago, and one entry can open over a thousand sessions: a cluster
+state as it was up to 200,000 entries ago, and one entry can open over a thousand sessions: a cluster
 with 600,000 of them had snapshots of 1 kB. If in doubt, do this first, on the old version:
 
 1. Start any node that runs with `--snapshot-every=0` again without it, since it writes no snapshots.
 2. Stop every program that opens sessions. The nodes have no switch for it, and most clients open one
-   when they start, so it is simplest to stop them all.
+   when they start, so it is simplest to stop them all. Step 4 then ends their sessions, so a client
+   that does not know whether its last command was applied has to find out first.
 3. Keep commands flowing until every node has replaced its `snapshot`, which takes 100,000 to 200,000
    entries. Note the highest index any of them ends at. It is the first number in the file, and in no
    log:
@@ -121,12 +122,12 @@ with 600,000 of them had snapshots of 1 kB. If in doubt, do this first, on the o
    docker cp NODE:/data/snapshot . && od -An -tu8 -N8 snapshot && ls -l snapshot
    ```
 
-4. Go on until the snapshot of **every** node ends at that index plus 1,048,576, or
-   later. Sessions that sent nothing meanwhile have expired by then, and no node replays an entry from
-   before. An idle cluster writes no entries, so waiting is not enough. Entries are not commands either:
-   a client that waits for each answer adds one per command, about a thousand a second, but one that
-   does not wait can put a hundred commands in each. A cancel for an order that never existed is
-   enough, and changes nothing but its own session. `loadgen` places real orders, so keep it away.
+4. Go on until the snapshot of **every** node ends at that index plus 1,048,576, or later. Sessions
+   that sent nothing meanwhile have expired by then, and no node replays an entry from before. An idle
+   cluster writes no entries, so waiting is not enough. Entries are not commands either: one client
+   that waits for each answer adds one per command, so this takes about half an hour at 600 a second,
+   but commands sent without waiting share entries, up to a hundred in each. A cancel for an order that
+   never existed is enough, and leaves the book as it is. `loadgen` places real orders, so keep it away.
 5. Check that every one of these snapshots is below 16 MB: 32 bytes for each session and 40 for each
    event of a result.
 6. Stop every node, then start all of them on the new version.
