@@ -177,7 +177,14 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Fix: `Replica::apply` lends each outcome for one call, as a view of the events the session already holds. The gateway copies only an ack it will queue: some connection has the session, and the ring has room. Log, snapshots, hashes and acks are unchanged
 - Regression: `Node.HoldsOneResultAtATimeHoweverManyAnEntryAsksFor`, `ReplicaTest.AResultOutlivesTheCommandsThatFollowIt`, `StalledGateway.QueuesNothingForASessionWithoutAConnection`, `Gateway.QueuesNothingForASessionWhoseConnectionClosed`, `Gateway.ClosingOtherSessionsConnectionsKeepsASessionsAcks`
 
-## B-026: a leader sends the same entries again and again to a follower on a slow link
+## B-026: clients can take every open file of a node, and fill its memory between them
+- Found by: review of B-024, whose bounds are per connection
+- Symptom: one client that named 400,000 sessions had the gateway hold 400,000 routes, and every client that does not read costs megabytes, with no end to how many may connect. Once the node is out of files the gateway spins on accept, and the node cannot open its next WAL segment
+- Root cause: the gateway accepted every connection, took any number for a session, and had no bound over all connections. A client whose host is gone kept its connection until TCP gave up, or for ever if nothing was being sent. A failed accept was tried again at once, and the connection it failed on was still there
+- Fix: a limit on clients, which leaves the node its files; on the sessions of one connection; and on the replies that all clients leave unread. The kernel closes a connection whose client takes nothing for 15 seconds or does not answer keepalives, and a failed accept is tried again after 100 ms
+- Regression: `GatewayLimits.*`
+
+## B-027: a leader sends the same entries again and again to a follower on a slow link
 - Found by: review of the byte limit on the log, in a model of a follower that returns over a link four times as fast as the commit rate; then on three real nodes with 64 KB entries
 - Symptom: the follower takes many times longer to catch up, or never does. On real nodes 9 of 14 returns had not finished after a minute, against at most 2.4 s with the fix, and the leader sent up to 3.5 GB of repeats with 1.9 GB queued
 - Root cause: the leader took a slow link for a lossy one. When acks did not advance for an election timeout, which a full window of large entries needs to drain, it went back to the last ack and sent the window again, and while probing it sent a whole batch on every heartbeat. A snapshot counted as lost when acks for entries queued ahead of it kept arriving
