@@ -73,6 +73,11 @@ learned every peer's term and caught up to a leader of the current term; it remo
 itself once recovered, so a crash during recovery keeps the protection. Recover one node at a
 time: with two of three nodes recovering, no leader can be elected, and recovery needs one.
 
+Messages can outlive the disk they were about. Every start of a node draws a random 64-bit
+incarnation; a request names the incarnation it is meant for and the answer repeats it, so acks,
+votes, terms and commit indexes from before the loss are not taken for current ones. This assumes
+only that two starts of one node never draw the same number.
+
 ## Verification
 
 | Layer | Tool | Where |

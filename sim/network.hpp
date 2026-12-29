@@ -21,8 +21,8 @@ struct NetworkConfig {
   Time delay_spike = Time(50);
   std::uint32_t duplicate = 0;
   std::uint32_t reorder = 0;
-  // Held somewhere for up to late_by while later messages pass it, long enough to outlive the disk
-  // of its sender or receiver.
+  // Late messages take up to late_by while others pass them, so one can outlive the disk of the
+  // node that sent it or was meant to get it.
   std::uint32_t late = 0;
   Time late_by = Time(2000);
   bool partitions = false;
