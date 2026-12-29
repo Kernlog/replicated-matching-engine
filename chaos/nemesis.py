@@ -17,8 +17,12 @@ import time
 NODES = ["node1", "node2", "node3"]
 
 
-def sh(*args, check=True):
-    return subprocess.run(args, check=check, capture_output=True, text=True).stdout.strip()
+def sh(*args):
+    """Fails the run when a command does, so no fault is logged that did not happen."""
+    done = subprocess.run(args, capture_output=True, text=True)
+    if done.returncode != 0:
+        sys.exit(f"{' '.join(args)}: {done.stderr.strip()}")
+    return done.stdout.strip()
 
 
 def container(node):
@@ -58,7 +62,7 @@ class Nemesis:
 
     def kill(self):
         node = self.rng.choice(NODES)
-        sh("docker", "kill", "-s", "KILL", container(node), check=False)
+        sh("docker", "kill", "-s", "KILL", container(node))
         self.note(f"kill {node}")
         return lambda: (sh("docker", "compose", "start", node), self.note(f"start {node}"))
 
@@ -93,7 +97,7 @@ class Nemesis:
             self.note(f"wipe skipped: {' '.join(recovering)} still recovering")
             return lambda: None
         node = self.rng.choice(NODES)
-        sh("docker", "kill", "-s", "KILL", container(node), check=False)
+        sh("docker", "kill", "-s", "KILL", container(node))
         # With compaction on, this disk may hold the last record of some committed entries.
         self.wipes += 1
         sh("docker", "compose", "cp", f"{node}:/data", str(self.out / f"wiped-{self.wipes}-{node}"))
@@ -103,9 +107,9 @@ class Nemesis:
 
     def pause(self):
         node = self.rng.choice(NODES)
-        sh("docker", "pause", container(node), check=False)
+        sh("docker", "pause", container(node))
         self.note(f"pause {node}")
-        return lambda: (sh("docker", "unpause", container(node), check=False),
+        return lambda: (sh("docker", "unpause", container(node)),
                         self.note(f"unpause {node}"))
 
 
