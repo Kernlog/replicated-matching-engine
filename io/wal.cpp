@@ -62,8 +62,7 @@ bool has_unwritten_sector(std::span<const std::byte> record, std::uint64_t offse
   return false;
 }
 
-// A segment ends early only when the next record did not fit, so a next segment whose first
-// record would have fit means this one lost its tail.
+// A segment ends early only when the next record did not fit.
 bool next_would_fit(const std::filesystem::path& next, std::uint64_t space) {
   const log::File file(next, O_RDONLY);
   RecordHeader header;
@@ -86,12 +85,69 @@ void zero_from(const std::filesystem::path& path, std::uint64_t from, std::uint6
   sync_data(file.fd());
 }
 
-[[noreturn]] void corrupt(const std::filesystem::path& path, std::uint64_t offset) {
-  throw std::runtime_error("corrupt wal record in " + path.string() + " at " +
-                           std::to_string(offset));
+std::uint64_t sequence_of(const std::filesystem::path& segment) {
+  return std::stoull(segment.stem().string());
+}
+
+// Every segment in order. Segments are only ever added at the end and released from the front, so a
+// missing one is damage, and which entries it held is unknown.
+std::vector<std::filesystem::path> list_segments(const std::filesystem::path& dir) {
+  std::vector<std::filesystem::path> paths;
+  for (const auto& item : std::filesystem::directory_iterator(dir)) {
+    if (item.path().extension() == kSuffix) {
+      paths.push_back(item.path());
+    }
+  }
+  std::ranges::sort(paths);
+  for (std::size_t i = 1; i < paths.size(); ++i) {
+    if (sequence_of(paths[i]) != sequence_of(paths[i - 1]) + 1) {
+      refuse_damaged("wal segment missing before " + paths[i].string());
+    }
+  }
+  return paths;
+}
+
+struct Record {
+  RecordHeader header;
+  std::span<const std::byte> body;
+};
+
+// The record at offset, or nothing where the intact ones end: at zeros, or at a torn write, which
+// still has an unwritten (zero) sector. Anything else that fails its CRC is corruption.
+std::optional<Record> record_at(const std::filesystem::path& path, std::span<const std::byte> data,
+                                std::uint64_t offset) {
+  if (offset + sizeof(RecordHeader) > data.size()) {
+    return std::nullopt;
+  }
+  const auto head = data.subspan(offset, sizeof(RecordHeader));
+  if (all_zero(head)) {
+    return std::nullopt;
+  }
+  RecordHeader header;
+  std::memcpy(&header, head.data(), sizeof header);
+  const bool known = header.kind == RecordKind::kEntry || header.kind == RecordKind::kSnapshot;
+  const std::uint64_t size = std::min(record_bytes(header.length), data.size() - offset);
+  const auto record = data.subspan(offset, size);
+  if (known && size == record_bytes(header.length)) {
+    const auto body = record.subspan(sizeof header, header.length);
+    if (record_crc(header, body) == header.crc) {
+      return Record{.header = header, .body = body};
+    }
+  }
+  if (!has_unwritten_sector(record, offset)) {
+    refuse_damaged("corrupt wal record in " + path.string() + " at " + std::to_string(offset));
+  }
+  return std::nullopt;
 }
 
 }  // namespace
+
+void refuse_damaged(const std::string& what) {
+  throw std::runtime_error(
+      what +
+      "; synced entries may be missing, so clear this data directory and start "
+      "the node with --lost-state");
+}
 
 std::filesystem::path segment_path(const std::filesystem::path& dir, std::uint64_t sequence) {
   std::string name = std::to_string(sequence);
@@ -99,10 +155,11 @@ std::filesystem::path segment_path(const std::filesystem::path& dir, std::uint64
   return dir / (name + std::string(kSuffix));
 }
 
-Wal::Wal(std::filesystem::path dir, WalOptions options) : dir_(std::move(dir)), options_(options) {
+Wal::Wal(std::filesystem::path dir, WalOptions options, consensus::Index covered)
+    : dir_(std::move(dir)), options_(options), covered_(covered) {
   headers_.reserve(kMaxStaged);
   iov_.reserve(3 * kMaxStaged);
-  std::filesystem::create_directories(dir_);
+  create_directories_durably(dir_);
   replay();
   if (!current_) {
     roll();
@@ -110,79 +167,69 @@ Wal::Wal(std::filesystem::path dir, WalOptions options) : dir_(std::move(dir)), 
 }
 
 void Wal::replay() {
-  std::vector<std::filesystem::path> paths;
-  for (const auto& item : std::filesystem::directory_iterator(dir_)) {
-    if (item.path().extension() == kSuffix) {
-      paths.push_back(item.path());
-    }
+  std::vector<std::filesystem::path> paths = list_segments(dir_);
+  // A killed process can leave its last writes in the page cache alone. Raft takes everything read
+  // here for durable, so it is made durable before it is read.
+  for (const std::filesystem::path& path : paths) {
+    sync_file(log::File(path, O_RDONLY).fd());
   }
-  std::ranges::sort(paths);
-  released_ = !paths.empty() && std::stoull(paths.front().stem().string()) > 1;
+  sync_dir(dir_);
+  released_ = !paths.empty() && sequence_of(paths.front()) > 1;
   for (std::size_t i = 0; i < paths.size(); ++i) {
+    const bool last = i + 1 == paths.size();
+    const std::vector<std::byte> data = read_file(paths[i]);
     if (i != 0) {
+      // A crash right after a roll leaves a segment without a whole record. The next record may be
+      // smaller than the one that caused the roll and belong in the segment before.
+      if (last && !record_at(paths[i], data, 0)) {
+        std::filesystem::remove(paths[i]);
+        sync_dir(dir_);
+        paths.pop_back();
+        break;
+      }
       closed_.push_back({.sequence = sequence_, .last_index = last_index_});
     }
-    sequence_ = std::stoull(paths[i].stem().string());
+    sequence_ = sequence_of(paths[i]);
     last_index_ = 0;
-    const std::vector<std::byte> data = read_file(paths[i]);
-    const auto [end, torn] = replay_segment(paths[i], data);
-    const bool rest_written = !all_zero(std::span(data).subspan(end));
-    const bool next_fits = i + 1 < paths.size() && next_would_fit(paths[i + 1], data.size() - end);
-    if (torn || rest_written || next_fits) {
-      // Everything after a torn write is unsynced, so it is dropped and zeroed so that later
-      // appends cannot run into stale bytes.
-      zero_from(paths[i], end, data.size());
-      for (std::size_t j = i + 1; j < paths.size(); ++j) {
-        std::filesystem::remove(paths[j]);
-      }
-      sync_dir(dir_);
-      truncated_ += data.size() - end;
-      paths.resize(i + 1);
+    offset_ = replay_segment(paths[i], data);
+    const auto rest = std::span(data).subspan(offset_);
+    const bool torn = !all_zero(rest);
+    // Only the last segment can end in a torn write, since a full one is synced before the next is
+    // created. What follows the damage here may have been synced, so it is not dropped.
+    if (!last && (torn || next_would_fit(paths[i + 1], rest.size()))) {
+      refuse_damaged("wal segment " + paths[i].string() + " lost its tail");
     }
-    offset_ = end;
+    if (torn) {
+      // Unsynced, so dropped, and zeroed so that later appends cannot run into stale bytes.
+      zero_from(paths[i], offset_, data.size());
+      truncated_ += rest.size();
+    }
   }
-  if (released_ && !entries_.empty() &&
-      entries_.front().index != mark_index_ + consensus::Index(1)) {
-    throw std::runtime_error("wal does not continue its snapshot mark at " +
-                             std::to_string(mark_index_.value()));
+  if ((released_ && mark_index_ == consensus::Index(0)) ||
+      (!entries_.empty() &&
+       entries_.front().index > std::max(mark_index_, covered_) + consensus::Index(1))) {
+    refuse_damaged("wal in " + dir_.string() + " does not continue its snapshot mark at " +
+                   std::to_string(mark_index_.value()));
   }
   if (!paths.empty()) {
     current_.emplace(paths.back(), O_RDWR);
-    if (std::filesystem::file_size(paths.back()) < options_.segment_bytes) {
-      preallocate(current_->fd(), options_.segment_bytes);
+    capacity_ = std::filesystem::file_size(paths.back());
+    if (capacity_ < options_.segment_bytes) {
+      capacity_ = options_.segment_bytes;
+      preallocate(current_->fd(), capacity_);
       sync_file(current_->fd());
     }
   }
 }
 
-// Stops at the first record that is not intact. A record with an unwritten (zero) sector is a torn
-// write and ends the log there; anything else that fails its CRC is corruption and fails stop.
-Wal::Replayed Wal::replay_segment(const std::filesystem::path& path,
+std::uint64_t Wal::replay_segment(const std::filesystem::path& path,
                                   std::span<const std::byte> data) {
   std::uint64_t offset = 0;
-  while (offset + sizeof(RecordHeader) <= data.size()) {
-    const auto head = data.subspan(offset, sizeof(RecordHeader));
-    if (all_zero(head)) {
-      return {.end = offset, .torn = false};
-    }
-    RecordHeader header;
-    std::memcpy(&header, head.data(), sizeof header);
-    const bool known = header.kind == RecordKind::kEntry || header.kind == RecordKind::kSnapshot;
-    const std::uint64_t size = std::min(record_bytes(header.length), data.size() - offset);
-    const auto record = data.subspan(offset, size);
-    const bool intact =
-        known && size == record_bytes(header.length) &&
-        record_crc(header, record.subspan(sizeof header, header.length)) == header.crc;
-    if (!intact) {
-      if (has_unwritten_sector(record, offset)) {
-        return {.end = offset, .torn = true};
-      }
-      corrupt(path, offset);
-    }
-    apply(header, record.subspan(sizeof header, header.length));
-    offset += size;
+  while (const std::optional<Record> record = record_at(path, data, offset)) {
+    apply(record->header, record->body);
+    offset += record_bytes(record->header.length);
   }
-  return {.end = offset, .torn = false};
+  return offset;
 }
 
 void Wal::apply(const RecordHeader& header, std::span<const std::byte> body) {
@@ -197,9 +244,12 @@ void Wal::apply(const RecordHeader& header, std::span<const std::byte> body) {
     if (held) {
       entries_.erase(entries_.begin(),
                      entries_.begin() + static_cast<std::ptrdiff_t>((index - first).value() + 1));
-    } else {
+    } else if (!released_ || index >= first) {
       entries_.clear();
     }
+    // Otherwise the mark's own entry went with a released segment, so nothing here tells whether
+    // the log held it. That happens only to marks older than the latest, whose entry is kept, and
+    // if the log did not hold this one, the next entry or mark replaces what is left.
     mark_index_ = index;
     mark_term_ = term;
     return;
@@ -209,10 +259,12 @@ void Wal::apply(const RecordHeader& header, std::span<const std::byte> body) {
     const consensus::Index last = entries_.empty() ? mark_index_ : entries_.back().index;
     // Once early segments are released, a kept segment can open with records that follow entries
     // released with them; a later mark covers every such entry, so the gap starts the log over.
+    // Whatever a snapshot covers may be missing too.
     const bool gap = index > last + consensus::Index(1);
-    if (index <= mark_index_ || (gap && !released_)) {
-      throw std::runtime_error("wal entry " + std::to_string(index.value()) + " after " +
-                               std::to_string(last.value()));
+    const bool harmless = released_ || index <= covered_ + consensus::Index(1);
+    if (index <= mark_index_ || (gap && !harmless)) {
+      refuse_damaged("wal entry " + std::to_string(index.value()) + " after " +
+                     std::to_string(last.value()));
     }
     entries_.resize(gap || index < first ? 0 : (index - first).value());
   }
@@ -225,7 +277,7 @@ void Wal::append(std::span<const consensus::Entry> entries) {
   for (const consensus::Entry& entry : entries) {
     const std::uint64_t bytes = record_bytes(entry.data.size());
     RME_ASSERT(bytes <= options_.segment_bytes);
-    if (offset_ + staged_bytes_ + bytes > options_.segment_bytes) {
+    if (offset_ + staged_bytes_ + bytes > capacity_) {
       flush();
       roll();
     }
@@ -237,7 +289,7 @@ void Wal::append(std::span<const consensus::Entry> entries) {
 }
 
 void Wal::mark_snapshot(consensus::Index index, consensus::Term term) {
-  if (offset_ + sizeof(RecordHeader) > options_.segment_bytes) {
+  if (offset_ + sizeof(RecordHeader) > capacity_) {
     roll();
   }
   stage(make_header(RecordKind::kSnapshot, term, index, consensus::EntryType::kNoop, 0), {});
@@ -281,16 +333,23 @@ void Wal::flush() {
   iov_.clear();
 }
 
+// The full segment is synced before the next one exists, so a power loss can never keep records of
+// a later segment without those before them.
 void Wal::roll() {
   if (current_) {
-    unsynced_.push_back(std::move(*current_));
+    sync_data(current_->fd());
+#if defined(__linux__)
+    // A closed segment is only read again on restart, so its synced pages need not stay cached.
+    ::posix_fadvise(current_->fd(), 0, 0, POSIX_FADV_DONTNEED);
+#endif
     closed_.push_back({.sequence = sequence_, .last_index = last_index_});
     last_index_ = 0;
   }
   ++sequence_;
   const std::filesystem::path path = segment_path(dir_, sequence_);
   current_.emplace(path, O_RDWR | O_CREAT | O_EXCL);
-  preallocate(current().fd(), options_.segment_bytes);
+  capacity_ = options_.segment_bytes;
+  preallocate(current().fd(), capacity_);
   sync_file(current().fd());
   sync_dir(dir_);
   offset_ = 0;
@@ -298,14 +357,6 @@ void Wal::roll() {
 
 void Wal::sync() {
   flush();
-  for (const log::File& file : unsynced_) {
-    sync_data(file.fd());
-#if defined(__linux__)
-    // A closed segment is only read again on restart, so its synced pages need not stay cached.
-    ::posix_fadvise(file.fd(), 0, 0, POSIX_FADV_DONTNEED);
-#endif
-  }
-  unsynced_.clear();
   sync_data(current().fd());
   ++stats_.syncs;
   release();
@@ -313,18 +364,15 @@ void Wal::sync() {
 
 // A closed segment older than the one holding the latest snapshot mark, whose entries all sit
 // below that mark, is never needed again. The entry at the mark itself stays: replay checks its
-// term to decide whether the entries after the mark survive.
+// term to decide whether the entries after the mark survive. Each removal is durable before the
+// next, so a power loss cannot bring back one segment without those after it.
 void Wal::release() {
-  std::uint64_t removed = 0;
   while (!closed_.empty() && closed_.front().sequence < mark_sequence_ &&
          closed_.front().last_index < mark_index_.value()) {
     std::filesystem::remove(segment_path(dir_, closed_.front().sequence));
-    closed_.erase(closed_.begin());
-    ++removed;
-  }
-  if (removed != 0) {
     sync_dir(dir_);
-    stats_.segments_removed += removed;
+    closed_.erase(closed_.begin());
+    ++stats_.segments_removed;
   }
 }
 
