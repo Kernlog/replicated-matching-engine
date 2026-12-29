@@ -88,7 +88,9 @@ void Replica::forget_oldest() {
 
 void Replica::drop_results() {
   while (result_events_ > config_.max_result_events) {
-    dropped_ = *by_last_index_.upper_bound(dropped_);
+    const auto next = by_last_index_.upper_bound(dropped_);
+    RME_ASSERT(next != by_last_index_.end());
+    dropped_ = *next;
     std::vector<Event>& events = sessions_.find(dropped_.second)->second.events;
     result_events_ -= events.size();
     events = std::vector<Event>();

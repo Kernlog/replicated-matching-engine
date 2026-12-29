@@ -155,9 +155,10 @@ The incarnation changed the peer protocol, and nodes speak only one version of i
 peer that speaks another and logs an error naming it. Upgrade all nodes together, since a cluster
 with mixed versions has only as many voters as run the same one. Its number also changes with what an
 entry does to the state, as it did for the limits on sessions and results. A node refuses to start
-from a snapshot that is past them: an older version applied commands that this one would not, and
-nodes that cut the state down at different entries would disagree. The older version gets below them
-by itself once enough sessions expire.
+from a snapshot that is past them. One whose state was past them and came back below starts, and may
+then disagree with the others for good, so such a cluster needs the steps in
+[release.md](release.md#upgrading-to-the-limits-on-sessions-and-results). Time alone does not bring a
+state below the limits: a session expires after 2^20 more entries, and an idle cluster writes none.
 
 ## Verification
 
