@@ -237,6 +237,8 @@ TEST(Transport, WaitsForAFreeFileWithoutSpinning) {
   };
   const std::clock_t idle = cpu_in_a_second();
 
+  // UBSan opens a pipe when it first meets a type, so it has to meet those of the report before.
+  spdlog::error("{}", asio::error_code(asio::error::no_descriptors).message());
   // As many files as are open now, and no more.
   rlimit before{};
   ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &before), 0);
