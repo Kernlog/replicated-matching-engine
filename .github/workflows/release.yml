@@ -110,9 +110,7 @@ jobs:
     env:
       FAULTS: ${{ matrix.faults }}
       SECONDS_PER_RUN: 40
-      # The audit needs whole logs, and nodes compact theirs after 100,000 entries: two clients
-      # reach that on a hosted runner.
-      WORKERS: 1
+      WORKERS: 2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -124,9 +122,13 @@ jobs:
       - uses: ./.github/actions/candidate
       - run: |
           export CLIENT="$CANDIDATE/test-tools/chaos_client" AUDIT="$CANDIDATE/test-tools/audit"
-          for seed in 1 2 3; do
-            SEED=$seed OUT="chaos/runs/$seed" chaos/run.sh
-            chaos/check.sh "chaos/runs/$seed"
+          # 0 keeps whole logs for the audit; at 1000 nodes compact and send each other snapshots.
+          for snapshot_every in 0 1000; do
+            for seed in 1 2; do
+              out="chaos/runs/snap$snapshot_every-$seed"
+              SNAPSHOT_EVERY=$snapshot_every SEED=$seed OUT=$out chaos/run.sh
+              chaos/check.sh "$out"
+            done
           done
       - name: what ran is what ships
         run: |
