@@ -138,6 +138,7 @@ def main():
             fetch(home)
         except Exception as e:
             sys.exit(f"tools/llvm.py: cannot fetch clang {VERSION} into {home.parent}: {e}\n"
+                     "It runs on Ubuntu 24.04 with the packages that `tools/llvm.py packages` lists.\n"
                      "RME_CXX=clang++-18 builds with the distribution's compiler instead.")
     print(home)
 
