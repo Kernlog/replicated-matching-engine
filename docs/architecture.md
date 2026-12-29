@@ -80,7 +80,7 @@ one.
 | Layer | Tool | Where |
 |---|---|---|
 | protocol | TLA+ model of elections and AppendEntries, checked by TLC | `spec/`, `tlc.yml` |
-| consensus | deterministic simulator: fake clock, network, disk; swarm fault schedules; invariant checker | `sim/`, 500 seeds plus every bug-log seed per PR, a new block of 100,000 nightly |
+| consensus | deterministic simulator: fake clock, network, disk; swarm fault schedules; invariant checker | `sim/`, 950 seeds plus every bug-log seed per PR, a new block of 100,000 nightly |
 | engine | replay of 10M commands built with clang and gcc must produce the same book hash | `replay-gate` |
 | wire | libFuzzer over record, frame and Raft message decoders | `fuzz/` |
 | threads | TSan over the whole suite | `tsan` |
@@ -92,8 +92,16 @@ The simulator is a pure function of its seed, so any failure reproduces exactly:
 
 ```sh
 tools/buck2 run //tools:sim -- --seeds 4242 --verbose   # one seed with its fault schedule and trace
-tools/buck2 run //tools:sim -- --seeds 1..500            # the per-PR range
+tools/sim_seeds.py pr                                    # what CI runs for this commit
 ```
+
+Each commit runs 900 seeds of its own, picked by its hash, so every push explores new ones and a
+rerun repeats them. Seeds 1 to 50 run twice, in separate processes, and must leave the same trace.
+When a seed fails, CI runs the 900 on the parent commit too and says whether the bug is new or was
+already there; the check fails either way.
+
+The simulator counts the seeds that reach each rare situation in `sim/situations.hpp`, such as a
+snapshot installed during an election. The nightly fails if one is never reached.
 
 A chaos run keeps its nemesis schedule, client history and every node's data directory:
 
