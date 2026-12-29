@@ -15,6 +15,7 @@ namespace {
 using consensus::AppendRequest;
 using consensus::Entry;
 using consensus::EntryType;
+using consensus::Incarnation;
 using consensus::Index;
 using consensus::Message;
 using consensus::NodeId;
@@ -50,7 +51,8 @@ Message append(std::uint32_t from, std::uint32_t to, std::uint64_t index) {
                                Term(1),
                                {Entry{Term(1), Index(index), EntryType::kCommand,
                                       std::vector<std::byte>(100, std::byte{3})}},
-                               Index(0)}};
+                               Index(0),
+                               Incarnation(0)}};
 }
 
 struct Node {

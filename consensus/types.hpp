@@ -80,7 +80,8 @@ struct AppendRequest {
   Term prev_term;
   std::vector<Entry> entries;
   Index commit;
-  Incarnation to = Incarnation(0);
+  // No default, so a request that names nobody does not compile: its answers would be ignored.
+  Incarnation to;
 
   friend bool operator==(const AppendRequest&, const AppendRequest&) = default;
 };
@@ -102,7 +103,7 @@ struct AppendResponse {
 
 struct InstallSnapshot {
   Snapshot snapshot;
-  Incarnation to = Incarnation(0);
+  Incarnation to;
 
   friend bool operator==(const InstallSnapshot&, const InstallSnapshot&) = default;
 };

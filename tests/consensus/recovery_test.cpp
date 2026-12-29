@@ -54,7 +54,8 @@ TEST(RecoveryTest, RecoveringNodeRefusesVotesAndPreVotes) {
 
 TEST(RecoveryTest, StaleLeaderAloneCannotEndRecovery) {
   Raft raft(wiped(1, 3));
-  raft.step({NodeId(2), NodeId(1), Term(3), AppendRequest{Index(0), Term(0), {}, Index(0)}});
+  raft.step({NodeId(2), NodeId(1), Term(3),
+             AppendRequest{Index(0), Term(0), {}, Index(0), Incarnation(0)}});
   EXPECT_TRUE(raft.recovering());
   raft.step({NodeId(3), NodeId(1), Term(5), VoteRequest{Index(0), Term(0), false}});
   const Ready ready = raft.ready();
@@ -138,8 +139,11 @@ TEST(RecoveryTest, HintlessRejectionLeavesProgressAlone) {
 TEST(RecoveryTest, RecoveringFollowerMarksItsAcks) {
   Raft raft(wiped(1, 3));
   raft.step({NodeId(2), NodeId(1), Term(3),
-             AppendRequest{
-                 Index(0), Term(0), {Entry{Term(3), Index(1), EntryType::kNoop, {}}}, Index(0)}});
+             AppendRequest{Index(0),
+                           Term(0),
+                           {Entry{Term(3), Index(1), EntryType::kNoop, {}}},
+                           Index(0),
+                           kThisRun}});
   const Ready ready = raft.ready();
   ASSERT_EQ(ready.messages.size(), 1U);
   const auto& ack = std::get<AppendResponse>(ready.messages.front().body);

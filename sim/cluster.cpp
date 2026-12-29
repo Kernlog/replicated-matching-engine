@@ -295,7 +295,7 @@ void Cluster::observe(std::size_t i) {
 
 bool Cluster::voter_holds(std::size_t i, consensus::Index index, consensus::Term term) const {
   const Disk& disk = lost_[i] ? lost_disks_[i] : disks_[i];
-  if (disk.snapshot() && disk.snapshot()->index >= index) {
+  if (const auto& snapshot = disk.snapshot(); snapshot && snapshot->index >= index) {
     return true;
   }
   const auto& entries = disk.entries();

@@ -29,9 +29,11 @@ consensus::RaftConfig raft_config(const NodeConfig& config) {
   consensus::RaftConfig raft = config.raft;
   raft.lost_state = raft.lost_state || std::filesystem::exists(lost_marker(config));
   raft.id = config.id;
-  std::random_device entropy;
-  raft.incarnation =
-      consensus::Incarnation(std::uint64_t{entropy()} << 32U | std::uint64_t{entropy()});
+  if (raft.incarnation == consensus::Incarnation(0)) {
+    std::random_device entropy;
+    raft.incarnation =
+        consensus::Incarnation(std::uint64_t{entropy()} << 32U | std::uint64_t{entropy()});
+  }
   raft.members.clear();
   for (const io::PeerAddress& member : config.members) {
     raft.members.push_back(member.id);

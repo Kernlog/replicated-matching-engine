@@ -45,7 +45,7 @@ TEST(InstallSnapshotTest, LogDropsSuffixThatConflictsWithTheSnapshot) {
 TEST(InstallSnapshotTest, FollowerInstallsAndHandsTheSnapshotToTheStateMachine) {
   Raft raft = follower_with({1, 1});
   const Snapshot snapshot{Index(10), Term(4), {std::byte{7}}};
-  raft.step({NodeId(1), NodeId(2), Term(5), InstallSnapshot{snapshot}});
+  raft.step({NodeId(1), NodeId(2), Term(5), InstallSnapshot{snapshot, Incarnation(0)}});
   EXPECT_EQ(raft.commit(), Index(10));
   EXPECT_EQ(raft.applied(), Index(10));
   const Ready ready = raft.ready();
@@ -57,16 +57,18 @@ TEST(InstallSnapshotTest, FollowerInstallsAndHandsTheSnapshotToTheStateMachine) 
   EXPECT_EQ(reply.match, Index(10));
 
   raft.step({NodeId(1), NodeId(2), Term(5),
-             AppendRequest{Index(10), Term(4), entries(11, {5}), Index(11)}});
+             AppendRequest{Index(10), Term(4), entries(11, {5}), Index(11), Incarnation(0)}});
   EXPECT_EQ(raft.log().last_index(), Index(11));
   EXPECT_EQ(raft.ready().committed.size(), 1U);
 }
 
 TEST(InstallSnapshotTest, SnapshotBehindCommitIsAcknowledgedButIgnored) {
   Raft raft = follower_with({1, 1, 1, 1});
-  raft.step({NodeId(1), NodeId(2), Term(5), AppendRequest{Index(4), Term(1), {}, Index(4)}});
+  raft.step({NodeId(1), NodeId(2), Term(5),
+             AppendRequest{Index(4), Term(1), {}, Index(4), Incarnation(0)}});
   raft.ready();
-  raft.step({NodeId(1), NodeId(2), Term(5), InstallSnapshot{Snapshot{Index(2), Term(1), {}}}});
+  raft.step({NodeId(1), NodeId(2), Term(5),
+             InstallSnapshot{Snapshot{Index(2), Term(1), {}}, Incarnation(0)}});
   const Ready ready = raft.ready();
   EXPECT_FALSE(ready.snapshot.has_value());
   EXPECT_EQ(raft.log().snapshot_index(), Index(0));
