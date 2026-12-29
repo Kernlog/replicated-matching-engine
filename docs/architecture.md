@@ -55,6 +55,13 @@ A snapshot for the market data feed is built on the core thread. One is built at
 asked before it was begun, and the core then does other work for nine times as long. Clients share
 its bytes, which count once among the replies not taken.
 
+How fast a client takes its replies is measured from when they were sent, and it starts as if it had
+taken 16 KB. So one that is far away can be disconnected for others that take more meanwhile: with
+200 ms to the first acknowledgement it counts as slower than clients that take over 80 KB/s, until
+its own replies have picked up speed. That takes enough of those to fill the 256 MB, or clients that
+connect again hundreds of times a second to do so. There is no grace period, since the latter would
+never leave it.
+
 A client refused because its own dead connections still hold their places gets in once those time
 out.
 
