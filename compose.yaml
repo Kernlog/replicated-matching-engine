@@ -1,12 +1,11 @@
 x-node: &node
   build: .
-  image: rme-node:local
+  image: ${RME_IMAGE:-rme-node:local}
   restart: unless-stopped
   stop_grace_period: 10s
-  cap_add: [NET_ADMIN, IPC_LOCK]
+  cap_add: [IPC_LOCK]
   networks: [cluster]
   healthcheck:
-    test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/7000"]
     interval: 2s
     timeout: 1s
     retries: 15

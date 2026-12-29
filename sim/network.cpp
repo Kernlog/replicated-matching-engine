@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <utility>
+#include <variant>
 
 #include "core/assert.hpp"
 
@@ -32,6 +33,7 @@ void Network::heal() {
   config_.duplicate = 0;
   config_.reorder = 0;
   config_.late = 0;
+  config_.snapshot_transfer = Time(0);
   config_.partitions = false;
   isolated_.clear();
 }
@@ -61,6 +63,17 @@ void Network::send(consensus::Message message) {
     ++stats_.late;
     queue_->schedule(now + sample(config_.max_latency, config_.late_by),
                      Delivery{std::move(message)});
+    return;
+  }
+  if (config_.snapshot_transfer > Time(0) &&
+      std::holds_alternative<consensus::InstallSnapshot>(message.body)) {
+    ++stats_.slow_snapshots;
+    Time at = now + config_.snapshot_transfer + config_.max_latency;
+    if (config_.snapshots_block) {
+      Time& tail = tail_[{message.from, message.to}];
+      at = tail = std::max(tail, at);
+    }
+    queue_->schedule(at, Delivery{std::move(message)});
     return;
   }
   Time at = now + sample(config_.min_latency, config_.max_latency);
