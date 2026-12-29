@@ -61,6 +61,7 @@ int main(int argc, char** argv) {
   rme::node::NodeConfig config;
   std::uint32_t tick_ms = 10;
   std::uint16_t client_port = 7000;
+  rme::gateway::GatewayLimits limits;
   std::string level = "info";
   std::string md_target;
   app.set_config("--config", "", "TOML or INI file with these options");
@@ -74,6 +75,8 @@ int main(int argc, char** argv) {
   app.add_option("--member", members, "host:port of every member in id order")->required();
   app.add_option("--listen", config.listen_host, "Address to accept peers on");
   app.add_option("--client-port", client_port, "Port the client gateway listens on");
+  app.add_option("--max-clients", limits.clients, "Client connections accepted at a time")
+      ->check(CLI::PositiveNumber);
   app.add_option("--tick-ms", tick_ms, "Raft tick interval")->check(CLI::Range(1U, 1000U));
   app.add_option("--snapshot-every", config.snapshot_every,
                  "Snapshot and compact the log every this many entries; 0 never");
@@ -117,7 +120,7 @@ int main(int argc, char** argv) {
       config.network_cpu = cpus[1];
       config.storage_cpu = cpus[2];
     }
-    rme::gateway::Gateway gateway(config.listen_host, client_port);
+    rme::gateway::Gateway gateway(config.listen_host, client_port, limits);
     rme::node::Node node(config, gateway.outcome_handler());
     std::optional<rme::md::Publisher> publisher;
     if (!md_target.empty()) {

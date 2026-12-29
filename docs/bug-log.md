@@ -176,3 +176,10 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Root cause: a session keeps the result of its last command, and every resend copied it. One 48-byte resend of a full book's sweep asks for 2.6 MB, an entry has room for 1,365 of them, and `Replica::apply` held an entry's results together before the node passed them on, copied again. Followers did the same for clients they do not have
 - Fix: `Replica::apply` lends each outcome for one call, as a view of the events the session already holds. The gateway copies only an ack it will queue: some connection has the session, and the ring has room. Log, snapshots, hashes and acks are unchanged
 - Regression: `Node.HoldsOneResultAtATimeHoweverManyAnEntryAsksFor`, `ReplicaTest.AResultOutlivesTheCommandsThatFollowIt`, `StalledGateway.QueuesNothingForASessionWithoutAConnection`, `Gateway.QueuesNothingForASessionWhoseConnectionClosed`, `Gateway.ClosingOtherSessionsConnectionsKeepsASessionsAcks`
+
+## B-026: clients can take every open file of a node, and fill its memory between them
+- Found by: review of B-024, whose bounds are per connection
+- Symptom: one client that named 400,000 sessions had the gateway hold 400,000 routes, and every client that does not read costs megabytes, with no end to how many may connect. Once the node is out of files the gateway spins on accept, and the node cannot open its next WAL segment
+- Root cause: the gateway accepted every connection, took any number for a session, and had no bound over all connections. A client whose host is gone kept its connection until TCP gave up, or for ever if nothing was being sent. A failed accept was tried again at once, and the connection it failed on was still there
+- Fix: a limit on clients, which leaves the node its files; on the sessions of one connection; and on the replies that all clients leave unread. The kernel closes a connection whose client takes nothing for 15 seconds or does not answer keepalives, and a failed accept is tried again after 100 ms
+- Regression: `GatewayLimits.*`
