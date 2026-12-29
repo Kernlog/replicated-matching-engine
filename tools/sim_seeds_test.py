@@ -13,6 +13,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import sim_seeds
 
 # Seed 7 breaks an invariant, seed 13 kills the process, every process prints its own trace of 20.
+# Seed 40 allocates more than any seed may.
 FAKE_SIM = f"""#!{sys.executable}
 import os, sys
 first, last = map(int, sys.argv[2].split(".."))
@@ -20,6 +21,8 @@ for seed in range(first, last + 1):
     if seed == 13:
         sys.stdout.flush()
         os.abort()
+    if seed == 40:
+        bytearray(4 << 30)
     trace = os.getpid() if seed == 20 else seed
     print(f"seed={{seed}} trace={{trace}}", "FAIL" if seed == 7 else "ok")
     if seed == 7:
@@ -52,6 +55,10 @@ class SimSeeds(unittest.TestCase):
         first = sim_seeds.run(self.sim, range(14, 31))
         second = sim_seeds.run(self.sim, range(14, 31), 1)
         self.assertEqual([seed for seed in first if first[seed] != second[seed]], [20])
+
+    @unittest.skipUnless(sys.platform == "linux", "macOS has no such limit")
+    def test_a_seed_that_eats_all_memory_is_named(self):
+        self.assertEqual(list(sim_seeds.failures(sim_seeds.run(self.sim, range(38, 43)))), [40])
 
     def test_the_nightly_fails_when_a_situation_never_came_up(self):
         def nightly(first, count):

@@ -26,6 +26,8 @@ FRESH_COUNT = 900
 # Above every seed the nightly can reach, which numbers its blocks by date.
 FRESH_FROM = 1 << 40
 SECONDS_PER_SEED = 60
+# A seed that never stops allocating should fail and be named, not take the machine down.
+LIMITED = ["sh", "-c", 'ulimit -v 2000000 2>/dev/null; exec "$0" "$@"']
 
 
 def git(*args):
@@ -49,7 +51,7 @@ def execute(binary, seeds, reached):
     """
     try:
         done = subprocess.run(
-            [binary, "--seeds", f"{seeds[0]}..{seeds[-1]}"],
+            [*LIMITED, binary, "--seeds", f"{seeds[0]}..{seeds[-1]}"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             timeout=SECONDS_PER_SEED * len(seeds),
         )
