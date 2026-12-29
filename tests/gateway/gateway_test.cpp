@@ -962,8 +962,8 @@ TEST(GatewayLimits, AClientThatReadsGetsALargeResultWhileOthersHoldTheLimit) {
 TEST(GatewayLimits, AClientOnASlowLinkOutlastsThoseThatTakeNothing) {
   constexpr std::uint64_t kOrders = 40'000;
   constexpr int kAsked = 4;
-  // Room for several of the others beside it. A new one counts as fast at first, so with room for only
-  // one or two the client could be the slowest there is.
+  // Room for several of the others beside it. A new one counts as fast at first, so with room for
+  // only one or two the client could be the slowest there is.
   constexpr std::size_t kUnsent = std::size_t{16} << 20U;
   const Limited limited(GatewayLimits{.unsent_bytes = kUnsent});
   Wire maker(limited.gateway.port());
