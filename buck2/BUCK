@@ -8,6 +8,7 @@ exec_platform(
     platform = "prelude//platforms:default",
     remote_cache = read_config("rme", "remote_cache", "false") == "true" and
                    read_config("rme", "toolchain_id", "") != "",
+    remote_execution = read_config("rme", "remote_execution", "false") == "true",
     visibility = ["PUBLIC"],
 )
 
