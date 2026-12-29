@@ -2,11 +2,12 @@
 # Lists what the toolchain adds to a build that no action declares: the tools and the libraries that
 # hold most of their code, the target, every system header we read, and every file a link reads.
 # tools/buck2 keys the cache by it. tools/check_reproducible.sh checks that no header is missing.
-# usage: tools/toolchain.sh CXX AR
+# With clang-tidy as a third tool the list covers what a check reads too.
+# usage: tools/toolchain.sh CXX AR [CLANG_TIDY]
 set -euo pipefail
 export LC_ALL=C  # the order of the list is part of the key
 cd "$(dirname "$0")/.."
-cxx=$1 ar=$2
+cxx=$1 ar=$2 tidy=${3:-}
 hash_files() { if linux; then xargs -0 sha256sum; else xargs -0 shasum -a 256; fi; }
 clean() { env -u TMPDIR -u CPATH -u C_INCLUDE_PATH -u CPLUS_INCLUDE_PATH -u LIBRARY_PATH "$cxx" "$@"; }
 linux() { [ "$(uname -s)" = Linux ]; }
@@ -59,6 +60,12 @@ list() {
     libraries=$(linked)
     [[ "$libraries" == *libc.so* && "$libraries" == *libstdc++* ]] || { echo "$0: cannot list what a link reads" >&2; exit 2; }
     printf '%s\n' "$libraries"
+  fi
+  if [ -n "$tidy" ]; then
+    echo "$tidy"
+    if linux; then ldd "$tidy" | sed -n 's|.* => \(/[^ ]*\).*|\1|p' | sort -u; fi
+    # It finds clang's own headers beside itself, which need not be the compiler's.
+    find "$(dirname "$(realpath "$tidy")")/../lib/clang/" -path '*/include/*' -type f | sort
   fi
 }
 

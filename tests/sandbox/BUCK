@@ -1,0 +1,6 @@
+load(":no_network.bzl", "no_network_test")
+
+no_network_test(
+    name = "no_network",
+    labels = ["deterministic"],
+)
