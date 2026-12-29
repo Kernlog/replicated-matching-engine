@@ -27,7 +27,9 @@ struct RecordHeader {
   std::uint64_t index = 0;
   RecordKind kind = RecordKind::kEntry;
   consensus::EntryType entry_type = consensus::EntryType::kNoop;
-  std::array<std::uint8_t, 6> reserved{};
+  std::uint16_t reserved = 0;
+  // How much of the segment was already durable when this was written. Zero in older records.
+  std::uint32_t synced = 0;
 };
 
 static_assert(sizeof(RecordHeader) == 32);
@@ -102,6 +104,7 @@ class Wal {
   bool released_ = false;
   std::uint64_t offset_ = 0;
   std::uint64_t capacity_ = 0;
+  std::uint64_t synced_ = 0;
   std::uint64_t staged_bytes_ = 0;
   std::vector<RecordHeader> headers_;
   std::vector<iovec> iov_;

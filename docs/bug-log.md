@@ -134,3 +134,10 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Root cause: nothing told one run of a node from the next. A late ack of the earlier run cleared `recovering` or raised `match` for a node that no longer held the entry, and a commit index or a term sent before the loss could end recovery although it said nothing about what the node did in between. A vote given to the earlier run's log could also elect the new one
 - Fix: every start of a node draws a unique incarnation. A request names the run it is meant for and the answer repeats it, so the leader drops acks that answer an earlier run and starts over for a new one, votes count only for the run that asked, and recovery ends only on terms and a commit index sent to this run. The Raft frame type is now 2, so all nodes must be upgraded together
 - Regression: `RecoveryTest.LateAckFromAnEarlierRun*`, `RecoveryTest.TrafficMeantForAnEarlierRunCannotEndRecovery`, `RecoveryTest.TermsToldToAnEarlierRunCannotEndRecovery`, `RecoveryTest.VoteForAnEarlierRunDoesNotElectThisOne`; the four seeds in the sim suite
+
+## B-022: damage in the last WAL segment is cut off as a torn write
+- Found by: review of B-018
+- Symptom: with 1..40 synced one by one and one sector of the last segment zeroed since, the node opens with a prefix of the log and erases the rest
+- Root cause: an unwritten sector is how a torn write shows, and nothing on disk said which part of the segment had been synced
+- Fix: every record carries how much of its segment was synced before it was written. When an intact record after the damage says its place was synced, open refuses. Damage to the last batch, or that leaves no intact record behind it, still reads as a torn write
+- Regression: `DiskStorage.RefusesAnUnwrittenSectorInTheSyncedPartOfTheLastSegment`, `DiskStorage.RefusesALastSegmentThatLostItsSyncedStart`, `DiskStorage.OpensALogWhoseRecordsDoNotSayWhatWasSynced`
