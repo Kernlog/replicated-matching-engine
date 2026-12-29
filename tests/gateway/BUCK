@@ -7,5 +7,6 @@ rme_cxx_tests(
         "//gateway:gateway",
         "//testing:testing",
         "//tests/node:cluster",
+        "//third_party:spdlog",
     ],
 )

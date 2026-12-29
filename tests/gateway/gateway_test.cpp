@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <spdlog/spdlog.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -1105,6 +1106,8 @@ TEST(GatewayLimits, WaitsForAFreeFileWithoutSpinning) {
     return std::clock() - before;
   };
   const std::clock_t idle = cpu_in_a_second();
+  // UBSan opens a pipe when it first meets a type, so it has to meet those of the report before.
+  spdlog::error("{}", asio::error_code(asio::error::no_descriptors).message());
   {
     const NoFilesLeft none;
     late.connect(limited.gateway.port());
