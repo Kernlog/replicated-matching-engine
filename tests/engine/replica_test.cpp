@@ -181,6 +181,18 @@ TEST(ReplicaTest, DuplicateReturnsCachedEventsWithoutEffect) {
   EXPECT_EQ(replica.applied_index(), 4U);
 }
 
+// Outcomes share the session's list, and an ack may still hold one when the session has moved on.
+TEST(ReplicaTest, AResultOutlivesTheCommandsThatFollowIt) {
+  Replica replica;
+  const std::uint64_t id = registered(replica, 1);
+  const std::vector<Outcome> held =
+      apply(replica, 2, batch({from(id, 1, buy(1, 100, 10)), from(id, 1, buy(1, 100, 10))}));
+  ASSERT_EQ(held.size(), 2U);
+  EXPECT_EQ(held.front().events.data(), held.back().events.data());
+  apply(replica, 3, batch({from(id, 2, Cancel{OrderId(1)}), from(id, 3, Cancel{OrderId(1)})}));
+  EXPECT_EQ(held.front().events, (std::vector<Event>{Accepted{OrderId(1)}}));
+}
+
 TEST(ReplicaTest, StaleOutOfOrderAndUnknownSessionsHaveNoEffect) {
   Replica replica;
   const std::uint64_t id = registered(replica, 1);
