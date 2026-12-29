@@ -84,6 +84,23 @@ TEST(ClusterTest, ReportsLivenessFailureWhenTheWindowIsTooShort) {
   EXPECT_NE(stats.violations.back().find("no majority"), std::string::npos);
 }
 
+TEST(ClusterTest, ReportsANodeStillRecoveringWhenTheWindowEnds) {
+  int reported = 0;
+  for (std::uint64_t seed = 1; seed <= 20; ++seed) {
+    SimConfig config;
+    config.seed = seed;
+    config.duration = Time(20'000);
+    config.heal_window = Time(100);
+    config.faults.crash_one_in = 0;
+    config.faults.wipe_one_in = 400;
+    config.workload.snapshot_every = 64;
+    for (const std::string& violation : Cluster(config).run().violations) {
+      reported += violation.ends_with("is still recovering") ? 1 : 0;
+    }
+  }
+  EXPECT_GT(reported, 0);
+}
+
 TEST(ClusterTest, EveryNodeCatchesUpAfterHealThoughSnapshotsWereSlow) {
   for (std::uint64_t seed = 1; seed <= 10; ++seed) {
     SimConfig config;

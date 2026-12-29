@@ -13,6 +13,8 @@ namespace rme::sim {
 
 namespace {
 
+constexpr Time kStuckAfter(1'000);
+
 std::vector<consensus::NodeId> member_ids(std::uint32_t count) {
   std::vector<consensus::NodeId> ids;
   ids.reserve(count);
@@ -156,20 +158,32 @@ void Cluster::heal() {
   }
 }
 
-// Every node has applied an entry past anything that existed at the heal.
+// Every node has applied an entry past anything that existed at the heal, and votes again.
 bool Cluster::recovered() const {
   return std::ranges::all_of(
-      machines_, [&](const EngineMachine& machine) { return machine.applied() > heal_mark_; });
+             machines_,
+             [&](const EngineMachine& machine) { return machine.applied() > heal_mark_; }) &&
+         !std::ranges::any_of(nodes_,
+                              [&](const consensus::Raft& node) { return overdue_recovery(node); });
+}
+
+// Without snapshots a wiped node replays the whole log first, which can outlast the window.
+bool Cluster::overdue_recovery(const consensus::Raft& node) const {
+  return config_.workload.snapshot_every != 0 && node.recovering();
 }
 
 // A majority must have recovered when the window ends. Any other node may still be replaying a long
-// backlog an entry at a time, but one that applied nothing for half the window is stuck.
+// backlog an entry at a time, but one that has applied nothing for a while is stuck.
 void Cluster::check_liveness() {
   std::size_t past = 0;
   for (std::size_t i = 0; i < machines_.size(); ++i) {
+    if (overdue_recovery(nodes_[i])) {
+      stats_.violations.push_back("liveness: node " + std::to_string(i + 1) +
+                                  " is still recovering");
+    }
     if (machines_[i].applied() > heal_mark_) {
       ++past;
-    } else if (progressed_at_[i] + Time(config_.heal_window.value() / 2) <= queue_.now()) {
+    } else if (progressed_at_[i] + kStuckAfter <= queue_.now()) {
       stats_.violations.push_back("liveness: node " + std::to_string(i + 1) +
                                   " is stuck at index " +
                                   std::to_string(machines_[i].applied().value()) + " of " +

@@ -175,6 +175,25 @@ TEST(NetworkTest, SnapshotTransfersTakeLongerAndLaterMessagesPassThem) {
   EXPECT_EQ(next_kind(Time(520)), std::optional<std::size_t>(4));
 }
 
+TEST(NetworkTest, BlockingSnapshotHoldsUpLaterMessagesOnItsLinkOnly) {
+  NetworkConfig config;
+  config.snapshot_transfer = Time(500);
+  config.snapshots_block = true;
+  EventQueue queue;
+  Network network(queue, config, {NodeId(1), NodeId(2), NodeId(3)}, 42);
+  network.send(Message{NodeId(1), NodeId(2), Term(1), consensus::InstallSnapshot{}});
+  network.send(Message{NodeId(1), NodeId(2), Term(1), VoteRequest{}});
+  network.send(Message{NodeId(1), NodeId(3), Term(1), VoteRequest{}});
+  std::vector<std::pair<NodeId, std::size_t>> order;
+  while (const auto event = queue.pop_until(Time(1000))) {
+    const Message& message = std::get<Delivery>(*event).message;
+    order.emplace_back(message.to, message.body.index());
+  }
+  const std::vector<std::pair<NodeId, std::size_t>> expected{
+      {NodeId(3), 0}, {NodeId(2), 4}, {NodeId(2), 0}};
+  EXPECT_EQ(order, expected);
+}
+
 TEST(NetworkTest, PartitionsBlockForASampledDurationThenHeal) {
   NetworkConfig config;
   config.min_latency = Time(1);

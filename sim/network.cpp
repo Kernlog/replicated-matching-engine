@@ -68,8 +68,12 @@ void Network::send(consensus::Message message) {
   if (config_.snapshot_transfer > Time(0) &&
       std::holds_alternative<consensus::InstallSnapshot>(message.body)) {
     ++stats_.slow_snapshots;
-    queue_->schedule(now + config_.snapshot_transfer + config_.max_latency,
-                     Delivery{std::move(message)});
+    Time at = now + config_.snapshot_transfer + config_.max_latency;
+    if (config_.snapshots_block) {
+      Time& tail = tail_[{message.from, message.to}];
+      at = tail = std::max(tail, at);
+    }
+    queue_->schedule(at, Delivery{std::move(message)});
     return;
   }
   Time at = now + sample(config_.min_latency, config_.max_latency);
