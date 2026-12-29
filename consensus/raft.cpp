@@ -324,7 +324,8 @@ void Raft::probe_from(Progress& peer, Index next) {
 // sent before them has lost it, while one still receiving it answers nothing. A tick counts once
 // however many answers it brings: a backlog of earlier heartbeats is answered in one burst. The
 // wait doubles because heartbeats can overtake a snapshot that waits for the leader's disk, up to a
-// bound, so a run of losses never puts off the next copy for long.
+// bound, so a run of losses never puts off the next copy for long. Accepted limit: if snapshots
+// keep waiting longer than that bound and the leader compacts as often, the follower never has one.
 bool Raft::snapshot_lost(Progress& peer) const {
   if (!std::exchange(peer.answered, false)) {
     return false;

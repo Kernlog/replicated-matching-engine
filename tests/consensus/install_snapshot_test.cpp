@@ -132,6 +132,7 @@ struct SnapshotTransfer {
   int sent = 0;
   int rejections = 0;
   Index highest_heartbeat;
+  Index last_prev = Index(0);
   bool fifo = false;
   bool drop_replies = false;
   bool other_alive = false;
@@ -173,9 +174,11 @@ struct SnapshotTransfer {
   void send(const Message& message) {
     if (is_snapshot(message)) {
       ++sent;
-    } else if (const auto* append = std::get_if<AppendRequest>(&message.body);
-               append != nullptr && !in_flight.empty()) {
-      highest_heartbeat = std::max(highest_heartbeat, append->prev_index);
+    } else if (const auto* append = std::get_if<AppendRequest>(&message.body)) {
+      last_prev = append->prev_index;
+      if (!in_flight.empty()) {
+        highest_heartbeat = std::max(highest_heartbeat, append->prev_index);
+      }
     }
     if (is_snapshot(message) || (fifo && !in_flight.empty())) {
       in_flight.push_back(message);
@@ -267,6 +270,7 @@ TEST(SnapshotTransferTest, SnapshotHoldingUpTheLinkIsNeverResent) {
   transfer.land();
   transfer.run(1);
   EXPECT_TRUE(transfer.caught_up());
+  EXPECT_EQ(transfer.last_prev, transfer.leader.log().last_index());
   transfer.run(10 * kElectionTicks);
   EXPECT_EQ(transfer.sent, 1);
 }
