@@ -95,7 +95,9 @@ class Node {
   void submit(std::vector<std::byte> command) noexcept;
 
   // From the client-facing thread: done runs on the core thread with the replica image, between
-  // two applies, so whatever the core publishes alongside is consistent with it.
+  // two applies, so whatever the core publishes alongside is consistent with it. The image is no
+  // older than the request. Building one holds the core, so it rests in between and the next may
+  // wait: however many are asked for, they take a tenth of its time at most.
   void request_snapshot(SnapshotHandler done) noexcept;
 
   [[nodiscard]] NodeStatus status() const noexcept;
@@ -120,6 +122,7 @@ class Node {
 
   void run(const std::stop_token& stop);
   bool propose_commands();
+  bool serve_snapshot();
   void finish_recovery();
   void apply(const consensus::Entry& entry);
   void report_refused_matches(std::chrono::steady_clock::time_point now);
@@ -145,6 +148,7 @@ class Node {
   // recovery depended on is durable.
   bool recovering_ = false;
   bool sent_ = false;
+  std::chrono::steady_clock::time_point next_snapshot_;
   std::uint64_t reported_refusals_ = 0;
   std::chrono::steady_clock::time_point next_report_;
   struct alignas(kFalseSharingRange) Published {
