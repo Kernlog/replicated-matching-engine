@@ -98,6 +98,8 @@ together. The limits on sessions and results changed it again, and need more tha
 
 ### Upgrading to the limits on sessions and results
 
+Only for a cluster that ran a commit from before v0.1.0. Every release has the limits.
+
 Peer frame type 3 stands for a new rule: a replica forgets sessions past 524,288 and drops results past
 524,288 events. A node replays its log from its last snapshot, by the rules of the version it runs. If
 the state went past a limit after that snapshot, the old version applied commands that the new one
