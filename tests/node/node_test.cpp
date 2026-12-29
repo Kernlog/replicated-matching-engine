@@ -198,7 +198,6 @@ TEST(Node, CompactsTheLogAndKeepsAgreeing) {
 // Under steady load the next write is queued before the last one syncs, so the core always holds
 // something. Here the disk never syncs a batch until later entries are already waiting behind it.
 TEST(Node, CompactsWhileWritesAreAlwaysInFlight) {
-  constexpr std::uint64_t kEntries = 64;
   const io::TempDir dir;
   ScriptedLeader leader;
   NodeConfig config = leader.follower(dir.path());
@@ -215,21 +214,26 @@ TEST(Node, CompactsWhileWritesAreAlwaysInFlight) {
   });
   node->start();
   leader.connect(*node);
-  for (std::uint64_t index = 1; index <= kEntries; ++index) {
-    EXPECT_TRUE(LocalCluster::eventually([&] {
-      leader.append(index, index);
-      return node->status().commit == index;
-    }));
-  }
+  // The load goes on until the cut shows: once it ends the disk waits for entries that never come,
+  // and on a slow machine that can be before the first snapshot is durable.
+  std::uint64_t sent = 0;
   EXPECT_TRUE(LocalCluster::eventually(
-      [&] { return node->status().snapshot_index >= kEntries / 2; }, std::chrono::seconds(2)));
+      [&] {
+        ++sent;
+        EXPECT_TRUE(LocalCluster::eventually([&] {
+          leader.append(sent, sent);
+          return node->status().commit == sent;
+        }));
+        return node->status().snapshot_index >= 32;
+      },
+      std::chrono::seconds(20)));
   load_over.store(true);
-  EXPECT_TRUE(LocalCluster::eventually([&] { return node->status().applied == kEntries; }));
+  EXPECT_TRUE(LocalCluster::eventually([&] { return node->status().applied == sent; }));
   node->stop();
   node.reset();
   const io::Durable durable = io::DiskStorage(dir.path()).take_recovered();
   const consensus::Snapshot snapshot = durable.snapshot.value_or(consensus::Snapshot{});
-  EXPECT_EQ(snapshot.index.value() + durable.log.size(), kEntries);
+  EXPECT_EQ(snapshot.index.value() + durable.log.size(), sent);
   EXPECT_EQ(snapshot.term, ScriptedLeader::kTerm);
   const std::optional<engine::Replica> image = engine::Replica::restore(snapshot.data);
   EXPECT_EQ(image ? image->applied_index() : 0, snapshot.index.value());
