@@ -275,6 +275,22 @@ TEST(SnapshotTransferTest, SnapshotHoldingUpTheLinkIsNeverResent) {
   EXPECT_EQ(transfer.sent, 1);
 }
 
+TEST(SnapshotTransferTest, RejectionAfterTheSnapshotLandsIsAnsweredAtOnce) {
+  SnapshotTransfer transfer;
+  transfer.run(1);
+  transfer.land();
+  const Index held = transfer.follower.log().last_index();
+  transfer.leader.propose(std::array{std::byte{1}});
+  transfer.leader.ready();
+  transfer.leader.step(transfer.reply(3, {false, Index(0), held + Index(1), Term(0)}));
+  const std::vector<Message> messages = transfer.leader.ready().messages;
+  ASSERT_EQ(messages.size(), 1U);
+  const auto* append = std::get_if<AppendRequest>(&messages.front().body);
+  ASSERT_NE(append, nullptr);
+  EXPECT_EQ(append->prev_index, held);
+  EXPECT_EQ(append->entries.size(), 1U);
+}
+
 TEST(SnapshotTransferTest, LateRepliesDoNotResendTheSnapshotInFlight) {
   SnapshotTransfer transfer;
   transfer.run(1);
