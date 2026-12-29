@@ -4,6 +4,7 @@
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -13,6 +14,7 @@
 
 #include "core/spsc.hpp"
 #include "gateway/protocol.hpp"
+#include "io/frame.hpp"
 #include "node/node.hpp"
 
 namespace rme::gateway {
@@ -22,6 +24,11 @@ namespace rme::gateway {
 // command survives any minority of failures.
 class Gateway {
  public:
+  // PLACEHOLDER
+  static constexpr std::size_t kPauseUnsentBytes = std::size_t{256} << 10U;
+  static constexpr std::size_t kMaxInFlight = 4096;
+  static constexpr std::size_t kMaxUnsentBytes = std::size_t{16} << 20U;
+
   Gateway(const std::string& host, std::uint16_t port);
   Gateway(const Gateway&) = delete;
   Gateway& operator=(const Gateway&) = delete;
@@ -36,9 +43,18 @@ class Gateway {
   void stop();
 
   [[nodiscard]] std::uint16_t port() const;
-  // Acks dropped because the gateway was not draining them.
+  // Acks dropped because the gateway was not draining them, or because the session moved to a
+  // connection that is behind on its own.
   [[nodiscard]] std::uint64_t dropped_acks() const noexcept {
     return dropped_acks_.load(std::memory_order_relaxed);
+  }
+  // Bytes of replies that clients have not taken yet.
+  [[nodiscard]] std::uint64_t unsent_bytes() const noexcept {
+    return unsent_bytes_.load(std::memory_order_relaxed);
+  }
+  // Connections left unread until their client catches up on its replies.
+  [[nodiscard]] std::uint64_t paused() const noexcept {
+    return paused_.load(std::memory_order_relaxed);
   }
   // Sessions and pending registrations whose acks have a connection to go to.
   [[nodiscard]] std::uint64_t routes() const noexcept {
@@ -51,7 +67,10 @@ class Gateway {
 
   asio::awaitable<void> accept();
   asio::awaitable<void> serve(std::shared_ptr<Connection> connection);
-  static asio::awaitable<void> write_loop(std::shared_ptr<Connection> connection);
+  asio::awaitable<void> write_loop(std::shared_ptr<Connection> connection);
+  void on_frame(const std::shared_ptr<Connection>& connection, const io::Frame& frame);
+  template <typename Encode>
+  void reply(Connection& connection, Encode encode);
   void on_snapshot_request(const std::shared_ptr<Connection>& connection);
   void on_submit(const std::shared_ptr<Connection>& connection, std::span<const std::byte> body);
   void drain();
@@ -64,6 +83,8 @@ class Gateway {
   alignas(kFalseSharingRange) std::atomic<bool> drain_posted_{false};
   std::atomic<std::uint64_t> dropped_acks_{0};
   std::atomic<std::uint64_t> routes_{0};
+  std::atomic<std::uint64_t> unsent_bytes_{0};
+  std::atomic<std::uint64_t> paused_{0};
   Routes registering_;
   Routes sessions_;
   std::jthread thread_;

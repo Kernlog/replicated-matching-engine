@@ -2,13 +2,17 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <asio/connect.hpp>
 #include <asio/read.hpp>
 #include <asio/write.hpp>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
+#include <thread>
 #include <vector>
 
 #include "io/frame.hpp"
@@ -31,6 +35,39 @@ class Wire {
     std::vector<std::byte> out;
     encode_submit(record, out);
     asio::write(socket_, asio::buffer(out));
+  }
+
+  // Returns how many were sent before the connection ended.
+  std::uint64_t submit_all(std::span<const codec::ClientRecordBytes> records) {
+    std::vector<std::byte> out;
+    for (std::uint64_t sent = 0; sent < records.size();) {
+      const std::size_t count = std::min<std::size_t>(256, records.size() - sent);
+      out.clear();
+      for (const codec::ClientRecordBytes& record : records.subspan(sent, count)) {
+        encode_submit(record, out);
+      }
+      asio::error_code error;
+      asio::write(socket_, asio::buffer(out), error);
+      if (error) {
+        return sent;
+      }
+      sent += count;
+    }
+    return records.size();
+  }
+
+  std::uint64_t open_session(std::uint64_t nonce) {
+    submit(codec::encode_register(nonce));
+    return next_ack().client;
+  }
+
+  void write(std::span<const std::byte> bytes) {
+    asio::write(socket_, asio::buffer(bytes.data(), bytes.size()));
+  }
+
+  void hang_up() {
+    asio::error_code ignored;
+    socket_.shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
   }
 
   Ack next_ack() {
@@ -187,6 +224,144 @@ TEST(Gateway, ClosingTheOldConnectionKeepsAMovedSessionsRoute) {
   ASSERT_EQ(gateway->routes(), 1U);
   submit(2);
   EXPECT_EQ(wire.next_ack().seq, 2U);
+}
+
+codec::ClientRecordBytes command(std::uint64_t session, std::uint64_t seq,
+                                 const engine::Command& body) {
+  return codec::encode(engine::ClientCommand{.client = session, .seq = seq, .command = body});
+}
+
+// Cancels of an unknown order: each is acked with one event, so every ack has the same size.
+std::vector<codec::ClientRecordBytes> cancels(std::uint64_t session, std::uint64_t count) {
+  std::vector<codec::ClientRecordBytes> records;
+  records.reserve(count);
+  for (std::uint64_t seq = 1; seq <= count; ++seq) {
+    records.push_back(command(session, seq, engine::Cancel{OrderId(1)}));
+  }
+  return records;
+}
+
+std::size_t cancel_ack_size() {
+  std::vector<std::byte> out;
+  encode_ack(Ack{.events = {engine::Rejected{}}}, out);
+  return out.size();
+}
+
+// More acks than both kernel socket buffers hold, so the rest waits in the gateway or is not asked
+// for yet.
+constexpr std::uint64_t kFlood = 150'000;
+
+struct GatewayBacklog : ::testing::Test {
+  GatewayBacklog()
+      : cluster(1, [this](std::uint32_t, node::Node&, Gateway& started) { gateway = &started; }) {
+    EXPECT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
+  }
+
+  const Gateway* gateway = nullptr;
+  LocalCluster cluster;
+};
+
+TEST_F(GatewayBacklog, StaysBoundedForAClientThatNeverReads) {
+  auto deaf = std::make_unique<Wire>(cluster.client_port(1));
+  const std::vector<codec::ClientRecordBytes> flood = cancels(deaf->open_session(1), kFlood);
+  std::atomic<bool> all_sent{false};
+  std::jthread sender([&] { all_sent.store(deaf->submit_all(flood) == kFlood); });
+  EXPECT_TRUE(LocalCluster::eventually([&] {
+    return all_sent.load() ||
+           (gateway->paused() == 1 && gateway->unsent_bytes() > Gateway::kPauseUnsentBytes);
+  }));
+  // Acks come in log order, so with the last of these the flood's own are all in.
+  Wire other(cluster.client_port(1));
+  const std::uint64_t session = other.open_session(2);
+  for (std::uint64_t seq = 1; seq <= 100; ++seq) {
+    other.submit(command(session, seq, engine::Cancel{OrderId(1)}));
+    EXPECT_EQ(other.next_ack().result, engine::SessionResult::kApplied);
+  }
+  EXPECT_LE(gateway->unsent_bytes(),
+            Gateway::kPauseUnsentBytes + (Gateway::kMaxInFlight + 1) * cancel_ack_size());
+  deaf->hang_up();
+  sender.join();
+  deaf.reset();
+  EXPECT_TRUE(LocalCluster::eventually([&] { return gateway->unsent_bytes() == 0; }));
+}
+
+TEST_F(GatewayBacklog, LosesNoAckOfASlowClientThatCatchesUp) {
+  Wire slow(cluster.client_port(1));
+  const std::vector<codec::ClientRecordBytes> flood = cancels(slow.open_session(1), kFlood);
+  std::jthread sender([&] { EXPECT_EQ(slow.submit_all(flood), kFlood); });
+  EXPECT_TRUE(LocalCluster::eventually([&] {
+    return gateway->paused() == 1 && gateway->unsent_bytes() > Gateway::kPauseUnsentBytes;
+  }));
+  std::uint64_t in_order = 0;
+  for (std::uint64_t seq = 1; seq <= kFlood; ++seq) {
+    const Ack ack = slow.next_ack();
+    in_order += ack.seq == seq && ack.result == engine::SessionResult::kApplied ? 1U : 0U;
+  }
+  EXPECT_EQ(in_order, kFlood);
+  EXPECT_EQ(gateway->dropped_acks(), 0U);
+}
+
+// One ack can carry thousands of fills, and resending its command asks for all of them again.
+TEST_F(GatewayBacklog, DisconnectsAClientWhoseFewCommandsOweTooMuch) {
+  constexpr std::uint64_t kMakers = 10'000;
+  constexpr std::uint64_t kResends = 200;
+  Wire maker(cluster.client_port(1));
+  const std::uint64_t makers = maker.open_session(1);
+  for (std::uint64_t seq = 1; seq <= kMakers; ++seq) {
+    maker.submit(
+        command(makers, seq, engine::LimitOrder{OrderId(seq), Side::kSell, Price(100), Qty(1)}));
+    ASSERT_EQ(maker.next_ack().seq, seq);
+  }
+  Wire greedy(cluster.client_port(1));
+  const std::uint64_t session = greedy.open_session(2);
+  const codec::ClientRecordBytes sweep =
+      command(session, 1, engine::MarketOrder{OrderId(kMakers + 1), Side::kBuy, Qty(kMakers)});
+  greedy.submit_all(std::vector<codec::ClientRecordBytes>(kResends, sweep));
+  EXPECT_TRUE(LocalCluster::eventually([&] { return gateway->routes() == 1; }));
+  EXPECT_EQ(gateway->unsent_bytes(), 0U);
+
+  // The acks still owed to the old connection follow the session, but must not cost it the new one.
+  Wire again(cluster.client_port(1));
+  again.submit(sweep);
+  const Ack ack = again.next_ack();
+  EXPECT_EQ(ack.result, engine::SessionResult::kDuplicate);
+  EXPECT_GE(ack.events.size(), kMakers);
+  again.submit(command(session, 2, engine::Cancel{OrderId(1)}));
+  while (again.next_ack().seq != 2) {
+  }
+}
+
+// A leader that loses its place never answers what it had taken, and the client has to hear where
+// to go instead.
+TEST(Gateway, UnansweredCommandsDoNotKeepAClientFromItsRedirect) {
+  std::array<const Gateway*, 3> gateways{};
+  LocalCluster cluster(
+      3, [&](std::uint32_t id, node::Node&, Gateway& started) { gateways.at(id - 1) = &started; });
+  ASSERT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
+  const std::uint32_t leader = cluster.leader().value_or(1);
+  const Gateway& gateway = *gateways.at(leader - 1);
+  Wire wire(cluster.client_port(leader));
+  const std::vector<codec::ClientRecordBytes> records =
+      cancels(wire.open_session(1), Gateway::kMaxInFlight);
+  cluster.stop(leader % 3 + 1);
+  cluster.stop((leader + 1) % 3 + 1);
+  wire.submit_all(records);
+  EXPECT_TRUE(LocalCluster::eventually([&] { return gateway.paused() == 1; }));
+  EXPECT_TRUE(LocalCluster::eventually([&] {
+    return cluster.node(leader).status().role != consensus::Role::kLeader && gateway.paused() == 0;
+  }));
+  wire.submit(records.back());
+  EXPECT_EQ(wire.next_frame().first, static_cast<std::uint16_t>(FrameType::kRedirect));
+}
+
+TEST_F(GatewayBacklog, ClosesAConnectionThatAnnouncesAFrameNoClientSends) {
+  Wire wire(cluster.client_port(1));
+  std::vector<std::byte> frame;
+  io::encode_frame(static_cast<std::uint16_t>(FrameType::kSubmit),
+                   std::vector<std::byte>(std::size_t{1} << 20U), frame);
+  frame.resize(4096);
+  wire.write(frame);
+  EXPECT_THROW(wire.next_frame(), std::system_error);
 }
 
 TEST(Protocol, RedirectRoundTripsAndRejectsNonzeroPadding) {

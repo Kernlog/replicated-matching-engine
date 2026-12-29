@@ -1,5 +1,6 @@
 #include "gateway/gateway.hpp"
 
+#include <algorithm>
 #include <asio/as_tuple.hpp>
 #include <asio/buffer.hpp>
 #include <asio/co_spawn.hpp>
@@ -8,6 +9,8 @@
 #include <asio/steady_timer.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
+#include <chrono>
+#include <deque>
 #include <set>
 #include <utility>
 #include <vector>
@@ -19,6 +22,14 @@ namespace rme::gateway {
 namespace {
 
 constexpr auto kNoThrow = asio::as_tuple(asio::use_awaitable);
+constexpr std::size_t kMaxClientFrame =
+    sizeof(io::FrameHeader) + io::padded(codec::kClientRecordSize);
+// Acks are lost when the ack ring is full or the node stops leading; a client is not kept waiting
+// for them.
+constexpr auto kLostAckTimeout = std::chrono::seconds(1);
+
+// A command as its ack names it: the session, or 0 for a registration, and the seq.
+using CommandKey = std::pair<std::uint64_t, std::uint64_t>;
 
 template <typename Routes, typename Connection>
 void take_route(Routes& routes, std::set<std::uint64_t>& keys, std::uint64_t key,
@@ -45,10 +56,30 @@ void drop_routes(Routes& routes, const std::set<std::uint64_t>& keys,
 
 struct Gateway::Connection {
   explicit Connection(asio::ip::tcp::socket s)
-      : socket(std::move(s)), wake(socket.get_executor()) {}
+      : socket(std::move(s)), wake(socket.get_executor()), caught_up(socket.get_executor()) {}
+
+  [[nodiscard]] std::size_t unsent() const noexcept { return queued.size() + writing.size(); }
+  [[nodiscard]] bool behind() const noexcept {
+    return snapshot_requested || unsent() > kPauseUnsentBytes || in_flight.size() >= window;
+  }
+  // False for a command an earlier connection of the session sent. Acks come in the order of their
+  // commands, so any skipped here were lost.
+  bool answered(const CommandKey& command) {
+    const auto found = std::ranges::find(in_flight, command);
+    if (found == in_flight.end()) {
+      return false;
+    }
+    in_flight.erase(in_flight.begin(), found + 1);
+    window = kMaxInFlight;
+    return true;
+  }
 
   asio::ip::tcp::socket socket;
   asio::steady_timer wake;
+  asio::steady_timer caught_up;
+  std::deque<CommandKey> in_flight;
+  std::size_t window = kMaxInFlight;
+  bool snapshot_requested = false;
   std::vector<std::byte> queued;
   std::vector<std::byte> writing;
   // Keys this connection was routed under; a newer connection may since have taken one over.
@@ -118,6 +149,23 @@ asio::awaitable<void> Gateway::accept() {
 asio::awaitable<void> Gateway::serve(std::shared_ptr<Connection> connection) {
   io::FrameDecoder decoder(std::size_t{64} << 10U);
   while (!connection->closed) {
+    if (connection->behind()) {
+      paused_.fetch_add(1, std::memory_order_relaxed);
+      connection->caught_up.expires_after(kLostAckTimeout);
+      const auto [caught_up] = co_await connection->caught_up.async_wait(kNoThrow);
+      paused_.fetch_sub(1, std::memory_order_relaxed);
+      if (!caught_up) {
+        connection->window = connection->in_flight.size() + kMaxInFlight;
+      }
+      continue;
+    }
+    if (const std::optional<io::Frame> frame = decoder.next()) {
+      on_frame(connection, *frame);
+      continue;
+    }
+    if (decoder.error() != io::FrameError::kNone || decoder.buffered() >= kMaxClientFrame) {
+      break;
+    }
     const std::span<std::byte> space = decoder.writable();
     auto [error, read] = co_await connection->socket.async_read_some(
         asio::buffer(space.data(), space.size()), kNoThrow);
@@ -125,20 +173,6 @@ asio::awaitable<void> Gateway::serve(std::shared_ptr<Connection> connection) {
       break;
     }
     decoder.commit(read);
-    while (const std::optional<io::Frame> frame = decoder.next()) {
-      if (frame->type == static_cast<std::uint16_t>(FrameType::kSnapshotRequest)) {
-        on_snapshot_request(connection);
-        continue;
-      }
-      if (frame->type != static_cast<std::uint16_t>(FrameType::kSubmit)) {
-        connection->closed = true;
-        break;
-      }
-      on_submit(connection, frame->body);
-    }
-    if (decoder.error() != io::FrameError::kNone) {
-      break;
-    }
   }
   connection->closed = true;
   connection->wake.cancel();
@@ -147,19 +181,45 @@ asio::awaitable<void> Gateway::serve(std::shared_ptr<Connection> connection) {
   count_routes();
 }
 
+void Gateway::on_frame(const std::shared_ptr<Connection>& connection, const io::Frame& frame) {
+  if (frame.type == static_cast<std::uint16_t>(FrameType::kSnapshotRequest)) {
+    on_snapshot_request(connection);
+  } else if (frame.type == static_cast<std::uint16_t>(FrameType::kSubmit)) {
+    on_submit(connection, frame.body);
+  } else {
+    connection->closed = true;
+  }
+}
+
+template <typename Encode>
+void Gateway::reply(Connection& connection, Encode encode) {
+  if (connection.unsent() > kMaxUnsentBytes) {
+    connection.closed = true;
+    asio::error_code ignored;
+    connection.socket.close(ignored);
+    connection.caught_up.cancel();
+    return;
+  }
+  const std::size_t before = connection.queued.size();
+  encode(connection.queued);
+  unsent_bytes_.fetch_add(connection.queued.size() - before, std::memory_order_relaxed);
+  connection.wake.cancel();
+}
+
 void Gateway::count_routes() noexcept {
   routes_.store(registering_.size() + sessions_.size(), std::memory_order_relaxed);
 }
 
 void Gateway::on_snapshot_request(const std::shared_ptr<Connection>& connection) {
+  connection->snapshot_requested = true;
   node_->request_snapshot([this, weak = std::weak_ptr(connection)](std::uint64_t applied,
                                                                    std::uint64_t next_seq,
                                                                    std::vector<std::byte> image) {
     FeedSnapshot snapshot{.applied = applied, .next_seq = next_seq, .image = std::move(image)};
-    asio::post(io_, [weak, snapshot = std::move(snapshot)] {
+    asio::post(io_, [this, weak, snapshot = std::move(snapshot)] {
       if (const std::shared_ptr<Connection> alive = weak.lock(); alive && !alive->closed) {
-        encode_snapshot(snapshot, alive->queued);
-        alive->wake.cancel();
+        alive->snapshot_requested = false;
+        reply(*alive, [&](std::vector<std::byte>& out) { encode_snapshot(snapshot, out); });
       }
     });
   });
@@ -173,8 +233,9 @@ void Gateway::on_submit(const std::shared_ptr<Connection>& connection,
     return;
   }
   if (const node::NodeStatus status = node_->status(); status.role != consensus::Role::kLeader) {
-    encode_redirect(Redirect{.leader = status.leader}, connection->queued);
-    connection->wake.cancel();
+    reply(*connection, [&](std::vector<std::byte>& out) {
+      encode_redirect(Redirect{.leader = status.leader}, out);
+    });
     return;
   }
   if (command->client == engine::kRegisterClient) {
@@ -183,6 +244,7 @@ void Gateway::on_submit(const std::shared_ptr<Connection>& connection,
     take_route(sessions_, connection->sessions, command->client, connection);
   }
   count_routes();
+  connection->in_flight.emplace_back(command->client, command->seq);
   node_->submit({body.begin(), body.end()});
 }
 
@@ -204,8 +266,16 @@ void Gateway::drain() {
       connection = found->second.lock();
     }
     if (connection && !connection->closed) {
-      encode_ack(*ack, connection->queued);
-      connection->wake.cancel();
+      const bool registered = ack->result == engine::SessionResult::kRegistered;
+      if (!connection->answered({registered ? engine::kRegisterClient : ack->client, ack->seq}) &&
+          connection->unsent() > kPauseUnsentBytes) {
+        dropped_acks_.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
+      reply(*connection, [&](std::vector<std::byte>& out) { encode_ack(*ack, out); });
+      if (!connection->behind()) {
+        connection->caught_up.cancel();
+      }
     }
   }
 }
@@ -220,11 +290,18 @@ asio::awaitable<void> Gateway::write_loop(std::shared_ptr<Connection> connection
     std::swap(connection->queued, connection->writing);
     auto [error, written] =
         co_await asio::async_write(connection->socket, asio::buffer(connection->writing), kNoThrow);
+    unsent_bytes_.fetch_sub(connection->writing.size(), std::memory_order_relaxed);
     connection->writing.clear();
+    if (connection->writing.capacity() > kPauseUnsentBytes) {
+      connection->writing.shrink_to_fit();
+    }
     if (error) {
       connection->closed = true;
     }
+    connection->caught_up.cancel();
   }
+  unsent_bytes_.fetch_sub(connection->queued.size(), std::memory_order_relaxed);
+  connection->queued.clear();
   asio::error_code ignored;
   connection->socket.close(ignored);
 }
