@@ -10,6 +10,12 @@
 
 namespace rme::consensus {
 
+namespace {
+
+constexpr std::uint32_t kMaxSnapshotWaitTimeouts = 8;
+
+}  // namespace
+
 Raft::Raft(RaftConfig config, HardState state, std::vector<Entry> log,
            std::optional<Snapshot> snapshot)
     : config_(std::move(config)),
@@ -317,7 +323,8 @@ void Raft::probe_from(Progress& peer, Index next) {
 // Links are FIFO, so a follower that keeps answering heartbeats without acknowledging the snapshot
 // sent before them has lost it, while one still receiving it answers nothing. A tick counts once
 // however many answers it brings: a backlog of earlier heartbeats is answered in one burst. The
-// wait doubles because heartbeats can overtake a snapshot that waits for the leader's disk.
+// wait doubles because heartbeats can overtake a snapshot that waits for the leader's disk, up to a
+// bound, so a run of losses never puts off the next copy for long.
 bool Raft::snapshot_lost(Progress& peer) const {
   if (!std::exchange(peer.answered, false)) {
     return false;
@@ -327,7 +334,8 @@ bool Raft::snapshot_lost(Progress& peer) const {
     return false;
   }
   peer.snapshot = Index(0);
-  peer.snapshot_wait *= 2;
+  peer.snapshot_wait =
+      std::min(2 * peer.snapshot_wait, kMaxSnapshotWaitTimeouts * config_.election_ticks);
   return true;
 }
 
@@ -512,9 +520,7 @@ void Raft::on(const Message& message, const AppendResponse& response) {
       return;
     }
     peer.snapshot = Index(0);
-    if (peer.next > log_.snapshot_index()) {
-      peer.snapshot_wait = 0;
-    }
+    peer.snapshot_wait = 0;
     peer.probing = false;
     maybe_commit();
     replicate(peer);

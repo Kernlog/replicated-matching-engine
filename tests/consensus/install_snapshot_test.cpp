@@ -293,16 +293,25 @@ TEST(SnapshotTransferTest, LostSnapshotIsResentWithinAnElectionTimeoutOfAnswers)
   EXPECT_TRUE(transfer.caught_up());
 }
 
-TEST(SnapshotTransferTest, WaitDoublesWithEveryResend) {
+TEST(SnapshotTransferTest, WaitDoublesUpToABoundAndStartsOverOnceASnapshotLands) {
   SnapshotTransfer transfer;
-  transfer.run(1);
-  for (const int wait : {kElectionTicks, 2 * kElectionTicks, 4 * kElectionTicks}) {
+  const auto expect_resend_after = [&](int wait) {
     const int before = transfer.sent;
+    transfer.in_flight.clear();
     transfer.run(wait);
     EXPECT_EQ(transfer.sent, before) << wait;
     transfer.run(1);
     EXPECT_EQ(transfer.sent, before + 1) << wait;
+  };
+  transfer.run(1);
+  for (const int timeouts : {1, 2, 4, 8, 8, 8}) {
+    expect_resend_after(timeouts * kElectionTicks);
   }
+  // The leader cut its log again, so the snapshot that lands is followed by the next one.
+  transfer.commit_and_compact();
+  transfer.land();
+  ASSERT_EQ(transfer.in_flight.size(), 1U);
+  expect_resend_after(kElectionTicks);
 }
 
 TEST(SnapshotTransferTest, SilentFollowerGetsNoCopiesUntilItAnswers) {
