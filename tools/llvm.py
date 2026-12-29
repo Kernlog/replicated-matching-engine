@@ -4,6 +4,9 @@
 It is LLVM's own release, which compiles faster than the distribution's because LLVM builds it with
 profile feedback. The archive is 2 GB of xz blocks that each decompress alone, so this reads only the
 blocks with the files we need. TREE covers every one of those files, whatever the server sent.
+
+usage: tools/llvm.py            the directory; bin/clang++, bin/ld.lld and bin/llvm-ar are in it
+       tools/llvm.py packages   the Ubuntu 24.04 packages this clang needs to run and to link
 """
 import hashlib
 import os
@@ -23,6 +26,10 @@ PARTS = [
     (1237115236, 1274429987, 2048000, 192354816),
     (1898223080, 1962780839, 13371904, 277615104),
 ]
+
+# The C and C++ libraries, at their newest, then what the tools load and fetching needs.
+PACKAGES = """libc6 libc6-dev libgcc-14-dev libgcc-s1 libstdc++-14-dev libstdc++6 linux-libc-dev
+              libxml2 zlib1g python3 ca-certificates""".split()
 
 URL = "https://github.com/llvm/llvm-project/releases/download/llvmorg-{0}/LLVM-{0}-Linux-X64.tar.xz"
 LINKS = {"clang": "clang-{}", "clang++": "clang", "ld.lld": "lld"}
@@ -118,6 +125,9 @@ def fetch(home):
 
 
 def main():
+    if sys.argv[1:] == ["packages"]:
+        print(*PACKAGES)
+        return
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     home = cache / "rme-llvm" / f"{VERSION}-{TREE[:8]}"
     if not home.exists():
