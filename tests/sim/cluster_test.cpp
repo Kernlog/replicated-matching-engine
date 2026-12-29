@@ -77,8 +77,46 @@ TEST(ClusterTest, ReportsLivenessFailureWhenTheWindowIsTooShort) {
   config.heal_window = Time(1);
   config.workload.stop_at = Time(0);
   const SimStats stats = Cluster(config).run();
-  ASSERT_FALSE(stats.violations.empty());
-  EXPECT_NE(stats.violations.front().find("liveness"), std::string::npos);
+  ASSERT_EQ(stats.violations.size(), 4U);
+  for (std::size_t i = 0; i < 3; ++i) {
+    EXPECT_NE(stats.violations[i].find("is stuck"), std::string::npos) << stats.violations[i];
+  }
+  EXPECT_NE(stats.violations.back().find("no majority"), std::string::npos);
+}
+
+TEST(ClusterTest, ReportsANodeStillRecoveringWhenTheWindowEnds) {
+  int reported = 0;
+  for (std::uint64_t seed = 1; seed <= 20; ++seed) {
+    SimConfig config;
+    config.seed = seed;
+    config.duration = Time(20'000);
+    config.heal_window = Time(100);
+    config.faults.crash_one_in = 0;
+    config.faults.wipe_one_in = 400;
+    config.workload.snapshot_every = 64;
+    for (const std::string& violation : Cluster(config).run().violations) {
+      reported += violation.ends_with("is still recovering") ? 1 : 0;
+    }
+  }
+  EXPECT_GT(reported, 0);
+}
+
+TEST(ClusterTest, EveryNodeCatchesUpAfterHealThoughSnapshotsWereSlow) {
+  for (std::uint64_t seed = 1; seed <= 10; ++seed) {
+    SimConfig config;
+    config.seed = seed;
+    config.duration = Time(30'000);
+    config.network.snapshot_transfer = Time(3'000);
+    config.workload.snapshot_every = 64;
+    config.faults.crash_one_in = 500;
+    Cluster cluster(config);
+    const SimStats stats = cluster.run();
+    EXPECT_TRUE(stats.violations.empty()) << "seed " << seed << ": " << stats.violations.front();
+    EXPECT_GT(stats.network.slow_snapshots, 0U) << seed;
+    for (std::size_t i = 0; i < cluster.size(); ++i) {
+      EXPECT_GT(cluster.machine(i).applied(), cluster.heal_mark()) << "seed " << seed;
+    }
+  }
 }
 
 TEST(ClusterTest, WipedNodesRejoinThroughRecovery) {

@@ -19,13 +19,18 @@ namespace rme::sim {
 // book hash at every applied index) and per-node commit monotonicity.
 class Checker {
  public:
-  explicit Checker(std::size_t nodes) : commit_floor_(nodes) {}
+  explicit Checker(std::size_t nodes) : commit_floor_(nodes), committed_at_wipe_(nodes) {}
 
   void on_leader(consensus::NodeId node, consensus::Term term, const consensus::RaftLog& log);
   void on_leader_commit(consensus::Term term, consensus::Index commit,
                         const consensus::RaftLog& log);
   void on_commit(consensus::NodeId node, consensus::Index commit);
   void on_restart(consensus::NodeId node);
+  // The node lost its disk; it must not vote again before it holds what was committed by now.
+  void on_wipe(consensus::NodeId node);
+  void on_recovered(consensus::NodeId node, consensus::Index commit);
+  // A commit needs a majority of voters holding the entry, however the acks for it were counted.
+  void on_quorum(consensus::Index commit, std::size_t holders);
   void on_applied(consensus::NodeId node, const consensus::Entry& entry, std::uint64_t state_hash);
   void check_log_matching(const std::vector<const consensus::RaftLog*>& logs);
   // Exactly-once (I7): a (session, seq) takes effect at one log index only, on every replica.
@@ -53,6 +58,7 @@ class Checker {
   std::map<consensus::Term, consensus::NodeId> leaders_;
   std::vector<Committed> ledger_;
   std::vector<consensus::Index> commit_floor_;
+  std::vector<consensus::Index> committed_at_wipe_;
   std::vector<std::string> violations_;
   std::map<std::pair<std::uint64_t, std::uint64_t>, consensus::Index> took_effect_;
 };

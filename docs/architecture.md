@@ -89,6 +89,15 @@ one.
 A node that refuses to open a damaged data directory is brought back the same way: clear the
 directory, then start it with `--lost-state`.
 
+Messages can outlive the disk they were about. Every start of a node draws a random 64-bit
+incarnation; a request names the incarnation it is meant for and the answer repeats it, so acks,
+votes, terms and commit indexes from before the loss are not taken for current ones. This assumes
+only that two starts of one node never draw the same number.
+
+The incarnation changed the peer protocol, and nodes speak only one version of it: a node cuts off a
+peer that speaks another and logs an error naming it. Upgrade all nodes together, since a cluster
+with mixed versions has only as many voters as run the same one.
+
 ## Verification
 
 | Layer | Tool | Where |
@@ -97,6 +106,7 @@ directory, then start it with `--lost-state`.
 | consensus | deterministic simulator: fake clock, network, disk; swarm fault schedules; invariant checker | `sim/`, 500 seeds plus every bug-log seed per PR, a new block of 100,000 nightly |
 | engine | replay of 10M commands built with clang and gcc must produce the same book hash | `replay-gate` |
 | wire | libFuzzer over record, frame and Raft message decoders | `fuzz/` |
+| real IO tests | every one run hundreds of times, also starved of CPU and of disk | `tools/stress.py`, nightly |
 | threads | TSan over the whole suite | `tsan` |
 | real IO | Docker chaos: kill, partition, latency, pause, disk wipe, each with whole logs and with nodes compacting every 1,000 entries; state audit and Porcupine | `chaos/`, nightly |
 
