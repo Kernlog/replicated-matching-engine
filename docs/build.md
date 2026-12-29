@@ -143,6 +143,5 @@ critical path. Buck2's critical path includes time spent queueing for a core; th
 
 `cmake --preset release && cmake --build --preset release` needs none of the above. CI builds and
 tests with both, and checks that they agree on the book hash after replaying 10M commands. Clang, the
-sanitizers and clang-tidy run under CMake once a day only: on 60 pull requests they found nothing that
-Buck2's own checks had missed in the product. CMake's
+sanitizers and clang-tidy run under CMake once a day only, since Buck2's jobs run the same tests. CMake's
 `release` is Buck2's `lto`.
