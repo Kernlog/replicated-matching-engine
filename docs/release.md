@@ -33,7 +33,8 @@ one. A GitHub release cannot be changed once it is published.
 | `rme_node.debug` | its symbols, for debuggers and crash dumps |
 | `rme_node.image.tar` | the image: that same binary on a base with no shell and no package manager |
 | `rme_node.cdx.json` | the SBOM (CycloneDX): every library linked in, every package in the image |
-| `SHA256SUMS` | hashes of the four above |
+| `LICENSES.txt` | our license and those of the libraries linked in; also in the image |
+| `SHA256SUMS` | hashes of the five above |
 | `provenance.sigstore.json` | signed statement of the workflow, commit and tag that made them |
 | `sbom.sigstore.json` | the SBOM, signed for the same files |
 

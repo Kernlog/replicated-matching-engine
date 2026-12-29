@@ -231,6 +231,7 @@ jobs:
       - name: only the files a release has, each with a signature for this tag
         run: |
           diff <(ls release) - <<'FILES'
+          LICENSES.txt
           SHA256SUMS
           provenance.sigstore.json
           rme_node
@@ -241,7 +242,7 @@ jobs:
           FILES
           cd release
           sha256sum -c SHA256SUMS
-          for file in rme_node rme_node.debug rme_node.cdx.json rme_node.image.tar; do
+          for file in rme_node rme_node.debug rme_node.cdx.json rme_node.image.tar LICENSES.txt; do
             gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" --source-ref "$GITHUB_REF" \
               --source-digest "$GITHUB_SHA" --deny-self-hosted-runners \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
