@@ -65,9 +65,58 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Fix: the core drops an ack the ring cannot take (the client's resend of that seq returns the cached result); the test cluster stops the gateway thread, then the node, and frees the gateway last
 - Regression: `Gateway.StoppedGatewayDropsAcksInsteadOfBlockingTheCore`
 
+## B-010: the chaos audit aborted on any run fast enough to snapshot (checker bug)
+- Found by: 11 chaos nightlies on faster hosted runners
+- Symptom: `terminate called ... holds a snapshot; the audit needs the whole log` for every run past 100,000 entries, so no run in which nodes compacted was ever audited
+- Root cause: the chaos cluster ran with the default snapshot interval while the audit could only replay a log from index 1
+- Fix: runs choose their interval: 0 keeps whole logs, 1,000 lets nodes compact many times per run; the audit rebuilds the committed log from the WAL files, checks each snapshot against its replay, and refuses a run whose committed log has a hole or in which no node compacted
+- Regression: `AuditTest.*` seeds lost acks, double executions, diverged books and diverged logs; without snapshots the audit sees a double execution or diverged book only in what a leader acked, with them also in any node's snapshot
+
+## B-011: a crash between a snapshot and its WAL mark breaks the node's log
+- Found by: reading the storage path while making the chaos audit cover compacting nodes, then reproduced by killing `DiskStorage::sync` at every write
+- Symptom: the node restarts once and goes on; the next open either refuses with `wal entry 11 after 3`, or, when the old log reached past the snapshot at another term, silently drops the synced entries written since
+- Root cause: on open, a snapshot newer than the WAL's last mark was applied to the recovered log in memory only, so later entries were appended behind a log the snapshot had replaced
+- Fix: opening writes the missing mark before anything can be appended. A directory already written past the gap opens too, because everything missing sits below the snapshot; one whose old log overlaps entries of the snapshot's term or later is refused (B-018)
+- Regression: `DiskStorageCrash.*` (a kill and a power loss at every write of a snapshot's sync and of the open that repairs it), `UnmarkedSnapshot.*`
+
+## B-012: synced entries deleted after a crash during a segment roll
+- Found by: the crash-point tests for B-011
+- Symptom: entries that were written and synced after a restart are gone at the next open
+- Root cause: a crash right after a roll leaves an empty segment. If the first record written there after the restart is smaller than the one that caused the roll, it would have fit in the segment before, which replay takes as proof that that segment lost its tail, and it deletes the newer one
+- Fix: opening removes a last segment without a whole record and goes on in the one before it
+- Regression: `WalCrash.CrashAnywhereInARollKeepsWhatIsSyncedAfterwards`
+
+## B-013: a power loss during a segment roll leaves a log that does not open
+- Found by: the crash-point tests for B-011
+- Symptom: `wal entry 6 after 3` on open, though only unsynced entries were lost
+- Root cause: a full segment was synced only with the next batch sync, so records of the segment after it could reach the disk first
+- Fix: rolling syncs the full segment before creating the next one
+- Regression: `WalCrash.PowerLossDuringARollKeepsAWholePrefix`
+
 ## B-014: the lost-state marker was removed before the recovered state was durable
 - Found by: reading the node's core loop; the simulator runs the synchronous `process_ready`, where a Ready is durable before the next step, so it cannot reach this
 - Symptom: `LOST_STATE` was gone while the term, vote and entries that ended recovery were still queued for the storage thread. A crash in that window restarts the node with neither the marker nor the state, free to vote in terms it already voted in and without entries it helped commit
 - Root cause: the core removed the marker as soon as `Raft::recovering()` turned false, which happens inside `step()`, before the Ready that carries that state is even handed to storage
 - Fix: when Raft leaves recovery the core notes the sequence number of the last storage work handed out, and removes the marker once storage reports it synced; `NodeStatus::recovering` stays true until then
 - Regression: `Node.LostStateMarkerOutlivesTheWritesRecoveryDependsOn` (holds the disk back while recovery completes; without the fix the marker is already gone)
+
+## B-016: an old snapshot mark clears synced entries on replay
+- Found by: review of the fixes for B-011 to B-013; no crash is needed
+- Symptom: with 1..14 synced and snapshots taken at 1 and then 13, the node reopens at snapshot 13 with an empty log. With more entries after that it refuses to open instead
+- Root cause: replay decides whether the log held a mark's entry by looking for that entry. The second snapshot can release the segment that has it while the first mark sits in a later one, so replay took the first snapshot for one installed over another log and cleared everything
+- Fix: a mark whose entry lies before the first segment still there no longer clears the log. The latest mark's entry is never released, so that mark still decides
+- Regression: `DiskStorage.KeepsEntriesAfterAMarkWhoseOwnEntryWasReleased`, `CrashFuzz.NothingActedOnIsEverLost`
+
+## B-017: a restarted node acts on state that a power loss can still take back
+- Found by: the same review
+- Symptom: a node killed between a write and its sync finds the write again on restart and acts on it. After a power loss it is gone: a vote in term 5 falls back to term 4, so the node can vote twice in term 5, and entries it acknowledged disappear. A node rebuilding a lost disk can finish recovery and drop its `LOST_STATE` marker on such entries, and then lose them with nothing left to keep it out of quorums
+- Root cause: open read the page cache and Raft took what it returned for durable, but nothing had synced it
+- Fix: open syncs the data directory, the WAL directory and every file in them before reading any of it; the first open also makes the new directories themselves durable
+- Regression: `DiskStorageCrash.AVoteTheNodeActsOnOutlivesALaterPowerLoss`, `DiskStorageCrash.EntriesOutliveTheMarkerOfAFinishedRecovery`, `DiskStorageCrash.TheFirstOpenMakesTheDirectoryItselfDurable`, `CrashFuzz.NothingActedOnIsEverLost`
+
+## B-018: open deletes synced entries when it misreads a damaged log
+- Found by: the same review
+- Symptom: with one segment missing, or a zeroed sector in a full one, a synced 1..60 opens as a short prefix and the later segments are deleted. Lowering the segment size, or a directory damaged by B-011 or B-012, loses entries the same way
+- Root cause: replay took every irregular segment for the torn end of the log, and never checked that segment numbers are consecutive. Releasing several segments under one directory sync could itself leave such a hole after a power loss
+- Fix: only the last segment may be torn; anything else is refused with advice to rebuild the node with `--lost-state`. Each release is synced before the next, and a reopened segment is filled to its real size
+- Regression: `DiskStorage.Refuses*`, `DiskStorage.KeepsEveryEntryWhenTheSegmentSizeChanges`, `UnmarkedSnapshot.RefusesEntriesThatMayFollowTheSnapshot`
