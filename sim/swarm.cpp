@@ -77,7 +77,7 @@ SimConfig swarm(std::uint64_t seed) {
   // up to 24 commands of 48 bytes.
   Rng size(seed ^ 0x007B007B007B007BULL);
   if (size.chance(1, 4) && config.workload.snapshot_every != 0) {
-    config.workload.snapshot_every_bytes = 1024 + size.below(32 * 1024);
+    config.workload.snapshot_every_bytes = 1024 + size.below(32'768);
   }
   return config;
 }
