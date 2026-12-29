@@ -954,7 +954,7 @@ TEST(GatewayLimits, ClosesAConnectionWhoseClientTakesNothing) {
 // A gateway whose snapshots are about 1 MB.
 struct GatewaySnapshots : ::testing::Test {
   void start(GatewayLimits limits = {}) {
-    limited.emplace(limits);
+    limited = std::make_unique<Limited>(limits);
     Wire maker(port());
     const std::uint64_t session = maker.open_session(1);
     for (std::uint64_t seq = 1; seq <= kOrders;) {
@@ -978,7 +978,7 @@ struct GatewaySnapshots : ::testing::Test {
   [[nodiscard]] std::uint64_t unsent() const { return limited->gateway.unsent_bytes(); }
 
   // Asks without reading for more than the kernel's buffers take, so the gateway keeps the rest.
-  std::unique_ptr<Wire> deaf_client() const {
+  [[nodiscard]] std::unique_ptr<Wire> deaf_client() const {
     std::unique_ptr<Wire> wire = Wire::slow(port());
     for (std::size_t i = 0; i < kAsked; ++i) {
       wire->ask_snapshot();
@@ -999,7 +999,7 @@ struct GatewaySnapshots : ::testing::Test {
 
   static constexpr std::uint64_t kOrders = 40'000;
   static constexpr std::size_t kAsked = 10;
-  std::optional<Limited> limited;
+  std::unique_ptr<Limited> limited;
   std::vector<std::byte> image;
 };
 
@@ -1025,7 +1025,7 @@ TEST_F(GatewaySnapshots, OneServesAllThatWait) {
 TEST_F(GatewaySnapshots, NoneIsOlderThanItsRequest) {
   start();
   std::atomic<bool> stop{false};
-  std::jthread others([&] {
+  const std::jthread others([&] {
     Wire wire(port());
     while (!stop.load()) {
       wire.await_snapshot();
