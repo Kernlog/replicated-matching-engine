@@ -17,10 +17,11 @@ here=$(hashes)
 
 # Everything the compiles just read outside the tree must be in the cache's key.
 if [ "$(uname -s)" = Linux ]; then
+  llvm=$(tools/llvm.py)/bin
   unlisted=$(comm -23 \
     <(find buck-out/rme -path '*__dep_files_intermediaries__*' -type f -exec cat {} + | tr -s ' \\' '\n' |
       grep '^/' | grep -v "^$PWD/" | xargs realpath -s | sort -u) \
-    <(tools/toolchain.sh /usr/bin/clang++-18 /usr/bin/llvm-ar-18 | sed -n 's|^[0-9a-f]\{64\}  ||p' | xargs realpath -s | sort -u))
+    <(tools/toolchain.sh "$llvm/clang++" "$llvm/llvm-ar" | sed -n 's|^[0-9a-f]\{64\}  ||p' | xargs realpath -s | sort -u))
   [ -z "$unlisted" ] || { echo "compiles read files that tools/toolchain.sh does not list:"; echo "$unlisted"; exit 1; }
 fi
 there=$(cd "$other" && hashes)

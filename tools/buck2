@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Buck2 at a pinned version, with a cache that cannot return another compiler's output or hang.
 #   tools/buck2 build //...        tools/buck2 test //tests/...
-# RME_CACHE=off skips the cache. RME_CXX picks the compiler. RME_SALT=x starts an empty cache.
+# RME_CACHE=off skips the cache. RME_CXX=clang++-18 builds with that clang instead of the pinned one.
+# RME_SALT=x starts an empty cache.
 set -euo pipefail
 version=2026-12-15
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -45,8 +46,14 @@ if [[ "$("${buck2[@]}" status 2>/dev/null)" != *'"process_info"'* ]]; then
 fi
 
 find_tool() { command -v "$1" || { echo "tools/buck2: $1 not found" >&2; exit 2; }; }
-cxx=$(find_tool "${RME_CXX:-$([ "$(uname -s)" = Linux ] && echo clang++-18 || echo clang++)}")
-ar=$(find_tool "$([ "$(uname -s)" = Linux ] && echo llvm-ar-18 || echo ar)")
+if [ "$(uname -s)" = Linux ]; then
+  cxx=${RME_CXX:-$(tools/llvm.py)/bin/clang++}
+  ar=$(find_tool "${cxx/clang++/llvm-ar}")
+else
+  cxx=${RME_CXX:-clang++}
+  ar=$(find_tool ar)
+fi
+cxx=$(find_tool "$cxx")
 
 # Actions run these exact paths, and everything they bring along is part of every key.
 toolchain=$(tools/toolchain.sh "$cxx" "$ar")
