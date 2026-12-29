@@ -195,6 +195,37 @@ TEST(ReadyQueueTest, FollowerCutsByBytesLongBeforeTheEntryLimit) {
   EXPECT_EQ(cuts, 10);
 }
 
+TEST(ReadyQueueTest, AnInstalledSnapshotStartsTheByteCountOver) {
+  constexpr SnapshotEvery kEvery{.entries = 100'000, .bytes = 10 * kLargeEntry};
+  Raft raft(RaftConfig{.id = NodeId(1), .members = {NodeId(1), NodeId(2), NodeId(3)}});
+  ManualStorage storage;
+  Recorder recorder;
+  ReadyQueue queue;
+  const auto run = [&](Index applied) {
+    queue.take(raft, storage, recorder);
+    storage.durable = storage.writes.back().seq;
+    queue.release(raft, storage, recorder, recorder);
+    return queue.compact(raft, storage, applied, kEvery, [] { return std::vector<std::byte>{}; });
+  };
+  const auto append = [&](std::uint64_t i) {
+    const std::vector<Entry> one = {
+        Entry{Term(1), Index(i), EntryType::kCommand, std::vector<std::byte>(kLarge)}};
+    raft.step({NodeId(2), NodeId(1), Term(1),
+               AppendRequest{Index(i - 1), Term(i == 1 ? 0 : 1), one, Index(i), Incarnation(0)}});
+    return run(Index(i));
+  };
+  for (std::uint64_t i = 1; i <= 9; ++i) {
+    EXPECT_FALSE(append(i)) << i;
+  }
+  raft.step({NodeId(2), NodeId(1), Term(1),
+             InstallSnapshot{Snapshot{Index(50), Term(1), {}}, Incarnation(0)}});
+  EXPECT_FALSE(run(Index(50)));
+  for (std::uint64_t i = 51; i <= 59; ++i) {
+    EXPECT_FALSE(append(i)) << i;
+  }
+  EXPECT_TRUE(append(60));
+}
+
 TEST(ReadyQueueTest, BothLimitsCanBeTurnedOff) {
   Raft raft(RaftConfig{.id = NodeId(1), .members = {NodeId(1), NodeId(2), NodeId(3)}});
   ManualStorage storage;

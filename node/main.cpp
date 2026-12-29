@@ -79,7 +79,8 @@ int main(int argc, char** argv) {
                  "Snapshot and compact the log every this many entries; 0 never");
   app.add_option(
       "--snapshot-every-bytes", config.snapshot_every_bytes,
-      "Also once the entries since the last snapshot hold this much; 0 for no such limit");
+      "Also once the entries since the last snapshot hold this much; 0 for no such limit. "
+      "Without effect if --snapshot-every is 0");
   app.add_option("--max-entry-bytes", config.raft.max_entry_bytes,
                  "Command bytes packed into one log entry");
   app.add_option("--election-ticks", config.raft.election_ticks, "Ticks before an election")

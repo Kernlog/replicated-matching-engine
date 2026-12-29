@@ -132,6 +132,9 @@ class ReadyQueue {
     return storage.synced() >= *recovery_seq_;
   }
 
+  // Size of the entries applied since the last cut.
+  [[nodiscard]] std::uint64_t applied_bytes() const { return bytes_; }
+
  private:
   struct Held {
     std::uint64_t seq = 0;
@@ -143,7 +146,6 @@ class ReadyQueue {
 
   std::deque<Held> held_;
   std::uint64_t seq_ = 0;
-  // Size of the entries applied since the last cut.
   std::uint64_t bytes_ = 0;
   // The last write recovery depended on, once Raft has left it.
   std::optional<std::uint64_t> recovery_seq_;
