@@ -6,8 +6,13 @@ inputs:
 runs:
   using: composite
   steps:
+    # The image has the compilers and ninja, but not ccache, which its action would install with no time
+    # limit. A package server that is slow, not dead, runs into none of apt's own.
     - shell: bash
-      run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build clang-18 clang-tidy-18 clang-format-18
+      run: |
+        download() { sudo timeout 60 apt-get install -y -q --download-only ccache; }
+        download || { sudo timeout 60 apt-get update -q || true; download; }
+        sudo apt-get install -y -q --no-download ccache
     - uses: actions/checkout@v7
       with:
         repository: microsoft/vcpkg
