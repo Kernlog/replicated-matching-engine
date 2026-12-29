@@ -2,7 +2,10 @@ load("//buck2:cxx.bzl", "rme_cxx_library", "rme_cxx_tests")
 
 rme_cxx_library(
     name = "cluster",
-    exported_headers = ["cluster.hpp"],
+    exported_headers = [
+        "cluster.hpp",
+        "scripted_leader.hpp",
+    ],
     exported_deps = [
         "//gateway:gateway",
         "//node:node",
