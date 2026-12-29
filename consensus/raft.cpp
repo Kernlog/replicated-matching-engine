@@ -304,8 +304,8 @@ void Raft::replicate(Progress& peer) {
 // carry index 0, which every log matches: any later index would be rejected by a follower that
 // still lacks the prefix. A follower that is being probed, or made no progress for an election
 // timeout, is asked instead whether it holds everything sent so far. Links are FIFO, so its answer
-// comes after all of that arrived or was lost: entries go out again only once it says no, never
-// because a long queue is slow to drain.
+// comes after all of that arrived or was lost, however long the queue takes to drain. Entries go
+// out again only after a no, but one gap can bring several: each request behind it is rejected too.
 void Raft::heartbeat(Progress& peer) {
   if (peer.snapshot > Index(0) && !snapshot_lost(peer)) {
     send(peer.id, AppendRequest{Index(0), Term(0), {}, commit_, peer.incarnation});
