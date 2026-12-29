@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds HEAD from scratch into OUT: the stripped node, its symbols, its SBOM, its image, the
-# licenses of what it contains, and the tools that test them. Two runs on any two machines give the same bytes.
+# licenses of what it contains, and the tools that test them. Two runs on any two machines give the
+# same bytes.
 # usage: tools/release.sh OUT TAG|dev [option for docker buildx create]...
 set -euo pipefail
 [ $# -ge 2 ] || { sed -n 's/^# usage: /usage: /p' "$0" >&2; exit 2; }
