@@ -148,8 +148,8 @@ class LocalCluster {
 
   // The limit only matters when done never comes true, so it leaves room for a very slow machine.
   template <typename Predicate>
-  static bool eventually(Predicate done) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+  static bool eventually(Predicate done, std::chrono::seconds timeout = std::chrono::seconds(120)) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (std::chrono::steady_clock::now() < deadline) {
       if (done()) {
         return true;
