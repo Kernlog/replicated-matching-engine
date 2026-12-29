@@ -200,3 +200,4 @@ jobs:
       - run: sudo apt-get update -q && sudo apt-get install -y -q clang-format-18
       - run: git ls-files '*.cpp' '*.hpp' | xargs -r clang-format-18 --dry-run --Werror
       - run: tools/check_determinism.sh
+      - run: python3 -m unittest discover -s tools -p '*_test.py'
