@@ -962,7 +962,9 @@ TEST(GatewayLimits, AClientThatReadsGetsALargeResultWhileOthersHoldTheLimit) {
 TEST(GatewayLimits, AClientOnASlowLinkOutlastsThoseThatTakeNothing) {
   constexpr std::uint64_t kOrders = 40'000;
   constexpr int kAsked = 4;
-  constexpr std::size_t kUnsent = std::size_t{8} << 20U;
+  // Room for several of the others beside it. A new one counts as fast at first, so with room for only
+  // one or two the client could be the slowest there is.
+  constexpr std::size_t kUnsent = std::size_t{16} << 20U;
   const Limited limited(GatewayLimits{.unsent_bytes = kUnsent});
   Wire maker(limited.gateway.port());
   const std::uint64_t session = maker.open_session(1);
@@ -983,7 +985,7 @@ TEST(GatewayLimits, AClientOnASlowLinkOutlastsThoseThatTakeNothing) {
     }
   });
   // Three times as many of them as fit.
-  const auto outnumbered = [&] { return added.load() > 15; };
+  const auto outnumbered = [&] { return added.load() > 30; };
   for (int i = 0; i < kAsked; ++i) {
     ASSERT_GT(slow->next_ack_slowly(outnumbered).events.size(), kOrders);
   }
