@@ -15,7 +15,6 @@ using consensus::Entry;
 using consensus::EntryType;
 using consensus::HardState;
 using consensus::Index;
-using consensus::Snapshot;
 using consensus::Term;
 using consensus::Write;
 

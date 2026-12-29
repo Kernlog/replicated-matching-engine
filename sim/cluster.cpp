@@ -148,7 +148,7 @@ void Cluster::heal() {
   config_.faults.crash_one_in = 0;
   config_.faults.sync_crash_one_in = 0;
   config_.faults.wipe_one_in = 0;
-  config_.storage.stall = 0;
+  config_.storage = {};
   for (std::size_t i = 0; i < nodes_.size(); ++i) {
     heal_mark_ = std::max(heal_mark_, nodes_[i].log().last_index());
     heal_mark_ = std::max(heal_mark_, storages_[i].disk().last_index());
@@ -177,17 +177,19 @@ bool Cluster::overdue_recovery(const consensus::Raft& node) const {
 }
 
 // A majority must have recovered when the window ends. Any other node may still be replaying a long
-// backlog an entry at a time, but one that has applied nothing for a while is stuck.
+// backlog an entry at a time, and may have to before it finishes recovery, but one that has applied
+// nothing for a while is stuck.
 void Cluster::check_liveness() {
   std::size_t past = 0;
   for (std::size_t i = 0; i < machines_.size(); ++i) {
-    if (overdue_recovery(nodes_[i])) {
+    const bool idle = progressed_at_[i] + kStuckAfter <= queue_.now();
+    if (idle && overdue_recovery(nodes_[i])) {
       stats_.violations.push_back("liveness: node " + std::to_string(i + 1) +
                                   " is still recovering");
     }
     if (machines_[i].applied() > heal_mark_) {
       ++past;
-    } else if (progressed_at_[i] + kStuckAfter <= queue_.now()) {
+    } else if (idle) {
       stats_.violations.push_back("liveness: node " + std::to_string(i + 1) +
                                   " is stuck at index " +
                                   std::to_string(machines_[i].applied().value()) + " of " +
@@ -310,12 +312,9 @@ void Cluster::process(std::size_t i) {
     progressed_at_[i] = queue_.now();
   }
   observe(i);
-  if (lost_[i] && !raft.recovering()) {
-    checker_.on_recovered(raft.id(), raft.term(), raft.commit());
-    if (queues_[i].recovery_durable(raft, storage)) {
-      lost_[i] = false;
-      checker_.on_unmarked(raft.id(), storage.disk());
-    }
+  if (lost_[i] && queues_[i].recovery_durable(raft, storage)) {
+    lost_[i] = false;
+    checker_.on_unmarked(raft.id(), storage.disk());
   }
   if (queues_[i].compact(raft, storage, machines_[i].applied(), config_.workload.snapshot_every,
                          [&] { return machines_[i].snapshot(); })) {
@@ -360,6 +359,9 @@ Time Cluster::sync_time() {
 void Cluster::observe(std::size_t i) {
   const consensus::Raft& raft = nodes_[i];
   checker_.on_commit(raft.id(), raft.commit());
+  if (lost_[i] && !raft.recovering()) {
+    checker_.on_recovered(raft.id(), raft.term(), raft.commit());
+  }
   if (raft.role() == consensus::Role::kLeader) {
     if (roles_[i] != consensus::Role::kLeader) {
       checker_.on_leader(raft.id(), raft.term(), raft.log());

@@ -68,9 +68,10 @@ struct SimConfig {
   std::uint32_t nodes = 3;
   Time tick_interval = Time(10);
   Time duration = Time(100'000);
-  // After duration every fault stops and down nodes restart; within this window a majority must
-  // then apply an entry past anything that existed before the heal, and no node may be stuck short
-  // of it or, when snapshots keep the log short, still recovering from a lost disk.
+  // After duration every fault stops, slow storage included, and down nodes restart. Within this
+  // window a majority must then apply an entry past anything that existed before the heal, and no
+  // node may be stuck short of it or, when snapshots keep the log short, in recovery from a lost
+  // disk.
   Time heal_window = Time(20'000);
   NetworkConfig network;
   FaultConfig faults;
