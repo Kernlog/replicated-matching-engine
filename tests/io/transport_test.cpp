@@ -224,11 +224,23 @@ TEST(Transport, PeerOnAnOlderVersionIsRefusedAndNamedOnce) {
 }
 
 TEST(Transport, WaitsForAFreeFileWithoutSpinning) {
+  // UBSan opens a pipe when it first meets a type, so the log and an ordinary peer come before the
+  // files run out.
+  spdlog::error("{}", asio::error_code(asio::error::no_descriptors).message());
   Inbox inbox;
   Transport transport(NodeId(1), "127.0.0.1", 0,
                       [&](Message&& message) { inbox.push(std::move(message)); });
   transport.start();
+  std::vector<std::byte> body;
+  encode_message(append(2, 1, 1), body);
+  std::vector<std::byte> frame;
+  encode_frame(kRaftFrame, body, frame);
+  const asio::ip::tcp::endpoint address(asio::ip::make_address("127.0.0.1"), transport.port());
   asio::io_context io;
+  asio::ip::tcp::socket ordinary(io);
+  ordinary.connect(address);
+  asio::write(ordinary, asio::buffer(frame));
+  ASSERT_TRUE(inbox.wait_for(1));
   asio::ip::tcp::socket peer(io, asio::ip::tcp::v4());
   const auto cpu_in_a_second = [] {
     const std::clock_t before = std::clock();
@@ -237,8 +249,6 @@ TEST(Transport, WaitsForAFreeFileWithoutSpinning) {
   };
   const std::clock_t idle = cpu_in_a_second();
 
-  // UBSan opens a pipe when it first meets a type, so it has to meet those of the report before.
-  spdlog::error("{}", asio::error_code(asio::error::no_descriptors).message());
   // As many files as are open now, and no more.
   rlimit before{};
   ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &before), 0);
@@ -249,18 +259,14 @@ TEST(Transport, WaitsForAFreeFileWithoutSpinning) {
   none.rlim_cur = static_cast<rlim_t>(next);
   ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &none), 0);
   asio::error_code error;
-  peer.connect({asio::ip::make_address("127.0.0.1"), transport.port()}, error);
+  peer.connect(address, error);
   const std::clock_t waiting = cpu_in_a_second();
   ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &before), 0);
   ASSERT_FALSE(error);
   EXPECT_LT(waiting, idle + CLOCKS_PER_SEC / 2);
 
-  std::vector<std::byte> body;
-  encode_message(append(2, 1, 1), body);
-  std::vector<std::byte> frame;
-  encode_frame(kRaftFrame, body, frame);
   asio::write(peer, asio::buffer(frame));
-  EXPECT_TRUE(inbox.wait_for(1));
+  EXPECT_TRUE(inbox.wait_for(2));
 }
 
 TEST(Transport, DropsMessagesAddressedToAnotherNode) {
