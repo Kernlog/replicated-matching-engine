@@ -15,10 +15,12 @@ and signed. `.github/workflows/release.yml` does all of it except publishing.
 
 ## Making one
 
-1. Try it first: `gh workflow run release.yml --ref main`. A run without a tag does everything,
-   but stamps the binary `dev`. It signs too, and each signature stays in Sigstore's public log for
-   good, so dry runs are for changes to the release itself.
-2. Tag a commit that is on `main`, as `v1.2.3` or `v1.2.3-rc.1`, and push the tag.
+1. Rehearse it: `gh workflow run release.yml --ref main`. A run started by hand does everything but
+   sign, and stamps the binary `dev`, whatever it runs on. Signing is rehearsed only by an `-rc` tag,
+   since every signature stays in Sigstore's public log for good.
+2. Tag a commit that is on `main`, as `v1.2.3` or `v1.2.3-rc.1`, and push the tag. A candidate that
+   passed is promoted by tagging the same commit again as `v1.2.3`; that builds and tests it again,
+   since the version is part of the binary.
 3. The workflow builds on two machines and stops unless every byte matches. It then runs all tests in
    `lto`, replays 10M commands against a gcc build of the same commit, and kills, partitions and wipes
    a cluster of the image, with log compaction and without. Only then does it sign.
@@ -28,7 +30,7 @@ and signed. `.github/workflows/release.yml` does all of it except publishing.
 
 ```sh
 gh run download RUN_ID --name release --dir release && cd release && chmod +x rme_node
-gh release create v1.2.3 --verify-tag --notes "..." -- *
+gh release create v1.2.3 --verify-tag --notes "..." -- *   # add --prerelease for an -rc tag
 skopeo copy --preserve-digests "oci-archive:rme_node.image.tar" docker://REGISTRY/rme-node:v1.2.3
 ```
 
@@ -46,14 +48,15 @@ gh attestation verify rme_node --repo Kernlog/replicated-matching-engine \
 ```
 
 The checksums only catch accidents, since whoever replaces a file can replace them too. The
-attestation is the real check. **Always pass `--source-ref` with the tag**: dry runs are signed too, and
-without it one would pass. The same command takes `rme_node.image.tar` or `oci://REGISTRY/rme-node:v1.2.3`,
+attestation is the real check. **Always pass `--source-ref` with the tag**: without it, a file signed for
+another tag, or by a branch whose copy of the workflow signs, passes too. The same command takes
+`rme_node.image.tar` or `oci://REGISTRY/rme-node:v1.2.3`,
 and `--bundle provenance.sigstore.json` reads the signature from the file instead of from GitHub.
 
 Without trusting GitHub's machines, on any x86-64 Linux with docker:
 
 ```sh
-git checkout v1.2.3 && tools/release.sh /tmp/rebuilt && diff /tmp/rebuilt/SHA256SUMS SHA256SUMS
+git checkout v1.2.3 && tools/release.sh /tmp/rebuilt v1.2.3 && diff /tmp/rebuilt/SHA256SUMS SHA256SUMS
 ```
 
 ## From a running node back to its source
@@ -63,24 +66,35 @@ logs the same line when it starts. The image carries the version and commit as l
 
 ```sh
 docker exec CONTAINER /usr/local/bin/rme_node --version
-gh attestation verify rme_node --repo Kernlog/replicated-matching-engine --format json   # the build's run
+gh attestation verify rme_node --repo Kernlog/replicated-matching-engine \
+  --source-ref refs/tags/v1.2.3 --format json   # names the run that built it
 ```
 
 The version reaches the compiler as Buck2 configuration that one small file reads, so a stamped build
 recompiles that file and links again, and every other object is what an unstamped build makes. Builds
-outside `tools/release.sh` say `dev` and `unknown`. The script takes the commit from git and refuses a
-tree with changes, and the build sees only what `git archive` gives it.
+outside `tools/release.sh` say `dev` and `unknown`. The script takes the commit from git, refuses a
+tree with changes or a tag that is not on that commit, and the build sees only what `git archive`
+gives it.
 
 For a crash, put `rme_node.debug` next to the binary. `readelf -n` shows the same build ID in both.
 
+A healthy container has loaded its data and accepts clients on its port. It may still be catching up,
+or have no leader: watch the log for `leader`.
+
 ## Rolling back
 
-Deploy the previous version's image by digest, one node at a time, and wait for each to log that it has
-a leader before the next. Published versions are never replaced: a bad one is followed by a new one.
+Published versions are never replaced: a bad one is followed by a new one. Whether the previous image
+can take over depends on what changed since, so look before deploying, not after. Nothing tests this.
 
-A rollback changes the binary, not the data. Nothing tests that an older node reads a newer one's data
-directory, so check that no release in between changed the WAL, snapshot or hard state format. If one
-did, clear the directory and rejoin with `--lost-state`, one node at a time ([losing a disk](architecture.md#losing-a-disk)).
+| Changed since the previous version | Rolling back |
+|---|---|
+| neither format | one node at a time by image digest, waiting for each to log a leader |
+| what nodes send each other | **not node by node**: the versions refuse each other. Stop every node, then start all of them on the old image |
+| the WAL, snapshot or hard state | **not possible**: the old version cannot read the data, nor a snapshot a newer leader sends it. Fix forward |
+
+The first release after [#135](https://github.com/Kernlog/replicated-matching-engine/pull/135) is in
+the second row, for the upgrade as well as the rollback: it changes the peer frame type, so all nodes
+have to switch together.
 
 ## What is guaranteed
 
