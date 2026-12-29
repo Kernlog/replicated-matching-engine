@@ -3,6 +3,7 @@ load(":defs.bzl", "github_archive", "third_party_library")
 # The releases vcpkg.json's baseline uses, pinned by content, without vcpkg's own patches.
 github_archive(
     name = "asio.src",
+    files = ["src/asio.cpp"],
     prefix = "asio-asio-1-38-2",
     ref = "asio-1-38-2",
     repo = "chriskohlhoff/asio",
@@ -40,6 +41,7 @@ github_archive(
 
 github_archive(
     name = "cli11.src",
+    files = ["src/Precompile.cpp"],
     prefix = "CLI11-2.7.2",
     ref = "v2.7.2",
     repo = "CLIUtils/CLI11",
@@ -111,7 +113,9 @@ third_party_library(
     defines = [
         "ASIO_STANDALONE",
         "ASIO_NO_DEPRECATED",
+        "ASIO_SEPARATE_COMPILATION",
     ],
+    srcs = ["src/asio.cpp"],
 )
 
 third_party_library(
@@ -154,6 +158,8 @@ third_party_library(
 third_party_library(
     name = "cli11",
     archive = "cli11.src",
+    defines = ["CLI11_COMPILE"],
+    srcs = ["src/Precompile.cpp"],
 )
 
 third_party_library(
