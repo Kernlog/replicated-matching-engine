@@ -47,7 +47,9 @@ What clients can make a gateway hold is bounded, by default to about 1 GB:
 | time a client takes nothing, or is gone without a word | 15 s | it is disconnected |
 
 Each client allowed adds up to 1.5 MB: 256 KB of replies, the commands it waits for, its read buffer
-and its sessions. The kernel's socket buffers and the sessions the replica keeps come on top.
+and its sessions. The kernel's socket buffers and the sessions the replica keeps come on top. With
+`--max-clients` at 1,024 or more, clients owed 256 KB or less can fill the 256 MB between them. They
+are never disconnected for it, so every client owed more is.
 
 A snapshot for the market data feed is built on the core thread. One is built at a time, for all that
 asked before it was begun, and the core then does other work for nine times as long. Clients share

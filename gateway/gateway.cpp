@@ -364,20 +364,22 @@ void Gateway::reply(Connection& connection, Encode encode) {
 // less; by age, one on a slow link before those that came after it and take nothing. To pass for
 // faster than an honest client, one has to take more than that client does.
 void Gateway::make_room(const Connection& served) {
-  while (unsent_bytes_.load(std::memory_order_relaxed) > limits_.unsent_bytes) {
-    const Clock::time_point now = Clock::now();
-    Connection* slowest = nullptr;
-    double least = 0;
-    for (Connection* const each : open_) {
-      if (each == &served || !each->owed_much()) {
-        continue;
-      }
-      if (const double speed = each->speed(now); slowest == nullptr || speed < least) {
-        slowest = each;
-        least = speed;
-      }
+  if (unsent_bytes_.load(std::memory_order_relaxed) <= limits_.unsent_bytes) {
+    return;
+  }
+  // Asked once for each, since that takes a system call.
+  std::vector<std::pair<double, Connection*>> owed;
+  const Clock::time_point now = Clock::now();
+  for (Connection* const each : open_) {
+    // The snapshot that the one being served waits for stays, whoever else is closed.
+    const bool frees = each->unsent() > kPauseUnsentBytes || each->snapshot != served.snapshot;
+    if (each != &served && each->owed_much() && frees) {
+      owed.emplace_back(each->speed(now), each);
     }
-    if (slowest == nullptr) {
+  }
+  std::ranges::sort(owed);
+  for (const auto& [speed, slowest] : owed) {
+    if (unsent_bytes_.load(std::memory_order_relaxed) <= limits_.unsent_bytes) {
       return;
     }
     cut_off(*slowest);

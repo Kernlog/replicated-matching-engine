@@ -1158,6 +1158,25 @@ TEST_F(GatewaySnapshots, OneServesAllThatWait) {
   EXPECT_TRUE(LocalCluster::eventually([&] { return unsent() == 0; }));
 }
 
+// None of them is closed to make room for what all of them wait for.
+TEST_F(GatewaySnapshots, OneLargerThanTheLimitReachesAllThatWait) {
+  start(GatewayLimits{.unsent_bytes = 1});
+  Wire first(port());
+  std::vector<std::unique_ptr<Wire>> clients;
+  while (clients.size() < 5) {
+    clients.push_back(std::make_unique<Wire>(port()));
+  }
+  // The next build waits for the core to have rested, and by then all have asked.
+  first.ask_snapshot();
+  for (const auto& client : clients) {
+    client->ask_snapshot();
+  }
+  EXPECT_EQ(first.next_snapshot().image, image);
+  for (const auto& client : clients) {
+    EXPECT_EQ(client->next_snapshot().image, image);
+  }
+}
+
 // A feed subscriber asks because it missed messages, so one from before them is no use to it.
 TEST_F(GatewaySnapshots, NoneIsOlderThanItsRequest) {
   start();
