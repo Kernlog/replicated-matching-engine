@@ -129,7 +129,7 @@ TEST(NetworkTest, LateMessagesArriveLongAfterOthersPassedThem) {
   std::uint64_t late = 0;
   for (const Arrival& arrival : result.arrivals) {
     EXPECT_LE(latency(arrival, kGap), 900U);
-    late += latency(arrival, kGap) > 10 ? 1 : 0;
+    late += latency(arrival, kGap) > 10 ? 1U : 0U;
   }
   EXPECT_LE(late, result.stats.late);
   EXPECT_GE(late * 100, result.stats.late * 98);
