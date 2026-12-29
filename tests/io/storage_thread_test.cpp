@@ -1,6 +1,7 @@
 #include "io/storage_thread.hpp"
 
 #include <gtest/gtest.h>
+#include <sys/prctl.h>
 
 #include <atomic>
 #include <cstdint>
@@ -99,6 +100,8 @@ TEST(StorageThreadDeathTest, AFailedSyncStopsTheProcess) {
   const TempDir dir;
   EXPECT_DEATH(
       {
+        // It dies on purpose, so it leaves no core dump.
+        ::prctl(PR_SET_DUMPABLE, 0);  // NOLINT(*-vararg)
         DiskStorage storage(dir.path());
         const FailSync bad_disk(1);
         StorageThread thread(storage);
