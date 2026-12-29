@@ -1,23 +1,60 @@
 #!/usr/bin/env bash
-# Builds everything twice from scratch, in two directories and without the cache, and compares every
-# binary byte for byte. A difference means some action depends on more than its declared inputs, so
-# its cached output cannot be trusted either. Also compares what the compiles and links read outside
-# the tree with tools/toolchain.sh, whose list keys the cache. Each mode reads files of its own.
-# usage: tools/check_reproducible.sh [MODE]
+# Builds everything twice from scratch and without the cache: on this machine, and through remote
+# execution in a container that holds the toolchain and nothing else. An action that fails only there
+# uses something it does not declare; an output that differs depends on it. Either way its cached
+# result cannot be trusted. Then runs the tests whose passes are cached in the container too. Also
+# compares what the compiles and links read outside the tree with tools/toolchain.sh, whose list keys
+# the cache. Each mode reads files of its own.
+# --local needs neither docker nor Linux: the second build runs here as well, in another directory,
+# so it cannot see what an action takes from this machine.
+# usage: tools/check_reproducible.sh [--local] [MODE]
 set -euo pipefail
 cd "$(dirname "$0")/.."
+container=true
+if [ "${1:-}" = --local ]; then container=false; shift; fi
 mode=${1:-release}
+version=1.10.3 sha=3385b09797af75c4e53d5a61c24662e909ffa8096e1942d781bd21e67095eda7
 other=$(mktemp -d)
-trap '(cd "$other" && tools/buck2 kill >/dev/null 2>&1); rm -rf "$other"' EXIT
-git ls-files -z --cached --others --exclude-standard | tar --null -T - -cf - | tar -xf - -C "$other"
+worker=
+trap '(cd "$other/tree" 2>/dev/null && tools/buck2 kill >/dev/null 2>&1); [ -z "$worker" ] || docker rm -f "$worker" >/dev/null; rm -rf "$other"' EXIT
+mkdir "$other/tree"
+git ls-files -z --cached --others --exclude-standard | tar --null -T - -cf - | tar -xf - -C "$other/tree"
+second=()
+
+if $container; then
+  curl -fsSL --retry 3 -o "$other/nativelink.tar.gz" \
+    "https://github.com/TraceMachina/nativelink/releases/download/v$version/nativelink-$version-x86_64-unknown-linux-musl.tar.gz"
+  echo "$sha  $other/nativelink.tar.gz" | sha256sum -c --quiet
+  tar -xzf "$other/nativelink.tar.gz" -C "$other" nativelink
+
+  docker build -q -t rme-worker buck2/worker >/dev/null
+  tools=(/usr/bin/clang++-18 /usr/bin/llvm-ar-18)
+  diff <(tools/toolchain.sh "${tools[@]}") \
+    <(docker run --rm -v "$other/tree:/tree:ro" rme-worker /tree/tools/toolchain.sh "${tools[@]}") ||
+    { echo "the container (>) has another toolchain than this machine (<)"; exit 1; }
+
+  # SYS_ADMIN lets the worker take the network away from each action, and TSan's runtime turns address
+  # randomization off for itself, which docker's seccomp profile forbids.
+  worker=$(docker run -d --cap-add SYS_ADMIN --security-opt seccomp=unconfined -e WORKER_SLOTS="$(nproc)" -p 127.0.0.1::50051 \
+    -v "$other/nativelink:/nativelink:ro" -v "$PWD/buck2/worker/server.json5:/server.json5:ro" \
+    rme-worker /nativelink /server.json5)
+  address=grpc://$(docker port "$worker" 50051)
+  printf '%s\n' '[buck2_re_client]' "engine_address = $address" "action_cache_address = $address" \
+    "cas_address = $address" 'tls = false' > "$other/tree/.buckconfig.local"
+  second=(-c rme.remote_execution=true --remote-only)
+fi
 
 hashes() {
-  tools/buck2 clean >/dev/null 2>&1
-  RME_CACHE=off tools/buck2 build --target-platforms "//buck2:$mode" //... --show-output 2>/dev/null | awk 'NF == 2 { print $2 }' |
-    while read -r file; do [ ! -f "$file" ] || printf '%s %s\n' "$(git hash-object --no-filters "$file")" "$file"; done | sort -k2
+  tools/buck2 build --target-platforms "//buck2:$mode" //... --keep-going --show-output "$@" 2> "$other/log" |
+    awk 'NF == 2 { print $2 }' |
+    while read -r file; do [ ! -f "$file" ] || printf '%s %s\n' "$(git hash-object --no-filters "$file")" "$file"; done | sort -k2 ||
+    { grep -v 'Waiting on' "$other/log" >&2; return 1; }
 }
-here=$(hashes)
+tools/buck2 clean >/dev/null 2>&1
+here=$(RME_CACHE=off hashes)
+[ -n "$here" ] || { echo "nothing was built"; exit 1; }
 
+# Everything the compiles and links read outside the tree must be in the cache's key.
 compiled() {
   find buck-out/rme -path '*__dep_files_intermediaries__*' -type f -exec cat {} + | tr -s ' \\' '\n'
 }
@@ -39,7 +76,18 @@ if [ "$(uname -s)" = Linux ]; then
     <(tools/buck2 toolchain | sed -n 's|^[0-9a-f]\{64\}  ||p' | xargs realpath -s | sort -u))
   [ -z "$unlisted" ] || { echo "$mode reads files that tools/toolchain.sh does not list:"; echo "$unlisted"; exit 1; }
 fi
-there=$(cd "$other" && hashes)
-[ -n "$here" ] || { echo "nothing was built"; exit 1; }
+
+cd "$other/tree"
+if $container; then
+  there=$(hashes "${second[@]}") || { echo "not hermetic: these actions fail in a container with only the toolchain"; exit 1; }
+else
+  there=$(RME_CACHE=off hashes)
+fi
 diff <(echo "$here") <(echo "$there") || { echo "not reproducible"; exit 1; }
 echo "$mode: $(wc -l <<< "$here" | tr -d ' ') outputs identical"
+case "$container-$mode" in
+  true-release | true-asan | true-tsan)
+    tools/buck2 test --target-platforms "//buck2:$mode" //tests/... --include deterministic "${second[@]}" 2> "$other/log" ||
+      { grep -v 'Waiting on' "$other/log"; exit 1; }
+    grep '^Tests finished' "$other/log" ;;
+esac
