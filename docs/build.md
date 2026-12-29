@@ -43,6 +43,8 @@ bazel-remote --dir ~/.cache/rme-build-cache --max_size 5 --grpc_address 127.0.0.
   every compile and link. Plain `buck2` passes no hash and gets no cache.
 - **The environment stays out.** Compilers read variables such as `CPATH`, which no key covers, so
   `tools/buck2` starts its own daemon with a fixed environment.
+- **Build actions have no network** on Linux, so none can fetch what its key does not name.
+  `//tests/sandbox:no_network` is an action that tries. Tests marked `deterministic = False` keep it.
 - **A missing cache costs nothing.** Buck2 waits forever for a server that does not answer, so
   `tools/buck2` greets it first and builds without a cache if it stays silent. If the server dies
   during a build, interrupt it and set `RME_CACHE=off`.
