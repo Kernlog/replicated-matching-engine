@@ -41,6 +41,9 @@ struct NodeConfig {
   std::uint64_t snapshot_every = 100'000;
 };
 
+// The Raft settings a node with this config runs with.
+[[nodiscard]] consensus::RaftConfig raft_config(const NodeConfig& config);
+
 // What the core thread last published, for health checks and tests.
 struct NodeStatus {
   consensus::Role role = consensus::Role::kFollower;
@@ -73,6 +76,8 @@ class Node {
 
   // Runs on the core thread after each entry is applied; set before start.
   void on_entry(EntryHandler handler) { on_entry_ = std::move(handler); }
+  // Runs on the storage thread before each group commit reaches the disk; set before start.
+  void before_sync(std::function<void()> hook) { before_sync_ = std::move(hook); }
 
   void start();
   // Stops the core first, then the network, then drains the storage thread.
@@ -110,6 +115,7 @@ class Node {
   NodeConfig config_;
   OutcomeHandler on_outcome_;
   EntryHandler on_entry_;
+  std::function<void()> before_sync_;
   io::DiskStorage storage_;
   io::Durable recovered_;
   engine::Replica replica_;
@@ -122,7 +128,10 @@ class Node {
   std::deque<Held> held_;
   std::optional<std::vector<std::byte>> deferred_;
   std::uint64_t seq_ = 0;
-  bool recovered_marker_ = false;
+  // The LOST_STATE marker is on disk: from a start without durable state until every write that
+  // recovery depended on, the last of them recovery_seq_, is durable.
+  bool recovering_ = false;
+  std::optional<std::uint64_t> recovery_seq_;
   bool sent_ = false;
   std::vector<engine::Outcome> outcomes_;
   struct alignas(kFalseSharingRange) Published {

@@ -14,9 +14,12 @@ constexpr std::size_t kBatch = 256;
 
 }  // namespace
 
-StorageThread::StorageThread(DiskStorage& storage, std::function<void()> on_synced,
+StorageThread::StorageThread(DiskStorage& storage, std::function<void()> before_sync,
                              std::size_t capacity, std::optional<int> cpu)
-    : storage_(storage), on_synced_(std::move(on_synced)), queue_(capacity), thread_([this, cpu] {
+    : storage_(storage),
+      before_sync_(std::move(before_sync)),
+      queue_(capacity),
+      thread_([this, cpu] {
         pin_this_thread(cpu);
         run();
       }) {}
@@ -69,12 +72,12 @@ void StorageThread::run() {
       work = StorageWork{};
     }
     if (pending) {
+      if (before_sync_) {
+        before_sync_();
+      }
       storage_.sync();
       ++stats_.syncs;
       synced_.store(last, std::memory_order_release);
-      if (on_synced_) {
-        on_synced_();
-      }
     }
     if (stop) {
       return;

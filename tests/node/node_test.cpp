@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -13,6 +14,7 @@
 #include "codec/client_record.hpp"
 #include "testing/command_stream.hpp"
 #include "tests/node/cluster.hpp"
+#include "tests/node/scripted_leader.hpp"
 
 namespace rme::node {
 namespace {
@@ -54,6 +56,8 @@ void submit_commands(LocalCluster& cluster, std::uint32_t leader, std::uint64_t 
   }
 }
 
+// A node records an outcome before it publishes the index it applied, so until a status covers what
+// was recorded, equal indexes may only mean that every status is equally old.
 bool converged(LocalCluster& cluster, std::uint32_t size) {
   const NodeStatus first = cluster.node(1).status();
   for (std::uint32_t id = 2; id <= size; ++id) {
@@ -62,7 +66,34 @@ bool converged(LocalCluster& cluster, std::uint32_t size) {
       return false;
     }
   }
+  for (std::uint32_t id = 1; id <= size; ++id) {
+    const std::vector<Recorded> recorded = cluster.outcomes(id);
+    if (!recorded.empty() && recorded.back().index > first.applied) {
+      return false;
+    }
+  }
   return first.applied != 0;
+}
+
+TEST(Node, NodesOfOneClusterDrawDifferentElectionTimeouts) {
+  NodeConfig config;
+  config.members = {{consensus::NodeId(1), "127.0.0.1", 0},
+                    {consensus::NodeId(2), "127.0.0.1", 0},
+                    {consensus::NodeId(3), "127.0.0.1", 0}};
+  std::vector<std::uint32_t> first_ticks;
+  for (const io::PeerAddress& member : config.members) {
+    config.id = member.id;
+    consensus::Raft raft(raft_config(config));
+    std::uint32_t ticks = 0;
+    while (raft.role() == consensus::Role::kFollower) {
+      raft.tick();
+      ++ticks;
+    }
+    first_ticks.push_back(ticks);
+  }
+  EXPECT_NE(first_ticks[0], first_ticks[1]);
+  EXPECT_NE(first_ticks[1], first_ticks[2]);
+  EXPECT_NE(first_ticks[0], first_ticks[2]);
 }
 
 TEST(Node, ThreeNodesElectReplicateAndAgreeOnTheBook) {
@@ -102,8 +133,6 @@ TEST(Node, LeaderAtItsUncommittedLimitHoldsCommandsInsteadOfDroppingThem) {
   NodeConfig base;
   base.raft.max_entry_bytes = codec::kClientRecordSize;
   base.raft.max_uncommitted_entries = 2;
-  // Slow disks must not trigger an election mid-test: a follower drops what it is sent.
-  base.raft.election_ticks = 200;
   LocalCluster cluster(3, {}, base);
   ASSERT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
   const std::uint32_t leader = cluster.leader().value_or(1);
@@ -138,7 +167,9 @@ TEST(Node, CompactsTheLogAndKeepsAgreeing) {
   ASSERT_TRUE(LocalCluster::eventually(
       [&] { return applied_commands(cluster, leader, session) == 600 && converged(cluster, 3); }));
   for (std::uint32_t id = 1; id <= 3; ++id) {
-    EXPECT_GE(cluster.node(id).status().snapshot_index, 64U) << id;
+    EXPECT_TRUE(LocalCluster::eventually([&] {
+      return cluster.node(id).status().snapshot_index >= 64;
+    })) << id;
   }
 }
 
@@ -180,6 +211,49 @@ TEST(Node, WipedFollowerRecoversAndClearsItsMarker) {
     return !cluster.node(follower).status().recovering &&
            !std::filesystem::exists(cluster.data_dir(follower) / "LOST_STATE");
   }));
+}
+
+// Recovery ends in memory before the entries and the vote that ended it are on disk. A crash in
+// between must come back as a node that still knows it lost state. The write before those is let
+// through, so waiting for anything but the last one drops the marker too early.
+TEST(Node, LostStateMarkerOutlivesTheWritesRecoveryDependsOn) {
+  const io::TempDir dir;
+  const std::filesystem::path marker = dir.path() / "LOST_STATE";
+  std::ofstream(marker).flush();
+  ScriptedLeader leader;
+  std::atomic<bool> disk_runs{false};
+  std::atomic<int> syncs{0};
+  Node node(leader.follower(dir.path()));
+  node.before_sync([&] {
+    if (syncs.fetch_add(1) > 0) {
+      disk_runs.wait(false);
+    }
+  });
+  node.start();
+  leader.connect(node);
+  EXPECT_TRUE(LocalCluster::eventually([&] {
+    leader.send(ScriptedLeader::kPeer, consensus::VoteResponse{.granted = false, .pre_vote = true});
+    return node.status().term == ScriptedLeader::kTerm.value() && syncs.load() == 1;
+  }));
+  for (const std::uint64_t index : {1U, 2U}) {
+    EXPECT_TRUE(LocalCluster::eventually([&] {
+      leader.append(index, index);
+      return node.status().commit == index;
+    }));
+    EXPECT_TRUE(std::filesystem::exists(marker)) << "only the term is durable, commit " << index;
+    EXPECT_TRUE(node.status().recovering);
+    // Once the second sync has begun, the core can see the first one done.
+    EXPECT_TRUE(LocalCluster::eventually([&] { return syncs.load() == 2; }));
+  }
+  disk_runs.store(true);
+  disk_runs.notify_all();
+  EXPECT_TRUE(LocalCluster::eventually(
+      [&] { return !std::filesystem::exists(marker) && !node.status().recovering; }));
+  node.stop();
+  const io::Durable durable = io::DiskStorage(dir.path()).take_recovered();
+  EXPECT_EQ(durable.state.term, ScriptedLeader::kTerm);
+  EXPECT_EQ(durable.state.vote, ScriptedLeader::kLeader);
+  EXPECT_EQ(durable.log.size(), 2U);
 }
 
 // Feed seqs come from the replica, which snapshots carry, so a follower that restarts from its own

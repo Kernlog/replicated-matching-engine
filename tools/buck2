@@ -47,18 +47,10 @@ fi
 find_tool() { command -v "$1" || { echo "tools/buck2: $1 not found" >&2; exit 2; }; }
 cxx=$(find_tool "${RME_CXX:-$([ "$(uname -s)" = Linux ] && echo clang++-18 || echo clang++)}")
 ar=$(find_tool "$([ "$(uname -s)" = Linux ] && echo llvm-ar-18 || echo ar)")
-ld=$("$cxx" -print-prog-name="$([ "$(uname -s)" = Linux ] && echo ld.lld || echo ld)")
 
-# Actions run these exact paths, and everything they bring along is part of every key: the tools,
-# the target, and the system headers as the compiler sees them.
-headers=$(printf '#include <%s>\n' algorithm atomic filesystem iostream memory thread vector)
-id=$({
-  "$cxx" --version
-  "$cxx" -dumpmachine
-  sha256 "$cxx" "$ar" "$ld"
-  env -u CPATH -u C_INCLUDE_PATH -u CPLUS_INCLUDE_PATH "$cxx" -std=c++20 -E -x c++ - <<< "$headers"
-  echo "${RME_SALT:-}"
-} | sha256 | cut -c1-16)
+# Actions run these exact paths, and everything they bring along is part of every key.
+toolchain=$(tools/toolchain.sh "$cxx" "$ar")
+id=$(sha256 <<< "$toolchain${RME_SALT:-}" | cut -c1-16)
 args=(-c "rme.cxx=$cxx" -c "rme.ar=$ar" -c "rme.toolchain_id=$id")
 
 # Buck2 waits indefinitely for a cache that does not answer, so it is offered only one that speaks
