@@ -71,3 +71,10 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Root cause: the chaos cluster ran with the default snapshot interval while the audit could only replay a log from index 1
 - Fix: runs choose their interval: 0 keeps whole logs, 1,000 lets nodes compact many times per run; the audit rebuilds the committed log from the WAL files, checks each snapshot against its replay, and refuses a run whose committed log has a hole or in which no node compacted
 - Regression: `AuditTest.*` seeds lost acks, double executions, diverged books and diverged logs; without snapshots the audit sees a double execution or diverged book only in what a leader acked, with them also in any node's snapshot
+
+## B-014: the lost-state marker was removed before the recovered state was durable
+- Found by: reading the node's core loop; the simulator runs the synchronous `process_ready`, where a Ready is durable before the next step, so it cannot reach this
+- Symptom: `LOST_STATE` was gone while the term, vote and entries that ended recovery were still queued for the storage thread. A crash in that window restarts the node with neither the marker nor the state, free to vote in terms it already voted in and without entries it helped commit
+- Root cause: the core removed the marker as soon as `Raft::recovering()` turned false, which happens inside `step()`, before the Ready that carries that state is even handed to storage
+- Fix: when Raft leaves recovery the core notes the sequence number of the last storage work handed out, and removes the marker once storage reports it synced; `NodeStatus::recovering` stays true until then
+- Regression: `Node.LostStateMarkerOutlivesTheWritesRecoveryDependsOn` (holds the disk back while recovery completes; without the fix the marker is already gone)

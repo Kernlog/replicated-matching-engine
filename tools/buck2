@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Buck2 at a pinned version, with a cache that cannot return another compiler's output or hang.
+#   tools/buck2 build //...        tools/buck2 test //tests/...
+# RME_CACHE=off skips the cache. RME_CXX picks the compiler. RME_SALT=x starts an empty cache.
+set -euo pipefail
+version=2026-12-15
+root=$(cd "$(dirname "$0")/.." && pwd)
+
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64) triple=aarch64-apple-darwin sha=84378678f0745db798e765652390fe7b6bcf32867d03bd05cafdb520c448c564 ;;
+  Linux-x86_64) triple=x86_64-unknown-linux-gnu sha=1b30ef9c93a93c8df3db43c24f80a4f92e1f2caa2bbb5a7476d940e4c9465370 ;;
+  *) echo "tools/buck2: no pinned Buck2 for $(uname -sm)" >&2; exit 2 ;;
+esac
+sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi | cut -d' ' -f1; }
+
+buck2=${XDG_CACHE_HOME:-$HOME/.cache}/rme-buck2/$version/buck2
+if [ ! -x "$buck2" ]; then
+  mkdir -p "$(dirname "$buck2")"
+  temp=$(mktemp -d "$(dirname "$buck2")/XXXXXX")
+  trap 'rm -rf "$temp"' EXIT
+  curl -fsSL --retry 3 -o "$temp/buck2.zst" \
+    "https://github.com/facebook/buck2/releases/download/$version/buck2-$triple.zst"
+  [ "$(sha256 "$temp/buck2.zst")" = "$sha" ] || { echo "tools/buck2: checksum mismatch" >&2; exit 1; }
+  zstd -dq "$temp/buck2.zst" -o "$temp/buck2"
+  chmod +x "$temp/buck2"
+  mv "$temp/buck2" "$buck2"
+  rm -rf "$temp"
+fi
+
+cd "$root"
+buck2=("$buck2" --isolation-dir rme)
+
+command=${1:-help}
+[ $# -eq 0 ] || shift
+case "$command" in
+  build | test | run | install | targets | cquery | aquery) ;;
+  *) exec "${buck2[@]}" "$command" "$@" ;;
+esac
+
+# Compilers read variables such as CPATH from Buck2's daemon, and no cache key covers them. So the
+# daemon gets a fixed environment, and its own isolation dir keeps plain buck2 from starting it.
+if [[ "$("${buck2[@]}" status 2>/dev/null)" != *'"process_info"'* ]]; then
+  env -i HOME="$HOME" USER="${USER:-}" PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \
+    "${buck2[@]}" audit cell >/dev/null 2>&1
+fi
+
+find_tool() { command -v "$1" || { echo "tools/buck2: $1 not found" >&2; exit 2; }; }
+cxx=$(find_tool "${RME_CXX:-$([ "$(uname -s)" = Linux ] && echo clang++-18 || echo clang++)}")
+ar=$(find_tool "$([ "$(uname -s)" = Linux ] && echo llvm-ar-18 || echo ar)")
+
+# Actions run these exact paths, and everything they bring along is part of every key.
+toolchain=$(tools/toolchain.sh "$cxx" "$ar")
+id=$(sha256 <<< "$toolchain${RME_SALT:-}" | cut -c1-16)
+args=(-c "rme.cxx=$cxx" -c "rme.ar=$ar" -c "rme.toolchain_id=$id")
+
+# Buck2 waits indefinitely for a cache that does not answer, so it is offered only one that speaks
+# HTTP/2 within a second.
+address=$({ cat .buckconfig; [ ! -f .buckconfig.local ] || cat .buckconfig.local; } |
+  sed -n 's/^action_cache_address *= *//p' | tail -1)
+probe='
+import socket, sys
+scheme, _, rest = sys.argv[1].partition("://")
+host, port = rest.rsplit(":", 1)
+assert scheme == "grpc"
+with socket.create_connection((host, int(port)), 1) as s:
+    s.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + bytes([0, 0, 0, 4, 0, 0, 0, 0, 0]))
+    assert s.recv(9)[3] == 4
+'
+if [ "${RME_CACHE:-on}" = off ]; then
+  :
+elif python3 -c "$probe" "$address" 2>/dev/null; then
+  args+=(-c rme.remote_cache=true)
+else
+  echo "tools/buck2: no cache at $address, building without one" >&2
+fi
+exec "${buck2[@]}" "$command" "${args[@]}" "$@"

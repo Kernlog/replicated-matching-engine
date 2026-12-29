@@ -1,0 +1,70 @@
+load("@prelude//tests:test_toolchain.bzl", "noop_test_toolchain")
+load("@prelude//toolchains:cxx.bzl", "system_cxx_toolchain")
+load("@prelude//toolchains:genrule.bzl", "system_genrule_toolchain")
+load("@prelude//toolchains:python.bzl", "system_python_bootstrap_toolchain")
+load("@prelude//toolchains:remote_test_execution.bzl", "remote_test_execution_toolchain")
+
+_LINUX = host_info().os.is_linux
+_CXX = read_config("rme", "cxx", "clang++-18" if _LINUX else "clang++")
+_CC = _CXX.replace("clang++", "clang")
+
+# Unused by the code; it puts the compiler's identity into every compile and link key.
+_TOOLCHAIN_ID = ["-DRME_TOOLCHAIN_ID=" + read_config("rme", "toolchain_id", "none")]
+
+_RELEASE = ["-O3", "-DNDEBUG"] + (["-fno-plt"] if _LINUX else [])
+_ASAN = ["-fsanitize=address,undefined"]
+_TSAN = ["-fsanitize=thread"]
+
+_ARCH = select({
+    "DEFAULT": [],
+    "prelude//cpu:x86_64": ["-march=x86-64-v3"],
+})
+
+_MODE_COMPILE = select({
+    "root//buck2:mode-asan": ["-O1", "-g", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all"] + _ASAN,
+    "root//buck2:mode-fuzz": ["-O2", "-g", "-DNDEBUG", "-fsanitize=fuzzer-no-link", "-fno-sanitize-recover=all"] + _ASAN,
+    "DEFAULT": _RELEASE,
+    "root//buck2:mode-lto": _RELEASE + ["-flto=thin"],
+    "root//buck2:mode-tsan": ["-O1", "-g"] + _TSAN,
+})
+
+_MODE_LINK = select({
+    "root//buck2:mode-asan": _ASAN,
+    "root//buck2:mode-fuzz": _ASAN,
+    "DEFAULT": [],
+    "root//buck2:mode-lto": ["-O3", "-flto=thin"],
+    "root//buck2:mode-tsan": _TSAN,
+})
+
+system_cxx_toolchain(
+    name = "cxx",
+    archiver = read_config("rme", "ar", "llvm-ar-18" if _LINUX else "ar"),
+    c_flags = _TOOLCHAIN_ID + _ARCH + _MODE_COMPILE,
+    compiler = _CC,
+    cxx_compiler = _CXX,
+    cxx_flags = ["-std=c++20"] + _TOOLCHAIN_ID + _ARCH + _MODE_COMPILE,
+    link_flags = _TOOLCHAIN_ID + _MODE_LINK,
+    link_style = "static",
+    linker = _CXX,
+    visibility = ["PUBLIC"],
+)
+
+system_genrule_toolchain(
+    name = "genrule",
+    visibility = ["PUBLIC"],
+)
+
+system_python_bootstrap_toolchain(
+    name = "python_bootstrap",
+    visibility = ["PUBLIC"],
+)
+
+noop_test_toolchain(
+    name = "test",
+    visibility = ["PUBLIC"],
+)
+
+remote_test_execution_toolchain(
+    name = "remote_test_execution",
+    visibility = ["PUBLIC"],
+)

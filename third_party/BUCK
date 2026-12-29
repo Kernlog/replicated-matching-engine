@@ -1,0 +1,227 @@
+load(":defs.bzl", "github_archive", "third_party_library")
+
+# The releases vcpkg.json's baseline uses, pinned by content, without vcpkg's own patches.
+github_archive(
+    name = "asio.src",
+    prefix = "asio-asio-1-38-2",
+    ref = "asio-1-38-2",
+    repo = "chriskohlhoff/asio",
+    sha256 = "9f2648fa483e58a6bf848d970ee0ea650ca19ed7769dfa520ed4f7b8d27af1db",
+)
+
+github_archive(
+    name = "benchmark.src",
+    files = [
+        "src/benchmark.cc",
+        "src/benchmark_api_internal.cc",
+        "src/benchmark_name.cc",
+        "src/benchmark_register.cc",
+        "src/benchmark_runner.cc",
+        "src/check.cc",
+        "src/colorprint.cc",
+        "src/commandlineflags.cc",
+        "src/complexity.cc",
+        "src/console_reporter.cc",
+        "src/counter.cc",
+        "src/csv_reporter.cc",
+        "src/json_reporter.cc",
+        "src/perf_counters.cc",
+        "src/reporter.cc",
+        "src/statistics.cc",
+        "src/string_util.cc",
+        "src/sysinfo.cc",
+        "src/timers.cc",
+    ],
+    prefix = "benchmark-1.10.0",
+    ref = "v1.10.0",
+    repo = "google/benchmark",
+    sha256 = "acc5c7c0fbed855c4aaa2d7c3c36fb82b0c15c28f4e151e3f679c2fc0aa404af",
+)
+
+github_archive(
+    name = "cli11.src",
+    prefix = "CLI11-2.7.2",
+    ref = "v2.7.2",
+    repo = "CLIUtils/CLI11",
+    sha256 = "46eef3101da70852ec7af026e09d485ccee81813331c8c6052d39344443b83da",
+)
+
+github_archive(
+    name = "fmt.src",
+    files = [
+        "src/format.cc",
+        "src/os.cc",
+    ],
+    prefix = "fmt-12.2.1",
+    ref = "12.2.1",
+    repo = "fmtlib/fmt",
+    sha256 = "449374d74f31b67796dece454d59b93e6f1538efcce0e9ac78000c98142c139e",
+)
+
+github_archive(
+    name = "googletest.src",
+    files = [
+        "googletest/src/gtest-all.cc",
+        "googletest/src/gtest_main.cc",
+    ],
+    prefix = "googletest-1.18.0",
+    ref = "v1.18.0",
+    repo = "google/googletest",
+    sha256 = "6e3191c1455468b3fc35a417fb565c1c5071aee1b7e7f85e30cf48a98d37d8b5",
+)
+
+github_archive(
+    name = "hdr_histogram.src",
+    files = [
+        "src/hdr_encoding.c",
+        "src/hdr_histogram.c",
+        "src/hdr_histogram_log_no_op.c",
+        "src/hdr_interval_recorder.c",
+        "src/hdr_packed_histogram_no_op.c",
+        "src/hdr_thread.c",
+        "src/hdr_time.c",
+        "src/hdr_writer_reader_phaser.c",
+    ],
+    prefix = "HdrHistogram_c-0.12.1",
+    ref = "0.12.1",
+    repo = "HdrHistogram/HdrHistogram_c",
+    sha256 = "b2cff564b49f900e7f951c95428100a4aed36561703237ffc5e41b4843d804ce",
+)
+
+github_archive(
+    name = "spdlog.src",
+    files = [
+        "src/async.cpp",
+        "src/cfg.cpp",
+        "src/color_sinks.cpp",
+        "src/file_sinks.cpp",
+        "src/spdlog.cpp",
+        "src/stdout_sinks.cpp",
+    ],
+    prefix = "spdlog-1.17.0",
+    ref = "v1.17.0",
+    repo = "gabime/spdlog",
+    sha256 = "d8862955c6d74e5846b3f580b1605d2428b11d97a410d86e2fb13e857cd3a744",
+)
+
+third_party_library(
+    name = "asio",
+    archive = "asio.src",
+    defines = [
+        "ASIO_STANDALONE",
+        "ASIO_NO_DEPRECATED",
+    ],
+)
+
+third_party_library(
+    name = "benchmark",
+    archive = "benchmark.src",
+    compiler_flags = [
+        "-DHAVE_STD_REGEX",
+        "-DHAVE_STEADY_CLOCK",
+        "-DBENCHMARK_VERSION=\"1.10.0\"",
+    ],
+    defines = [
+        "BENCHMARK_STATIC_DEFINE",
+    ],
+    private_include = [
+        "src",
+    ],
+    srcs = [
+        "src/benchmark.cc",
+        "src/benchmark_api_internal.cc",
+        "src/benchmark_name.cc",
+        "src/benchmark_register.cc",
+        "src/benchmark_runner.cc",
+        "src/check.cc",
+        "src/colorprint.cc",
+        "src/commandlineflags.cc",
+        "src/complexity.cc",
+        "src/console_reporter.cc",
+        "src/counter.cc",
+        "src/csv_reporter.cc",
+        "src/json_reporter.cc",
+        "src/perf_counters.cc",
+        "src/reporter.cc",
+        "src/statistics.cc",
+        "src/string_util.cc",
+        "src/sysinfo.cc",
+        "src/timers.cc",
+    ],
+)
+
+third_party_library(
+    name = "cli11",
+    archive = "cli11.src",
+)
+
+third_party_library(
+    name = "fmt",
+    archive = "fmt.src",
+    srcs = [
+        "src/format.cc",
+        "src/os.cc",
+    ],
+)
+
+third_party_library(
+    name = "gtest",
+    archive = "googletest.src",
+    include = "googletest/include",
+    private_include = [
+        "googletest",
+    ],
+    srcs = [
+        "googletest/src/gtest-all.cc",
+    ],
+)
+
+third_party_library(
+    name = "gtest_main",
+    archive = "googletest.src",
+    exported_deps = [
+        ":gtest",
+    ],
+    include = "googletest/include",
+    srcs = [
+        "googletest/src/gtest_main.cc",
+    ],
+)
+
+third_party_library(
+    name = "hdr_histogram",
+    archive = "hdr_histogram.src",
+    private_include = [
+        "src",
+    ],
+    srcs = [
+        "src/hdr_encoding.c",
+        "src/hdr_histogram.c",
+        "src/hdr_histogram_log_no_op.c",
+        "src/hdr_interval_recorder.c",
+        "src/hdr_packed_histogram_no_op.c",
+        "src/hdr_thread.c",
+        "src/hdr_time.c",
+        "src/hdr_writer_reader_phaser.c",
+    ],
+)
+
+third_party_library(
+    name = "spdlog",
+    archive = "spdlog.src",
+    defines = [
+        "SPDLOG_COMPILED_LIB",
+        "SPDLOG_FMT_EXTERNAL",
+    ] + (["SPDLOG_FWRITE_UNLOCKED"] if host_info().os.is_linux else []),
+    exported_deps = [
+        ":fmt",
+    ],
+    srcs = [
+        "src/async.cpp",
+        "src/cfg.cpp",
+        "src/color_sinks.cpp",
+        "src/file_sinks.cpp",
+        "src/spdlog.cpp",
+        "src/stdout_sinks.cpp",
+    ],
+)

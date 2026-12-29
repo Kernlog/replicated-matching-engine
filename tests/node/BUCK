@@ -1,0 +1,32 @@
+load("//buck2:cxx.bzl", "rme_cxx_library", "rme_cxx_tests")
+
+rme_cxx_library(
+    name = "cluster",
+    exported_headers = [
+        "cluster.hpp",
+        "scripted_leader.hpp",
+    ],
+    exported_deps = [
+        "//gateway:gateway",
+        "//node:node",
+        "//tests/io:temp_dir",
+    ],
+)
+
+rme_cxx_tests(
+    srcs = glob(["*_test.cpp"]),
+    deterministic = False,
+    deps = [
+        ":cluster",
+        "//codec:codec",
+        "//testing:testing",
+    ],
+)
+
+sh_test(
+    name = "sigterm_test",
+    test = "sigterm_test.sh",
+    args = ["$(exe_target //node:rme_node)"],
+    labels = ["real_io"],
+    supports_test_execution_caching = False,
+)

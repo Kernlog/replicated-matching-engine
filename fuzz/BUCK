@@ -1,0 +1,29 @@
+load("//buck2:cxx.bzl", "rme_cxx_binary")
+
+rme_cxx_binary(
+    name = "decode_fuzz",
+    srcs = ["decode_fuzz.cpp"],
+    linker_flags = ["-fsanitize=fuzzer"],
+    target_compatible_with = select({
+        "DEFAULT": ["prelude//:none"],
+        "//buck2:mode-fuzz": [],
+    }),
+    deps = [
+        "//codec:codec",
+        "//core:core",
+    ],
+)
+
+rme_cxx_binary(
+    name = "frame_fuzz",
+    srcs = ["frame_fuzz.cpp"],
+    linker_flags = ["-fsanitize=fuzzer"],
+    target_compatible_with = select({
+        "DEFAULT": ["prelude//:none"],
+        "//buck2:mode-fuzz": [],
+    }),
+    deps = [
+        "//core:core",
+        "//io:io",
+    ],
+)

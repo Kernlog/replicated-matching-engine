@@ -70,3 +70,7 @@ spec/states/
 spec/*_TTrace_*
 chaos/runs/
 !chaos/porcupine/go.mod
+
+# buck2
+buck-out/
+.buckconfig.local
