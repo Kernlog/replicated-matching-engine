@@ -12,9 +12,10 @@ tools/buck2 run //tools:sim -- --seeds 1..100
 `release` is optimized without link-time optimization, which keeps a small edit to about a second
 instead of most of a minute. `lto` adds it, for binaries that ship or are benchmarked; CI tests both.
 
-`tools/buck2` downloads a pinned Buck2, checked by hash. It needs clang 18, lld 18, zstd and
-python3 on Linux (`clang-18 lld-18 llvm-18 zstd`). On macOS `//...` covers the engine, consensus and
-the simulator, and skips what uses Linux system calls.
+`tools/buck2` downloads a pinned Buck2 and, on Linux, a pinned clang, both checked by hash. There it
+also needs zstd and the packages `tools/llvm.py packages` prints, for Ubuntu 24.04. On macOS it uses the
+system's clang; `//...` covers the engine, consensus and the simulator, and skips what uses Linux
+system calls.
 
 ## Layout
 
@@ -25,6 +26,20 @@ the simulator, and skips what uses Linux system calls.
 | `buck2/cxx.bzl` | `rme_cxx_library`, `rme_cxx_binary`, `rme_cxx_tests`: our warnings and cache policy |
 | `third_party/BUCK` | the releases vcpkg's baseline uses, pinned by content, without its patches |
 | `*/BUCK` | targets; a header is visible only to targets that depend on the one that owns it |
+
+## The compiler
+
+`tools/llvm.py` is the one place that names the Linux compiler: LLVM's own release of clang, which
+LLVM builds with profile feedback, so it compiles faster than the distribution's build. It fetches the
+6% of the archive we need into `~/.cache/rme-llvm`, once, and prints where that is. The C and C++
+libraries stay the system's.
+
+- `RME_CXX=clang++-18 tools/buck2 ...` builds with the distribution's clang instead
+  (`clang-18 libclang-rt-18-dev lld-18 llvm-18`), for example when LLVM's cannot be fetched.
+- `tools/llvm_pin.py` prints the pins for another version, after checking that LLVM's release workflow
+  attests the archive.
+- CMake builds and clang-tidy stay on clang 18, and CMake builds with gcc 13 too, so the code has to
+  compile without warnings on all three.
 
 ## The cache
 
