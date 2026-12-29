@@ -87,6 +87,27 @@ void Checker::on_restart(consensus::NodeId node) {
   commit_floor_.at(node.value() - 1) = consensus::Index(0);
 }
 
+void Checker::on_wipe(consensus::NodeId node) {
+  committed_at_wipe_.at(node.value() - 1) = consensus::Index(ledger_.size());
+}
+
+void Checker::on_recovered(consensus::NodeId node, consensus::Index commit) {
+  const consensus::Index needed = committed_at_wipe_.at(node.value() - 1);
+  if (commit < needed) {
+    fail("recovery: node " + std::to_string(node.value()) + " votes again at commit " +
+         std::to_string(commit.value()) + " but index " + std::to_string(needed.value()) +
+         " was committed before it lost its disk");
+  }
+}
+
+void Checker::on_quorum(consensus::Index commit, std::size_t holders) {
+  if (holders * 2 <= commit_floor_.size()) {
+    fail("commit quorum: index " + std::to_string(commit.value()) + " committed with " +
+         std::to_string(holders) + " of " + std::to_string(commit_floor_.size()) +
+         " voters holding it");
+  }
+}
+
 void Checker::on_applied(consensus::NodeId node, const consensus::Entry& entry,
                          std::uint64_t state_hash) {
   if (entry.index.value() > ledger_.size()) {

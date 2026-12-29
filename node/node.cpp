@@ -3,6 +3,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <random>
 #include <stdexcept>
 #include <variant>
 
@@ -17,6 +18,7 @@ namespace {
 
 constexpr std::size_t kSpinsBeforeSleep = 20'000;
 constexpr auto kIdleSleep = std::chrono::microseconds(50);
+constexpr auto kReportEvery = std::chrono::seconds(5);
 
 // Dropped by an operator (or --lost-state) after the node's disk was lost, and removed only once
 // recovery is durable, so a crash partway through recovery cannot skip it.
@@ -52,6 +54,11 @@ consensus::RaftConfig raft_config(const NodeConfig& config) {
   raft.id = config.id;
   // Nodes that draw the same timeouts stand for election together and split the vote.
   raft.seed += config.id.value();
+  if (raft.incarnation == consensus::Incarnation(0)) {
+    std::random_device entropy;
+    raft.incarnation =
+        consensus::Incarnation(std::uint64_t{entropy()} << 32U | std::uint64_t{entropy()});
+  }
   raft.members.clear();
   for (const io::PeerAddress& member : config.members) {
     raft.members.push_back(member.id);
@@ -141,6 +148,7 @@ void Node::run(const std::stop_token& stop) {
     if (const auto now = Clock::now(); now >= next_tick) {
       raft_.tick();
       next_tick = std::max(next_tick + config_.tick, now);
+      report_refused_matches(now);
       busy = true;
     }
     if (raft_.has_ready()) {
@@ -303,6 +311,17 @@ void Node::apply(const consensus::Entry& entry) {
   if (on_entry_) {
     on_entry_(entry, first_seq);
   }
+}
+
+void Node::report_refused_matches(std::chrono::steady_clock::time_point now) {
+  const std::uint64_t refused = raft_.refused_matches();
+  if (refused == reported_refusals_ || now < next_report_) {
+    return;
+  }
+  spdlog::error("node {}: followers rejected entries they had acknowledged {} times",
+                config_.id.value(), refused);
+  reported_refusals_ = refused;
+  next_report_ = now + kReportEvery;
 }
 
 void Node::publish() {

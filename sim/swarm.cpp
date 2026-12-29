@@ -52,6 +52,11 @@ SimConfig swarm(std::uint64_t seed) {
   config.raft.max_inflight = static_cast<std::uint32_t>(1 + rng.below(8));
   config.raft.pre_vote = rng.chance(1, 2);
   config.raft.check_quorum = rng.chance(1, 2);
+  if (config.faults.wipe_one_in != 0) {
+    config.network.late = rate(rng, rng.chance(1, 2), 100);
+    config.network.late_by =
+        config.faults.max_down + Time(rng.below(4000)) + config.network.max_latency;
+  }
   return config;
 }
 
@@ -62,7 +67,8 @@ std::string describe(const SimConfig& config) {
          " latency=" + std::to_string(n.min_latency.value()) + ".." +
          std::to_string(n.max_latency.value()) + " drop=" + std::to_string(n.drop) +
          " delay=" + std::to_string(n.delay) + " dup=" + std::to_string(n.duplicate) +
-         " reorder=" + std::to_string(n.reorder) + " partitions=" + (n.partitions ? "on" : "off") +
+         " reorder=" + std::to_string(n.reorder) + " late=" + std::to_string(n.late) + "x" +
+         std::to_string(n.late_by.value()) + " partitions=" + (n.partitions ? "on" : "off") +
          " crash=1/" + std::to_string(f.crash_one_in) + " sync_crash=1/" +
          std::to_string(f.sync_crash_one_in) + " torn=" + (f.torn_writes ? "on" : "off") +
          " wipe=1/" + std::to_string(f.wipe_one_in) +
