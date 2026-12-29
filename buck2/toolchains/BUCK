@@ -24,7 +24,9 @@ _MODE_COMPILE = select({
     "root//buck2:mode-asan": ["-O1", "-g1", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all"] + _ASAN,
     "root//buck2:mode-fuzz": ["-O2", "-g", "-DNDEBUG", "-fsanitize=fuzzer-no-link", "-fno-sanitize-recover=all"] + _ASAN,
     "DEFAULT": _RELEASE,
-    "root//buck2:mode-lto": _RELEASE + ["-flto=thin"],
+    # Releases split the symbols off. -g changes the code a little, so every lto build has it, and a
+    # fixed directory keeps the checkout's own path out of them.
+    "root//buck2:mode-lto": _RELEASE + ["-flto=thin", "-g", "-ffile-compilation-dir=."],
     "root//buck2:mode-tsan": ["-O1", "-g1"] + _TSAN,
 })
 
@@ -32,7 +34,7 @@ _MODE_LINK = select({
     "root//buck2:mode-asan": _ASAN,
     "root//buck2:mode-fuzz": _ASAN,
     "DEFAULT": [],
-    "root//buck2:mode-lto": ["-O3", "-flto=thin"],
+    "root//buck2:mode-lto": ["-O3", "-flto=thin"] + (["-Wl,--build-id=sha1"] if _LINUX else []),
     "root//buck2:mode-tsan": _TSAN,
 })
 
