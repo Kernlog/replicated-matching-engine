@@ -113,7 +113,7 @@ class Wire {
 
   [[nodiscard]] std::uint16_t port() const { return socket_.local_endpoint().port(); }
 
-  // As over a slow link, of 1.6 MB a second at most.
+  // As over a slow link, of 0.8 MB a second at most.
   Ack next_ack_in_pieces() {
     for (;;) {
       if (const std::optional<io::Frame> frame = decoder_.next()) {
@@ -121,7 +121,7 @@ class Wire {
       }
       const std::span<std::byte> space = decoder_.writable();
       decoder_.commit(
-          socket_.read_some(asio::buffer(space.data(), std::min<std::size_t>(space.size(), 8192))));
+          socket_.read_some(asio::buffer(space.data(), std::min<std::size_t>(space.size(), 4096))));
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
   }
