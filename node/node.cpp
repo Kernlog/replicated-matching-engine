@@ -160,7 +160,8 @@ void Node::run(const std::stop_token& stop) {
     }
     busy = readies_.release(raft_, disk, wire, machine) || busy;
     readies_.compact(raft_, disk, consensus::Index(replica_.applied_index()),
-                     config_.snapshot_every, [this] { return replica_.snapshot(); });
+                     {.entries = config_.snapshot_every, .bytes = config_.snapshot_every_bytes},
+                     [this] { return replica_.snapshot(); });
     finish_recovery();
     if (sent_) {
       transport_.flush();

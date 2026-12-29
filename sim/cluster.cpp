@@ -325,8 +325,14 @@ void Cluster::process(std::size_t i) {
     }
     checker_.on_unmarked(raft.id(), storage.disk());
   }
-  if (queues_[i].compact(raft, storage, machines_[i].applied(), config_.workload.snapshot_every,
-                         [&] { return machines_[i].snapshot(); })) {
+  if (queues_[i].compact(raft, storage, machines_[i].applied(),
+                         {.entries = config_.workload.snapshot_every,
+                          .bytes = config_.workload.snapshot_every_bytes},
+                         [&] {
+                           checker_.on_cut(raft, machines_[i].applied(),
+                                           queues_[i].applied_bytes());
+                           return machines_[i].snapshot();
+                         })) {
     ++stats_.snapshots;
     sync(i);
   }

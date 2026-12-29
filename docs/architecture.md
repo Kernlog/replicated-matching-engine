@@ -99,11 +99,14 @@ the simulator over a fake disk whose syncs take time, cover several writes and c
   than the newest term in the WAL or snapshot: that file was lost or put back, and the node may have
   voted since. A vote in a term the log never reached leaves no such trace.
 - Hard state and snapshot files are replaced with write, fsync, rename, fsync directory.
-- Every `--snapshot-every` applied entries (default 100,000) the core snapshots the replica and
-  compacts the log behind it. The cut is the replica's applied index, which trails Raft's while
+- Every `--snapshot-every` applied entries (default 100,000), or sooner once they hold
+  `--snapshot-every-bytes` (default 64 MB), the core snapshots the replica and compacts the log
+  behind it. The cut is the replica's applied index, which trails Raft's while
   applies are held for storage, so compaction keeps up under continuous load and drops only entries
   that are already durable. A leader that has yet to send some follower those entries waits for up
-  to one more interval, so while a node is down the log holds at most twice as much. Closed WAL
+  to one more interval, so while a node is down the log holds at most twice as much. That is 128 MB
+  by default, plus what is not applied yet, in memory and to replay after a restart; the WAL takes
+  up to two 64 MB segments more on disk. `--snapshot-every 0` turns both limits off. Closed WAL
   segments whose entries all sit below the latest snapshot mark are deleted after the next sync, and
   synced segments are dropped from the page cache.
 - The replica counts sequenced records and its snapshot carries the count, so market data seqs

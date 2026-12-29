@@ -148,7 +148,9 @@ void Raft::flush_proposals() {
   if (pending_.empty()) {
     return;
   }
-  log_.append(term_, EntryType::kCommand, std::exchange(pending_, {}));
+  // Copied, so the log keeps no spare capacity and pending_ keeps its own.
+  log_.append(term_, EntryType::kCommand, pending_);
+  pending_.clear();
   broadcast_append();
 }
 
