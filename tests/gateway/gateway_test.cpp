@@ -866,7 +866,7 @@ class NoFilesLeft {
 };
 
 TEST(GatewayLimits, WaitsForAFreeFileWithoutSpinning) {
-  Limited limited(GatewayLimits{});
+  const Limited limited(GatewayLimits{});
   Wire honest(limited.gateway.port());
   const std::uint64_t session = honest.open_session(1);
   Wire late;
