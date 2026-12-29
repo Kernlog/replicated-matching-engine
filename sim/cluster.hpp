@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "consensus/node.hpp"
 #include "consensus/raft.hpp"
 #include "consensus/types.hpp"
 #include "core/hash.hpp"
@@ -16,6 +17,7 @@
 #include "sim/engine_machine.hpp"
 #include "sim/event_queue.hpp"
 #include "sim/network.hpp"
+#include "sim/storage.hpp"
 
 namespace rme::sim {
 
@@ -29,6 +31,18 @@ struct FaultConfig {
   bool torn_writes = true;
   Time min_down = Time(100);
   Time max_down = Time(2000);
+};
+
+// How long a sync takes. Writes that arrive meanwhile share the next one.
+struct StorageConfig {
+  // Up to this long, picked per sync; 0 makes every write durable before the next step.
+  Time max_sync = Time(0);
+  // Per mille of syncs that take up to max_stall instead.
+  std::uint32_t stall = 0;
+  Time max_stall = Time(1000);
+  // One in this many messages waits for the next event, so that one Ready covers both, as when the
+  // core finds several in its inbox.
+  std::uint32_t batch_one_in = 0;
 };
 
 // Per leader tick, each idle client issues its next command with propose_per_mille odds.
@@ -60,6 +74,7 @@ struct SimConfig {
   Time heal_window = Time(20'000);
   NetworkConfig network;
   FaultConfig faults;
+  StorageConfig storage;
   WorkloadConfig workload;
   RaftKnobs raft;
 };
@@ -73,6 +88,8 @@ struct SimStats {
   std::uint64_t sync_crashes = 0;
   std::uint64_t wipes = 0;
   std::uint64_t snapshots = 0;
+  std::uint64_t syncs = 0;
+  std::uint64_t writes = 0;
   ClientStats clients;
   Time recovered_after = Time(0);
   NetworkStats network;
@@ -100,6 +117,7 @@ class Cluster {
   struct Wire {
     Network* network = nullptr;
     const Disk* disk = nullptr;
+    Checker* checker = nullptr;
     void send(consensus::Message&& message) const;
   };
 
@@ -116,15 +134,19 @@ class Cluster {
 
   void on_tick(const Tick& tick);
   void on_delivery(const consensus::Message& message);
+  void on_synced(const Synced& synced);
   void propose(std::size_t i);
-  void maybe_compact(std::size_t i);
   void wipe(std::size_t i);
   [[nodiscard]] bool can_wipe() const;
   void process(std::size_t i);
+  // Starts the next sync if storage is idle. False if the node crashed in it.
+  bool sync(std::size_t i);
+  bool finish_sync(std::size_t i);
+  [[nodiscard]] Time sync_time();
   void observe(std::size_t i);
   void check_logs();
-  [[nodiscard]] bool voter_holds(std::size_t i, consensus::Index index, consensus::Term term) const;
   void heal();
+  [[nodiscard]] bool caught_up() const;
   [[nodiscard]] bool recovered() const;
   [[nodiscard]] bool overdue_recovery(const consensus::Raft& node) const;
   void check_liveness();
@@ -142,7 +164,10 @@ class Cluster {
   std::vector<codec::ClientRecordBytes> proposals_;
   std::vector<consensus::RaftConfig> configs_;
   std::vector<consensus::Raft> nodes_;
-  std::vector<Disk> disks_;
+  std::vector<Storage> storages_;
+  std::vector<consensus::ReadyQueue> queues_;
+  // Counts the runs of each node, so a sync does not finish for the next one.
+  std::vector<std::uint64_t> runs_;
   std::vector<EngineMachine> machines_;
   std::vector<bool> up_;
   std::vector<Time> down_until_;

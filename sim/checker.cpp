@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <string>
 #include <utility>
+#include <variant>
 
 #include "codec/crc32c.hpp"
 #include "core/assert.hpp"
@@ -105,6 +106,39 @@ void Checker::on_quorum(consensus::Index commit, std::size_t holders) {
     fail("commit quorum: index " + std::to_string(commit.value()) + " committed with " +
          std::to_string(holders) + " of " + std::to_string(commit_floor_.size()) +
          " voters holding it");
+  }
+}
+
+void Checker::on_send(const consensus::Message& message, const Disk& disk) {
+  const auto* request = std::get_if<consensus::VoteRequest>(&message.body);
+  const auto* vote = std::get_if<consensus::VoteResponse>(&message.body);
+  const auto* ack = std::get_if<consensus::AppendResponse>(&message.body);
+  const consensus::HardState& state = disk.state();
+  // A pre-vote names a term nobody has entered, and a later durable term implies this one was.
+  if ((request != nullptr && request->pre_vote) || (vote != nullptr && vote->pre_vote) ||
+      state.term > message.term) {
+    return;
+  }
+  const char* missing = nullptr;
+  if (state.term < message.term) {
+    missing = "its term";
+  } else if ((request != nullptr && state.vote != message.from) ||
+             (vote != nullptr && vote->granted && state.vote != message.to)) {
+    missing = "its vote";
+  } else if (ack != nullptr && ack->success && disk.last_index() < ack->match) {
+    missing = "the entries it acknowledges";
+  }
+  if (missing != nullptr) {
+    fail("durability order: " + node_name(message.from) + " sent a message of term " +
+         std::to_string(message.term.value()) + " before its disk held " + missing);
+  }
+}
+
+void Checker::on_visible(consensus::NodeId node, consensus::Index index, consensus::Term term,
+                         const Disk& disk) {
+  if (!disk.holds(index, term)) {
+    fail("durability order: " + node_name(node) + " applied an entry its disk does not hold" +
+         at(index));
   }
 }
 

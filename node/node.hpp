@@ -4,7 +4,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -13,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "consensus/node.hpp"
 #include "consensus/raft.hpp"
 #include "consensus/types.hpp"
 #include "core/spsc.hpp"
@@ -98,20 +98,25 @@ class Node {
   [[nodiscard]] std::uint16_t port() const { return transport_.port(); }
 
  private:
-  struct Held {
-    std::uint64_t seq = 0;
-    std::optional<std::pair<consensus::Index, consensus::Term>> last;
-    std::vector<consensus::Message> replies;
-    std::optional<consensus::Snapshot> snapshot;
-    std::vector<consensus::Entry> committed;
+  // What readies_ writes to, sends through and applies to.
+  struct Disk {
+    Node* node;
+    void submit(consensus::Write write) const;
+    [[nodiscard]] std::uint64_t synced() const;
+  };
+  struct Wire {
+    Node* node;
+    void send(consensus::Message&& message) const;
+  };
+  struct Machine {
+    Node* node;
+    void apply(const consensus::Entry& entry) const;
+    void restore(const consensus::Snapshot& snapshot) const;
   };
 
   void run(const std::stop_token& stop);
   bool propose_commands();
-  void maybe_compact();
   void finish_recovery();
-  void handle_ready();
-  bool release();
   void apply(const consensus::Entry& entry);
   void report_refused_matches(std::chrono::steady_clock::time_point now);
   void publish();
@@ -130,13 +135,11 @@ class Node {
   SpscQueue<SnapshotHandler> snapshots_{64};
   io::Transport transport_;
   std::optional<io::StorageThread> storage_thread_;
-  std::deque<Held> held_;
+  consensus::ReadyQueue readies_;
   std::optional<std::vector<std::byte>> deferred_;
-  std::uint64_t seq_ = 0;
   // The LOST_STATE marker is on disk: from a start without durable state until every write that
-  // recovery depended on, the last of them recovery_seq_, is durable.
+  // recovery depended on is durable.
   bool recovering_ = false;
-  std::optional<std::uint64_t> recovery_seq_;
   bool sent_ = false;
   std::uint64_t reported_refusals_ = 0;
   std::chrono::steady_clock::time_point next_report_;

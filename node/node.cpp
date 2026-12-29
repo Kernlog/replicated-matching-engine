@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <random>
 #include <stdexcept>
-#include <variant>
+#include <utility>
 
 #include "core/assert.hpp"
 #include "io/affinity.hpp"
@@ -34,8 +34,8 @@ const io::PeerAddress& self(const NodeConfig& config) {
   return *found;
 }
 
-engine::Replica restore(const std::optional<consensus::Snapshot>& snapshot,
-                        const engine::ReplicaConfig& config) {
+engine::Replica restore_replica(const std::optional<consensus::Snapshot>& snapshot,
+                                const engine::ReplicaConfig& config) {
   if (!snapshot) {
     return engine::Replica(config);
   }
@@ -71,7 +71,7 @@ Node::Node(NodeConfig config, OutcomeHandler on_outcome)
       on_outcome_(std::move(on_outcome)),
       storage_(config_.data_dir),
       recovered_(storage_.take_recovered()),
-      replica_(restore(recovered_.snapshot, config_.replica)),
+      replica_(restore_replica(recovered_.snapshot, config_.replica)),
       raft_(raft_config(config_), recovered_.state, std::move(recovered_.log), recovered_.snapshot),
       transport_(config_.id, config_.listen_host, self(config_).port,
                  [this](consensus::Message&& message) { inbox_.push(std::move(message)); }) {
@@ -134,6 +134,9 @@ void Node::run(const std::stop_token& stop) {
   using Clock = std::chrono::steady_clock;
   auto next_tick = Clock::now() + config_.tick;
   std::size_t idle = 0;
+  Disk disk{this};
+  Wire wire{this};
+  Machine machine{this};
   while (!stop.stop_requested()) {
     bool busy = false;
     while (std::optional<consensus::Message> message = inbox_.try_pop()) {
@@ -152,11 +155,12 @@ void Node::run(const std::stop_token& stop) {
       busy = true;
     }
     if (raft_.has_ready()) {
-      handle_ready();
+      readies_.take(raft_, disk, wire);
       busy = true;
     }
-    busy = release() || busy;
-    maybe_compact();
+    busy = readies_.release(raft_, disk, wire, machine) || busy;
+    readies_.compact(raft_, disk, consensus::Index(replica_.applied_index()),
+                     config_.snapshot_every, [this] { return replica_.snapshot(); });
     finish_recovery();
     if (sent_) {
       transport_.flush();
@@ -196,75 +200,14 @@ bool Node::propose_commands() {
   }
 }
 
-// The leader's AppendEntries depend on nothing local, so they leave before the write is durable
-// (Raft thesis 10.2.1). Every other message, and every apply, waits for this Ready's storage work
-// and all earlier work.
-void Node::handle_ready() {
-  consensus::Ready ready = raft_.ready();
-  Held held;
-  for (consensus::Message& message : ready.messages) {
-    if (std::holds_alternative<consensus::AppendRequest>(message.body)) {
-      transport_.send(std::move(message));
-      sent_ = true;
-    } else {
-      held.replies.push_back(std::move(message));
-    }
-  }
-  if (ready.hard_state || ready.snapshot || !ready.entries.empty()) {
-    io::StorageWork work;
-    work.seq = ++seq_;
-    work.state = ready.hard_state;
-    work.snapshot = ready.snapshot;
-    if (!ready.entries.empty()) {
-      held.last = {ready.entries.back().index, ready.entries.back().term};
-    }
-    work.entries = std::move(ready.entries);
-    storage_thread().submit(std::move(work));
-  }
-  held.seq = seq_;
-  held.snapshot = std::move(ready.snapshot);
-  held.committed = std::move(ready.committed);
-  held_.push_back(std::move(held));
-}
-
 io::StorageThread& Node::storage_thread() noexcept {
   RME_ASSERT(storage_thread_.has_value());
   return *storage_thread_;  // NOLINT(bugprone-unchecked-optional-access)
 }
 
-// Raft counts an entry as applied once it is handed out, but the replica applies it only when
-// storage has synced everything before it. Under load something is always held, so the log is cut
-// where the replica is: the image matches that index, and every entry dropped is already durable.
-// The snapshot goes through the storage thread like any other write; until it is durable a restart
-// replays the log the snapshot replaces.
-void Node::maybe_compact() {
-  const consensus::Index applied(replica_.applied_index());
-  const consensus::Index compacted = raft_.log().snapshot_index();
-  // The replica is behind the log's snapshot point while an installed snapshot is held.
-  if (config_.snapshot_every == 0 || applied <= compacted ||
-      (applied - compacted).value() < config_.snapshot_every) {
-    return;
-  }
-  // Cutting entries a live follower is about to be sent would cost it a snapshot; one that is down
-  // or slow holds the cut back for one more interval at most.
-  if (!raft_.sent_to_all(applied) && (applied - compacted).value() < 2 * config_.snapshot_every) {
-    return;
-  }
-  io::StorageWork work;
-  work.seq = ++seq_;
-  work.snapshot = raft_.compact(applied, replica_.snapshot());
-  storage_thread().submit(std::move(work));
-}
-
-// Raft leaves recovery as soon as it has stepped the entries and the vote that complete it, which
-// may still be queued for the disk. A crash before they are durable must find the marker.
+// The LOST_STATE marker goes only once the state that ended recovery is durable.
 void Node::finish_recovery() {
-  if (!recovering_ || raft_.recovering()) {
-    return;
-  }
-  const std::uint64_t needed = recovery_seq_.value_or(seq_);
-  recovery_seq_ = needed;
-  if (storage_thread().synced() < needed) {
+  if (!recovering_ || !readies_.recovery_durable(raft_, Disk{this})) {
     return;
   }
   std::filesystem::remove(lost_marker(config_));
@@ -273,30 +216,28 @@ void Node::finish_recovery() {
   spdlog::info("node {} recovered and votes again", config_.id.value());
 }
 
-bool Node::release() {
-  const std::uint64_t synced = storage_thread().synced();
-  bool released = false;
-  while (!held_.empty() && held_.front().seq <= synced) {
-    Held& held = held_.front();
-    // Log Matching: the same index and term mean the same prefix, so a batch whose entries were
-    // since replaced reports nothing.
-    if (held.last && raft_.log().matches(held.last->first, held.last->second)) {
-      raft_.persisted(held.last->first);
-    }
-    for (consensus::Message& message : held.replies) {
-      transport_.send(std::move(message));
-      sent_ = true;
-    }
-    if (held.snapshot) {
-      replica_ = restore(held.snapshot, config_.replica);
-    }
-    for (const consensus::Entry& entry : held.committed) {
-      apply(entry);
-    }
-    held_.pop_front();
-    released = true;
-  }
-  return released;
+void Node::Disk::submit(consensus::Write write) const {
+  node->storage_thread().submit(io::StorageWork{.seq = write.seq,
+                                                .state = write.state,
+                                                .snapshot = std::move(write.snapshot),
+                                                .entries = std::move(write.entries)});
+}
+
+std::uint64_t Node::Disk::synced() const {
+  return node->storage_thread().synced();
+}
+
+void Node::Wire::send(consensus::Message&& message) const {
+  node->transport_.send(std::move(message));
+  node->sent_ = true;
+}
+
+void Node::Machine::apply(const consensus::Entry& entry) const {
+  node->apply(entry);
+}
+
+void Node::Machine::restore(const consensus::Snapshot& snapshot) const {
+  node->replica_ = restore_replica(snapshot, node->config_.replica);
 }
 
 void Node::apply(const consensus::Entry& entry) {

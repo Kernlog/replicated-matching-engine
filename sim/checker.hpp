@@ -11,6 +11,7 @@
 #include "consensus/raft_log.hpp"
 #include "consensus/types.hpp"
 #include "engine/replica.hpp"
+#include "sim/disk.hpp"
 
 namespace rme::sim {
 
@@ -31,6 +32,10 @@ class Checker {
   void on_recovered(consensus::NodeId node, consensus::Index commit);
   // A commit needs a majority of voters holding the entry, however the acks for it were counted.
   void on_quorum(consensus::Index commit, std::size_t holders);
+  // Whatever a message or an apply tells the outside world must be on the node's disk by then.
+  void on_send(const consensus::Message& message, const Disk& disk);
+  void on_visible(consensus::NodeId node, consensus::Index index, consensus::Term term,
+                  const Disk& disk);
   void on_applied(consensus::NodeId node, const consensus::Entry& entry, std::uint64_t state_hash);
   void check_log_matching(const std::vector<const consensus::RaftLog*>& logs);
   // Exactly-once (I7): a (session, seq) takes effect at one log index only, on every replica.

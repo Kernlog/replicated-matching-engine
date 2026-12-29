@@ -63,6 +63,16 @@ SimConfig swarm(std::uint64_t seed) {
     config.network.snapshot_transfer = Time(1 + transfer.below(5000));
     config.network.snapshots_block = transfer.chance(1, 2);
   }
+  // Likewise. Slow enough to overlap many steps, but no slower than elections can bear; a stall
+  // outlasts one or several.
+  Rng storage(seed ^ 0xA5A5A5A5A5A5A5A5ULL);
+  if (storage.chance(3, 4)) {
+    const std::uint64_t election = config.raft.election_ticks * config.tick_interval.value();
+    config.storage.max_sync = Time(1 + storage.below(election / 4));
+    config.storage.stall = rate(storage, storage.chance(1, 2), 20);
+    config.storage.max_stall = Time(election * (1 + storage.below(8)));
+    config.storage.batch_one_in = static_cast<std::uint32_t>(2 + storage.below(8));
+  }
   return config;
 }
 
@@ -80,6 +90,10 @@ std::string describe(const SimConfig& config) {
          " crash=1/" + std::to_string(f.crash_one_in) + " sync_crash=1/" +
          std::to_string(f.sync_crash_one_in) + " torn=" + (f.torn_writes ? "on" : "off") +
          " wipe=1/" + std::to_string(f.wipe_one_in) +
+         " sync=" + std::to_string(config.storage.max_sync.value()) +
+         " stall=" + std::to_string(config.storage.stall) + "x" +
+         std::to_string(config.storage.max_stall.value()) + " batch=1/" +
+         std::to_string(config.storage.batch_one_in) +
          " clients=" + std::to_string(config.workload.clients.count) +
          " snapshot_every=" + std::to_string(config.workload.snapshot_every) +
          " propose=" + std::to_string(config.workload.propose_per_mille) + "/1000" +

@@ -8,9 +8,9 @@
 #include <variant>
 #include <vector>
 
-#include "consensus/node.hpp"
 #include "consensus/raft.hpp"
 #include "tests/consensus/cluster.hpp"
+#include "tests/consensus/process_ready.hpp"
 
 namespace rme::consensus {
 namespace {

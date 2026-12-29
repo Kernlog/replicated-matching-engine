@@ -16,7 +16,7 @@ enum class Crash : std::uint8_t { kClean, kTornTail };
 
 // Writes land in a volatile image; sync makes the whole image durable. A clean crash keeps only
 // what was synced. A torn crash also keeps a seeded strict prefix of the unsynced writes, taken in
-// the order process_ready issues them: the saved state, then the appended entries.
+// the order storage issues them: the saved state, the snapshot, then the appended entries.
 class Disk {
  public:
   explicit Disk(std::uint64_t seed) : rng_(seed) {}
@@ -42,6 +42,9 @@ class Disk {
   [[nodiscard]] const std::optional<consensus::Snapshot>& snapshot() const noexcept {
     return durable_.snapshot;
   }
+  [[nodiscard]] bool holds(consensus::Index index, consensus::Term term) const;
+  // The last index the disk holds, under the snapshot or in the log.
+  [[nodiscard]] consensus::Index last_index() const;
   // The durable entries after the snapshot point, as a restart reads them.
   [[nodiscard]] std::vector<consensus::Entry> log() const;
   [[nodiscard]] bool dirty() const noexcept {
