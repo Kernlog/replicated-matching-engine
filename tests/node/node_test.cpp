@@ -232,7 +232,8 @@ TEST(Node, DownFollowerHoldsTheCutBackOneIntervalAtMost) {
       LocalCluster::eventually([&] { return cluster.node(leader).status().applied >= 90; }));
   EXPECT_EQ(cluster.node(leader).status().snapshot_index, 0U);
   submit_commands(cluster, leader, session, 91, 900, stream);
-  ASSERT_TRUE(LocalCluster::eventually([&] { return cluster.node(leader).status().applied >= 990; }));
+  ASSERT_TRUE(
+      LocalCluster::eventually([&] { return cluster.node(leader).status().applied >= 990; }));
   const NodeStatus status = cluster.node(leader).status();
   EXPECT_LT(status.applied, status.snapshot_index + 2 * kEvery);
 }
