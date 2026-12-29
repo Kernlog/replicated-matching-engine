@@ -1,3 +1,6 @@
+load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxToolchainInfo")
+load("@prelude//cxx:preprocessor.bzl", "cxx_inherited_preprocessor_infos", "cxx_merge_cpreprocessors")
+
 _WARNINGS = [
     "-Wall",
     "-Wextra",
@@ -41,6 +44,32 @@ def rme_cxx_library(name, **kwargs):
 
 def rme_cxx_binary(name, **kwargs):
     native.cxx_binary(name = name, **(_COMMON | kwargs))
+
+def _pch_impl(ctx: AnalysisContext) -> list[Provider]:
+    compiler = ctx.attrs._cxx_toolchain[CxxToolchainInfo].cxx_compiler_info
+    headers = cxx_merge_cpreprocessors(ctx.actions, [], cxx_inherited_preprocessor_infos(ctx.attrs.deps))
+    pch = ctx.actions.declare_output(ctx.label.name + ".pch")
+    ctx.actions.run(
+        # A precompiled header records absolute paths, which would tie its users' cached objects to
+        # one directory. Clang trusts PWD if it names the current directory, and this name fits all.
+        ["env", "PWD=/proc/self/cwd", compiler.compiler, compiler.compiler_flags, _WARNINGS]
+        + [headers.set.project_as_args("args"), "-fpch-instantiate-templates", "-Xclang", "-fno-pch-timestamp"]
+        + ["-x", "c++-header", "-c", ctx.attrs.src, "-o", pch.as_output()],
+        category = "cxx_compile",
+        identifier = ctx.attrs.src.short_path,
+        allow_cache_upload = True,
+    )
+    return [DefaultInfo(pch)]
+
+# The prelude's cxx_precompiled_header works for libraries only: binaries ignore it without a word.
+rme_pch = rule(
+    impl = _pch_impl,
+    attrs = {
+        "deps": attrs.list(attrs.dep()),
+        "src": attrs.source(),
+        "_cxx_toolchain": attrs.toolchain_dep(default = "toolchains//:cxx", providers = [CxxToolchainInfo]),
+    },
+)
 
 def _gtest_impl(ctx: AnalysisContext) -> list[Provider]:
     binary = ctx.attrs.binary[RunInfo]
@@ -90,6 +119,7 @@ def rme_cxx_tests(srcs, deps, deterministic, **kwargs):
             name = name + "_bin",
             srcs = [src],
             deps = deps + ["//third_party:gtest_main"],
+            compiler_flags = _WARNINGS + ["-Xclang", "-include-pch", "-Xclang", "$(location //tests:test_pch)"],
             **kwargs
         )
         _gtest(
