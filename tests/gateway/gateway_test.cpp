@@ -956,10 +956,10 @@ TEST(GatewayLimits, AClientThatReadsGetsALargeResultWhileOthersHoldTheLimit) {
   EXPECT_TRUE(LocalCluster::eventually([&] { return limited.gateway.unsent_bytes() == 0; }));
 }
 
-// It is owed as much as any of them, and for longer than most, but it is the only one that takes
-// any.
+// It is owed as much as any of them, and for longer, but it is the only one that takes any.
 TEST(GatewayLimits, AClientOnASlowLinkOutlastsThoseThatTakeNothing) {
   constexpr std::uint64_t kOrders = 40'000;
+  constexpr int kAsked = 4;
   constexpr std::size_t kUnsent = std::size_t{8} << 20U;
   const Limited limited(GatewayLimits{.unsent_bytes = kUnsent});
   Wire maker(limited.gateway.port());
@@ -968,6 +968,10 @@ TEST(GatewayLimits, AClientOnASlowLinkOutlastsThoseThatTakeNothing) {
   const codec::ClientRecordBytes large = large_result(maker, session, seq, kOrders);
   const codec::ClientRecordBytes others_ask = large_result(maker, session, seq, kOrders);
   const std::unique_ptr<Wire> slow = Wire::slow(limited.gateway.port(), 65'536);
+  // More than the kernel takes, so that the gateway holds some of it all along.
+  slow->submit_all(std::vector<codec::ClientRecordBytes>(kAsked, large));
+  ASSERT_TRUE(LocalCluster::eventually(
+      [&] { return limited.gateway.unsent_bytes() > Gateway::kPauseUnsentBytes; }));
   std::atomic<int> added{0};
   const std::jthread others([&](const std::stop_token& stop) {
     Hoarders hoarders(limited, others_ask);
@@ -976,12 +980,11 @@ TEST(GatewayLimits, AClientOnASlowLinkOutlastsThoseThatTakeNothing) {
       ++added;
     }
   });
-  ASSERT_TRUE(LocalCluster::eventually([&] { return added.load() > 8; }));
-  slow->submit(large);
-  // Twice as many of them as fit come after it asked.
-  const int before = added.load();
-  const auto outnumbered = [&] { return added.load() > before + 10; };
-  EXPECT_GT(slow->next_ack_slowly(outnumbered).events.size(), kOrders);
+  // Three times as many of them as fit.
+  const auto outnumbered = [&] { return added.load() > 15; };
+  for (int i = 0; i < kAsked; ++i) {
+    ASSERT_GT(slow->next_ack_slowly(outnumbered).events.size(), kOrders);
+  }
   EXPECT_TRUE(outnumbered());
 }
 
@@ -1003,7 +1006,14 @@ TEST(GatewayLimits, KeepsAClientOwedLittlePastTheLimit) {
   const std::uint64_t other = idle->open_session(2);
   std::uint64_t seq = 0;
   std::uint64_t asked = 0;
-  while (limited.gateway.unsent_bytes() == 0) {
+  // The kernel's buffer grows a few times before it is full.
+  for (int held = 0; held < 5;) {
+    if (limited.gateway.unsent_bytes() > 0) {
+      ++held;
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      continue;
+    }
+    held = 0;
     ASSERT_LT(asked, 1'000'000U);
     std::vector<codec::ClientRecordBytes> more;
     more.reserve(1000);
@@ -1017,6 +1027,7 @@ TEST(GatewayLimits, KeepsAClientOwedLittlePastTheLimit) {
   for (int i = 0; i < 100; ++i) {
     ASSERT_TRUE(answers(honest, session, ++seq));
   }
+  EXPECT_GT(limited.gateway.unsent_bytes(), 0U);
   for (std::uint64_t i = 1; i <= asked; ++i) {
     ASSERT_EQ(idle->next_ack().seq, i);
   }

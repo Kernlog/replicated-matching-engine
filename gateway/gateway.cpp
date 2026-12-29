@@ -147,18 +147,21 @@ struct Gateway::Connection {
     in_flight.erase(in_flight.begin(), found + 1);
     return true;
   }
-  void begin_sending() {
-    sent_since = Clock::now();
-    passed_on = 0;
-  }
-  // Bytes a second that the client itself has taken: the kernel buffers megabytes for one that
-  // takes nothing. Something is added, since nobody can have taken any of what was only just sent.
-  [[nodiscard]] double speed(Clock::time_point now) {
+  // Bytes that have reached the client, ever: the kernel buffers megabytes for one that takes none.
+  [[nodiscard]] std::uint64_t taken() {
     int in_kernel = 0;
     ::ioctl(socket.native_handle(), SIOCOUTQ, &in_kernel);  // NOLINT(*-vararg)
-    const std::size_t taken = passed_on - std::min(passed_on, static_cast<std::size_t>(in_kernel));
+    return passed_on - std::min(passed_on, static_cast<std::uint64_t>(in_kernel));
+  }
+  void begin_sending() {
+    sent_since = Clock::now();
+    taken_before = taken();
+  }
+  // Bytes a second since then. Something is added, since nobody can have taken any of what was only
+  // just sent.
+  [[nodiscard]] double speed(Clock::time_point now) {
     const std::chrono::duration<double> time = now - sent_since;
-    return static_cast<double>(taken + kSendChunk) / (time.count() + 1e-6);
+    return static_cast<double>(taken() - taken_before + kSendChunk) / (time.count() + 1e-6);
   }
   void close() {
     closed = true;
@@ -176,9 +179,11 @@ struct Gateway::Connection {
   std::shared_ptr<const SnapshotFrame> snapshot;
   std::vector<std::byte> queued;
   std::vector<std::byte> writing;
-  // Since when it is sent what it is owed now, and how much of that the kernel has taken.
+  // Bytes the kernel has accepted for it, ever.
+  std::uint64_t passed_on = 0;
+  // Since when it is sent what it is owed now, and what it had taken before.
   Clock::time_point sent_since;
-  std::size_t passed_on = 0;
+  std::uint64_t taken_before = 0;
   // Keys this connection was routed under; a newer connection may since have taken one over.
   std::set<std::uint64_t> registering;
   std::set<std::uint64_t> sessions;
@@ -531,12 +536,13 @@ asio::awaitable<void> Gateway::write_loop(std::shared_ptr<Connection> connection
     const auto snapshot = acks ? nullptr : connection->snapshot->bytes;
     const asio::const_buffer bytes = asio::buffer(acks ? connection->writing : *snapshot);
     connection->begin_sending();
-    const auto count = [&passed_on = connection->passed_on](const asio::error_code& failed,
-                                                            std::size_t so_far) {
-      passed_on = so_far;
+    const std::uint64_t before = connection->passed_on;
+    const auto count = [&connection, before](const asio::error_code& failed, std::size_t so_far) {
+      connection->passed_on = before + so_far;
       return failed ? 0 : kSendChunk;
     };
     auto [error, written] = co_await asio::async_write(connection->socket, bytes, count, kNoThrow);
+    connection->passed_on = before + written;
     if (!acks) {
       connection->snapshot.reset();
       connection->snapshot_requested = false;
