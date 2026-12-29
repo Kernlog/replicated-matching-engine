@@ -19,6 +19,8 @@ namespace {
 constexpr std::size_t kSpinsBeforeSleep = 20'000;
 constexpr auto kIdleSleep = std::chrono::microseconds(50);
 constexpr auto kReportEvery = std::chrono::seconds(5);
+// How long the core goes without building a snapshot for a client, in times what the last one took.
+constexpr int kSnapshotRest = 9;
 
 // Dropped by an operator (or --lost-state) after the node's disk was lost, and removed only once
 // recovery is durable, so a crash partway through recovery cannot skip it.
@@ -144,11 +146,11 @@ void Node::run(const std::stop_token& stop) {
       busy = true;
     }
     busy = propose_commands() || busy;
-    while (std::optional<SnapshotHandler> done = snapshots_.try_pop()) {
-      (*done)(replica_.applied_index(), replica_.sequenced() + 1, replica_.snapshot());
-      busy = true;
+    const auto now = Clock::now();
+    if (now >= next_snapshot_) {
+      busy = serve_snapshot(now) || busy;
     }
-    if (const auto now = Clock::now(); now >= next_tick) {
+    if (now >= next_tick) {
       raft_.tick();
       next_tick = std::max(next_tick + config_.tick, now);
       report_refused_matches(now);
@@ -199,6 +201,17 @@ bool Node::propose_commands() {
     }
     deferred_.reset();
   }
+}
+
+bool Node::serve_snapshot(std::chrono::steady_clock::time_point begun) {
+  const std::optional<SnapshotHandler> done = snapshots_.try_pop();
+  if (!done) {
+    return false;
+  }
+  (*done)(replica_.applied_index(), replica_.sequenced() + 1, replica_.snapshot());
+  const auto ended = std::chrono::steady_clock::now();
+  next_snapshot_ = ended + kSnapshotRest * (ended - begun);
+  return true;
 }
 
 io::StorageThread& Node::storage_thread() noexcept {

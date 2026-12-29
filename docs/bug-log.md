@@ -191,6 +191,13 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Fix: links keep order, so the leader asks instead. An empty request right behind the last entry is answered only after everything before it arrived or was lost, and entries go out again only when the follower says they are missing. Only an answer to a heartbeat sent behind a snapshot counts toward the snapshot being lost
 - Regression: `SlowLinkTest.*`
 
+## B-028: snapshot requests hold the core and fill the leader's memory
+- Found by: review of B-026, whose limits leave out snapshot requests
+- Symptom: 500 clients that each ask a leader with 1,000,000 sessions for a snapshot take it to 4.7 GB, and other clients wait 87 s. With 200,000 sessions it is 1.4 GB and 20 s, and the leader loses its place either way
+- Root cause: a client was held to one request at a time, but each request had an image built for it on the core thread, all that were waiting one after another, and each client was sent a copy of its own. Finished images waited for the gateway thread without being counted
+- Fix: one snapshot is built at a time, for all that asked before it was begun, and the core then does other work for nine times as long. Its bytes are shared by the clients and count once among the replies not taken. When a new one takes those past their limit, clients that have not taken all of an earlier one are disconnected
+- Regression: `GatewaySnapshots.*`
+
 ## B-029: a large replicated state ends every node, for good
 - Found by: an attack on B-028 with 2,200,000 sessions
 - Symptom: a node aborts in `encode_frame` as soon as its snapshot has to be sent, to a client or to a follower that was away. The next leader sends the same follower the same snapshot and aborts as well, and starting the nodes again repeats it, so the cluster does not come back

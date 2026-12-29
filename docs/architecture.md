@@ -36,7 +36,7 @@ flowchart LR
 The gateway stops reading a client that is behind on its acks and lets TCP push back, so a client has
 to read while it sends. One that is owed too much even so is disconnected, and can reconnect and resend.
 
-What clients can make a gateway hold for their commands is bounded, by default to about 1 GB:
+What clients can make a gateway hold is bounded, by default to about 1 GB:
 
 | Limit | Default | Past it |
 |---|---|---|
@@ -47,9 +47,12 @@ What clients can make a gateway hold for their commands is bounded, by default t
 | time a client takes nothing, or is gone without a word | 15 s | it is disconnected |
 
 Each client allowed adds up to 1.5 MB: 256 KB of replies, the commands it waits for, its read buffer
-and its sessions. The kernel's socket buffers and the sessions the replica keeps come on top. So do
-snapshots for the market data feed: a client gets one at a time, but nothing yet bounds how many
-clients ask at once.
+and its sessions. The kernel's socket buffers and the sessions the replica keeps come on top.
+
+A snapshot for the market data feed is built on the core thread. One is built at a time, for all that
+asked before it was begun, and the core then does other work for nine times as long. Clients share
+its bytes, which count once among the replies not taken. When a new one takes those past their limit,
+clients that have not taken all of an earlier one are disconnected.
 
 A client refused because its own dead connections still hold their places gets in once those time
 out.
