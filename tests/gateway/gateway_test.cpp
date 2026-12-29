@@ -1028,7 +1028,6 @@ TEST(GatewayLimits, KeepsAClientOwedLittlePastTheLimit) {
   }
   for (int i = 0; i < 100; ++i) {
     ASSERT_TRUE(answers(honest, session, ++seq));
-    ++applied;
   }
   EXPECT_GT(limited.gateway.unsent_bytes(), 0U);
   for (std::uint64_t i = 1; i <= asked; ++i) {
