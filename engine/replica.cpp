@@ -81,16 +81,15 @@ void Replica::expire(std::uint64_t log_index) {
 
 void Replica::forget_oldest() {
   const auto oldest = by_last_index_.begin();
-  const auto found = sessions_.find(oldest->second);
-  result_events_ -= found->second.events.size();
-  sessions_.erase(found);
+  result_events_ -= sessions_.find(oldest->second)->events.size();
+  sessions_.forget(oldest->second);
   by_last_index_.erase(oldest);
 }
 
 void Replica::drop_results() {
   while (result_events_ > config_.max_result_events) {
     dropped_ = *by_last_index_.upper_bound(dropped_);
-    std::vector<Event>& events = sessions_.find(dropped_.second)->second.events;
+    std::vector<Event>& events = sessions_.find(dropped_.second)->events;
     result_events_ -= events.size();
     events = std::vector<Event>();
   }
@@ -108,9 +107,7 @@ void Replica::touch(std::uint64_t id, Session& session, std::uint64_t log_index)
 
 std::uint64_t Replica::open_session(std::uint64_t log_index, std::uint64_t position) {
   const std::uint64_t id = (log_index << kPositionBits) | position;
-  const bool inserted =
-      sessions_.emplace(id, Session{.last_seq = 0, .last_index = log_index, .events = {}}).second;
-  RME_ASSERT(inserted);
+  sessions_.append(id, Session{.last_seq = 0, .last_index = log_index, .events = {}});
   by_last_index_.emplace(log_index, id);
   if (sessions_.size() > config_.max_sessions) {
     forget_oldest();
@@ -119,12 +116,12 @@ std::uint64_t Replica::open_session(std::uint64_t log_index, std::uint64_t posit
 }
 
 void Replica::execute(std::uint64_t log_index, const ClientCommand& command, const Sink& sink) {
-  const auto found = sessions_.find(command.client);
-  if (found == sessions_.end()) {
+  Session* const found = sessions_.find(command.client);
+  if (found == nullptr) {
     sink({command.client, command.seq, SessionResult::kUnknownSession, {}});
     return;
   }
-  Session& session = found->second;
+  Session& session = *found;
   const SessionResult result = classify(command.seq, session.last_seq);
   if (result == SessionResult::kApplied) {
     session.last_seq = command.seq;
@@ -147,7 +144,7 @@ std::uint64_t Replica::hash() const {
   Hasher hasher;
   hasher.add(book_hash(book_));
   hasher.add(sessions_.size());
-  for (const auto& [id, session] : sessions_) {
+  sessions_.for_each([&](std::uint64_t id, const Session& session) {
     hasher.add(id);
     hasher.add(session.last_seq);
     hasher.add(session.last_index);
@@ -157,7 +154,7 @@ std::uint64_t Replica::hash() const {
         hasher.add(w);
       }
     }
-  }
+  });
   return hasher.digest();
 }
 
@@ -168,13 +165,13 @@ std::vector<std::byte> Replica::snapshot() const {
   out.u64(applied_index_);
   out.u64(sequenced_);
   out.u64(sessions_.size());
-  for (const auto& [id, session] : sessions_) {
+  sessions_.for_each([&](std::uint64_t id, const Session& session) {
     out.words(std::array<std::uint64_t, 4>{id, session.last_seq, session.last_index,
                                            session.events.size()});
     for (const Event& event : session.events) {
       out.words(to_words(event));
     }
-  }
+  });
   out.bytes(book);
   return std::move(out).seal();
 }
@@ -184,7 +181,8 @@ std::optional<Replica> Replica::restore(std::span<const std::byte> bytes, Replic
   const std::uint64_t applied_index = in.u64();
   const std::uint64_t sequenced = in.u64();
   const std::uint64_t session_count = in.u64();
-  std::map<std::uint64_t, Session> sessions;
+  SessionTable sessions;
+  std::uint64_t last_id = 0;
   std::uint64_t result_events = 0;
   if (session_count > config.max_sessions) {
     return std::nullopt;
@@ -196,8 +194,7 @@ std::optional<Replica> Replica::restore(std::span<const std::byte> bytes, Replic
     Session session{.last_seq = last_seq, .last_index = last_index, .events = {}};
     const std::uint64_t event_count = in.u64();
     const std::uint64_t registered_at = id >> kPositionBits;
-    if (event_count > in.remaining() / kEventSize ||
-        (!sessions.empty() && id <= sessions.rbegin()->first) || registered_at == 0 ||
+    if (event_count > in.remaining() / kEventSize || id <= last_id || registered_at == 0 ||
         registered_at > last_index || last_index > applied_index ||
         applied_index - last_index > config.session_ttl_entries) {
       return std::nullopt;
@@ -215,7 +212,8 @@ std::optional<Replica> Replica::restore(std::span<const std::byte> bytes, Replic
       }
       session.events.push_back(*event);
     }
-    sessions.emplace_hint(sessions.end(), id, std::move(session));
+    sessions.append(id, std::move(session));
+    last_id = id;
   }
   if (!in.ok() || applied_index >= kMaxLogIndex || result_events > config.max_result_events) {
     return std::nullopt;
@@ -226,9 +224,9 @@ std::optional<Replica> Replica::restore(std::span<const std::byte> bytes, Replic
   }
   Replica replica(config, std::move(*book));
   replica.sessions_ = std::move(sessions);
-  for (const auto& [id, session] : replica.sessions_) {
+  replica.sessions_.for_each([&](std::uint64_t id, const Session& session) {
     replica.by_last_index_.emplace(session.last_index, id);
-  }
+  });
   replica.result_events_ = result_events;
   replica.applied_index_ = applied_index;
   replica.sequenced_ = sequenced;

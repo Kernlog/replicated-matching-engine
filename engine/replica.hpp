@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <optional>
 #include <set>
 #include <span>
@@ -13,6 +12,7 @@
 #include "engine/client_command.hpp"
 #include "engine/event.hpp"
 #include "engine/order_book.hpp"
+#include "engine/session_table.hpp"
 
 namespace rme::engine {
 
@@ -74,14 +74,6 @@ struct ReplicaConfig {
 // The largest Replica::snapshot() with this config.
 [[nodiscard]] std::uint64_t max_snapshot_bytes(const ReplicaConfig& config);
 
-struct Session {
-  std::uint64_t last_seq = 0;
-  std::uint64_t last_index = 0;
-  std::vector<Event> events;
-
-  friend bool operator==(const Session&, const Session&) = default;
-};
-
 class Replica {
  public:
   explicit Replica(ReplicaConfig config = {});
@@ -115,7 +107,7 @@ class Replica {
 
   ReplicaConfig config_;
   OrderBook book_;
-  std::map<std::uint64_t, Session> sessions_;
+  SessionTable sessions_;
   using Used = std::pair<std::uint64_t, std::uint64_t>;
   std::set<Used> by_last_index_;
   std::uint64_t result_events_ = 0;
