@@ -26,6 +26,18 @@ RUN mkdir -p /out/bin /out/release /out/data \
     && objcopy --only-keep-debug /out/bin/rme_node rme_node.debug \
     && objcopy --strip-all --add-gnu-debuglink=rme_node.debug /out/bin/rme_node rme_node
 
+FROM build AS sbom
+COPY --from=runtime /var/lib/dpkg/status.d /status.d
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN RME_CACHE=off tools/buck2 cquery --target-platforms //buck2:lto "kind('^http_archive$', deps(//node:rme_node))" \
+      --json --output-attribute "^(urls|sha256)$" \
+    | python3 tools/sbom.py /out/release/rme_node /status.d > /out/release/rme_node.cdx.json
+
+# What tools/release.sh takes out: the files to ship, and the tools that test them.
+FROM scratch AS release
+COPY --from=sbom /out/release /
+COPY --from=build /out/bin/audit /out/bin/chaos_client /out/bin/gen_log /out/bin/replay /test-tools/
+
 FROM runtime AS node
 ARG RME_VERSION=dev RME_COMMIT=unknown
 LABEL org.opencontainers.image.source=https://github.com/Kernlog/replicated-matching-engine \

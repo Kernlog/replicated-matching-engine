@@ -34,9 +34,9 @@ const io::PeerAddress& self(const NodeConfig& config) {
   return *found;
 }
 
-engine::Replica restore_replica(const std::optional<consensus::Snapshot>& snapshot,
+engine::Replica restore_replica(const consensus::Snapshot* snapshot,
                                 const engine::ReplicaConfig& config) {
-  if (!snapshot) {
+  if (snapshot == nullptr) {
     return engine::Replica(config);
   }
   std::optional<engine::Replica> replica = engine::Replica::restore(snapshot->data, config);
@@ -71,7 +71,8 @@ Node::Node(NodeConfig config, OutcomeHandler on_outcome)
       on_outcome_(std::move(on_outcome)),
       storage_(config_.data_dir),
       recovered_(storage_.take_recovered()),
-      replica_(restore_replica(recovered_.snapshot, config_.replica)),
+      replica_(
+          restore_replica(recovered_.snapshot ? &*recovered_.snapshot : nullptr, config_.replica)),
       raft_(raft_config(config_), recovered_.state, std::move(recovered_.log), recovered_.snapshot),
       transport_(config_.id, config_.listen_host, self(config_).port,
                  [this](consensus::Message&& message) { inbox_.push(std::move(message)); }) {
@@ -236,7 +237,7 @@ void Node::Machine::apply(const consensus::Entry& entry) const {
 }
 
 void Node::Machine::restore(const consensus::Snapshot& snapshot) const {
-  node->replica_ = restore_replica(snapshot, node->config_.replica);
+  node->replica_ = restore_replica(&snapshot, node->config_.replica);
 }
 
 void Node::apply(const consensus::Entry& entry) {

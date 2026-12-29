@@ -1,4 +1,5 @@
 #include <CLI/CLI.hpp>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -57,7 +58,8 @@ class History {
   Clock::time_point epoch_ = Clock::now();
 };
 
-void work(std::uint32_t worker, const std::vector<rme::gateway::Endpoint>& members,
+// False when the cluster stopped answering for longer than any injected fault lasts.
+bool work(std::uint32_t worker, const std::vector<rme::gateway::Endpoint>& members,
           Clock::time_point stop, History& history) {
   rme::gateway::ClientOptions options;
   options.members = members;
@@ -69,7 +71,7 @@ void work(std::uint32_t worker, const std::vector<rme::gateway::Endpoint>& membe
     client.open();
   } catch (const std::exception& error) {
     std::cerr << "worker " << worker << ": " << error.what() << '\n';
-    return;
+    return false;
   }
   rme::testing::CommandStream stream(worker + 1);
   std::uint64_t seq = 0;
@@ -84,9 +86,11 @@ void work(std::uint32_t worker, const std::vector<rme::gateway::Endpoint>& membe
                      ack.index, events_digest(ack.events));
     } catch (const std::exception& error) {
       history.record(worker, client.session(), seq, start, Clock::now(), "info", 0, 0);
-      return;
+      std::cerr << "worker " << worker << ": " << error.what() << '\n';
+      return false;
     }
   }
+  return true;
 }
 
 }  // namespace
@@ -111,12 +115,17 @@ int main(int argc, char** argv) {
   }
   History history(out);
   const auto stop = Clock::now() + std::chrono::seconds(seconds);
+  std::atomic<bool> served = true;
   {
     std::vector<std::jthread> threads;
     for (std::uint32_t worker = 0; worker < workers; ++worker) {
-      threads.emplace_back(work, worker, std::cref(endpoints), stop, std::ref(history));
+      threads.emplace_back([&, worker] {
+        if (!work(worker, endpoints, stop, history)) {
+          served = false;
+        }
+      });
     }
   }
   history.flush();
-  return 0;
+  return served ? 0 : 1;
 }

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <vector>
@@ -198,37 +199,42 @@ TEST(Node, CompactsTheLogAndKeepsAgreeing) {
 // Under steady load the next write is queued before the last one syncs, so the core always holds
 // something. Here the disk never syncs a batch until later entries are already waiting behind it.
 TEST(Node, CompactsWhileWritesAreAlwaysInFlight) {
-  constexpr std::uint64_t kEntries = 64;
   const io::TempDir dir;
   ScriptedLeader leader;
   NodeConfig config = leader.follower(dir.path());
   config.snapshot_every = 8;
   std::atomic<bool> load_over{false};
-  Node node(config);
-  node.before_sync([&] {
+  auto node = std::make_unique<Node>(config);
+  node->before_sync([&] {
     // The Ready being synced may not be published yet, so only the second one after it is certain
     // to be behind it in the queue.
-    const std::uint64_t taken = node.status().commit;
-    while (!load_over.load() && node.status().commit < taken + 2) {
+    const std::uint64_t taken = node->status().commit;
+    while (!load_over.load() && node->status().commit < taken + 2) {
       std::this_thread::yield();
     }
   });
-  node.start();
-  leader.connect(node);
-  for (std::uint64_t index = 1; index <= kEntries; ++index) {
-    EXPECT_TRUE(LocalCluster::eventually([&] {
-      leader.append(index, index);
-      return node.status().commit == index;
-    }));
-  }
-  EXPECT_TRUE(LocalCluster::eventually([&] { return node.status().snapshot_index >= kEntries / 2; },
-                                       std::chrono::seconds(2)));
+  node->start();
+  leader.connect(*node);
+  // The load goes on until the cut shows: once it ends the disk waits for entries that never come,
+  // and on a slow machine that can be before the first snapshot is durable.
+  std::uint64_t sent = 0;
+  EXPECT_TRUE(LocalCluster::eventually(
+      [&] {
+        ++sent;
+        EXPECT_TRUE(LocalCluster::eventually([&] {
+          leader.append(sent, sent);
+          return node->status().commit == sent;
+        }));
+        return node->status().snapshot_index >= 32;
+      },
+      std::chrono::seconds(20)));
   load_over.store(true);
-  EXPECT_TRUE(LocalCluster::eventually([&] { return node.status().applied == kEntries; }));
-  node.stop();
+  EXPECT_TRUE(LocalCluster::eventually([&] { return node->status().applied == sent; }));
+  node->stop();
+  node.reset();
   const io::Durable durable = io::DiskStorage(dir.path()).take_recovered();
   const consensus::Snapshot snapshot = durable.snapshot.value_or(consensus::Snapshot{});
-  EXPECT_EQ(snapshot.index.value() + durable.log.size(), kEntries);
+  EXPECT_EQ(snapshot.index.value() + durable.log.size(), sent);
   EXPECT_EQ(snapshot.term, ScriptedLeader::kTerm);
   const std::optional<engine::Replica> image = engine::Replica::restore(snapshot.data);
   EXPECT_EQ(image ? image->applied_index() : 0, snapshot.index.value());
@@ -341,36 +347,37 @@ TEST(Node, LostStateMarkerOutlivesTheWritesRecoveryDependsOn) {
   ScriptedLeader leader;
   std::atomic<bool> disk_runs{false};
   std::atomic<int> syncs{0};
-  Node node(leader.follower(dir.path()));
-  node.before_sync([&] {
+  auto node = std::make_unique<Node>(leader.follower(dir.path()));
+  node->before_sync([&] {
     if (syncs.fetch_add(1) > 0) {
       disk_runs.wait(false);
     }
   });
-  node.start();
-  leader.connect(node);
+  node->start();
+  leader.connect(*node);
   EXPECT_TRUE(LocalCluster::eventually([&] {
     for (const consensus::NodeId peer : {ScriptedLeader::kLeader, ScriptedLeader::kPeer}) {
       leader.send(peer, consensus::VoteResponse{
                             .granted = false, .pre_vote = true, .to = ScriptedLeader::kRun});
     }
-    return node.status().term == ScriptedLeader::kTerm.value() && syncs.load() == 1;
+    return node->status().term == ScriptedLeader::kTerm.value() && syncs.load() == 1;
   }));
   for (const std::uint64_t index : {1U, 2U}) {
     EXPECT_TRUE(LocalCluster::eventually([&] {
       leader.append(index, index);
-      return node.status().commit == index;
+      return node->status().commit == index;
     }));
     EXPECT_TRUE(std::filesystem::exists(marker)) << "only the term is durable, commit " << index;
-    EXPECT_TRUE(node.status().recovering);
+    EXPECT_TRUE(node->status().recovering);
     // Once the second sync has begun, the core can see the first one done.
     EXPECT_TRUE(LocalCluster::eventually([&] { return syncs.load() == 2; }));
   }
   disk_runs.store(true);
   disk_runs.notify_all();
   EXPECT_TRUE(LocalCluster::eventually(
-      [&] { return !std::filesystem::exists(marker) && !node.status().recovering; }));
-  node.stop();
+      [&] { return !std::filesystem::exists(marker) && !node->status().recovering; }));
+  node->stop();
+  node.reset();
   const io::Durable durable = io::DiskStorage(dir.path()).take_recovered();
   EXPECT_EQ(durable.state.term, ScriptedLeader::kTerm);
   EXPECT_EQ(durable.state.vote, ScriptedLeader::kLeader);

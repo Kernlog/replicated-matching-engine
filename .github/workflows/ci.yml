@@ -131,28 +131,17 @@ jobs:
 
   sim:
     runs-on: ubuntu-24.04
-    env:
-      CXX: clang++-18
-      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
         with:
-          cache-key: clang-sim
-      - run: cmake --preset release
-      - run: cmake --build --preset release --target sim
-      - name: 500 swarm seeds, twice
-        shell: bash
-        run: |
-          status=0
-          for run in first second; do
-            seq 0 3 | xargs -P 4 -I{} sh -c \
-              "build/release/tools/sim --seeds \$(( {} * 125 + 1 ))..\$(( {} * 125 + 125 )) > $run-{}.txt" || status=1
-          done
-          cat first-*.txt | grep -A8 ' FAIL$' || true
-          cat first-*.txt | grep '^seeds='
-          cmp <(cat first-*.txt) <(cat second-*.txt) || { echo "same seeds produced different traces"; status=1; }
-          exit $status
+          # The parents: the base to compare a failure with, and the commit that picks the seeds.
+          fetch-depth: 2
+      - uses: ./.github/actions/buck2
+        with:
+          cache-key: build-cache-release
+      - name: 900 new seeds, and 50 fixed ones twice
+        run: tools/sim_seeds.py pr
 
   asan:
     name: asan-ubsan

@@ -7,7 +7,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: no node applied past the heal-time log end within 20,000 time units; seed 161 accepted 32,360 commands while only 13,148 were applied
 - Root cause: `propose` accepted every command on the leader regardless of how far commit lagged, so under sustained overload the uncommitted suffix (and its memory) grew without limit and recovery meant draining all of it at the replication rate
 - Fix: the leader refuses proposals once it holds `max_uncommitted_entries` (256) uncommitted entries; clients see backpressure and retry
-- Regression: `BatchingTest.LeaderRefusesProposalsPastTheUncommittedLimit`; the six seeds run in the sim suite. Since the simulator gained slow storage they no longer reach the bug; seed 228 does
+- Regression: `BatchingTest.LeaderRefusesProposalsPastTheUncommittedLimit`; the six seeds run in the sim suite. Since the simulator gained slow storage they no longer reach the bug; seed 160 does
 
 ## B-002: leader re-sends the same entries forever to a wiped follower
 - Found by: the simulator's wipe fault while lost-state recovery was being built
@@ -28,7 +28,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: `match` became `0 - 1`, and the leader tried to send a snapshot for an index below its log
 - Root cause: a rejection without a conflict hint (`conflict_index == 0`) went through the hint path and computed `hint - 1`
 - Fix: a rejection without a hint leaves progress alone; the next heartbeat probes again
-- Regression: `RecoveryTest.HintlessRejectionLeavesProgressAlone`; seed 29 in the sim suite
+- Regression: `RecoveryTest.HintlessRejectionLeavesProgressAlone`; seed 29 in the sim suite, and seed 13965, which gets stuck when only the guard is removed from today's code
 
 ## B-005: a recovered node helps elect a leader missing committed entries
 - Found by: 10,000 swarm seeds with wipes: 36 leader-completeness violations
@@ -63,7 +63,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: the core thread spun forever inside the ack hand-off, so stopping the node never returned; the test harness had also already destroyed the gateway, and TSan reported the core writing into its freed queue
 - Root cause: the core pushed every outcome into the gateway's SPSC ring with a blocking push. Shutdown stops the gateway before the node, so after 8,192 queued acks nothing drained the ring
 - Fix: the core drops an ack the ring cannot take (the client's resend of that seq returns the cached result); the test cluster stops the gateway thread, then the node, and frees the gateway last
-- Regression: `StalledGateway.DropsAcksInsteadOfBlockingTheCore`
+- Regression: `Gateway.StoppedGatewayDropsAcksInsteadOfBlockingTheCore`
 
 ## B-010: the chaos audit aborted on any run fast enough to snapshot (checker bug)
 - Found by: 11 chaos nightlies on faster hosted runners
@@ -133,16 +133,42 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: a leader commits an entry that only it and a recovering follower hold (seeds 76 and 96), or a wiped node votes again without an entry it had helped commit (seeds 175 and 251)
 - Root cause: nothing told one run of a node from the next. A late ack of the earlier run cleared `recovering` or raised `match` for a node that no longer held the entry, and a commit index or a term sent before the loss could end recovery although it said nothing about what the node did in between. A vote given to the earlier run's log could also elect the new one
 - Fix: every start of a node draws a unique incarnation. A request names the run it is meant for and the answer repeats it, so the leader drops acks that answer an earlier run and starts over for a new one, votes count only for the run that asked, and recovery ends only on terms and a commit index sent to this run. The Raft frame type is now 2, so all nodes must be upgraded together
-- Regression: `RecoveryTest.LateAckFromAnEarlierRun*`, `RecoveryTest.TrafficMeantForAnEarlierRunCannotEndRecovery`, `RecoveryTest.TermsToldToAnEarlierRunCannotEndRecovery`, `RecoveryTest.VoteForAnEarlierRunDoesNotElectThisOne`; the four seeds in the sim suite
+- Regression: `RecoveryTest.LateAckFromAnEarlierRun*`, `RecoveryTest.TrafficMeantForAnEarlierRunCannotEndRecovery`, `RecoveryTest.TermsToldToAnEarlierRunCannotEndRecovery`, `RecoveryTest.VoteForAnEarlierRunDoesNotElectThisOne`; the four seeds in the sim suite. Since the simulator gained slow storage 76 and 175 no longer reach the bug; 251 still does for the commit, 96 and 229 for the recovery
 
-## B-020: a client that does not read its acks fills the leader's memory
-- Found by: a load client that sent commands without reading; the leader grew from 17 MB to 1.3 GB in 10 seconds
+## B-020: a node that lost its hard state file starts over at term 0 and can vote twice
+- Found by: review of B-016 to B-018
+- Symptom: with `hard_state` deleted, or an older copy put back, the node opens its log as usual and forgets the vote it cast in a newer term
+- Root cause: open took a missing file for a new node's and never compared the term with the log, although the hard state is always durable before any entry of its term
+- Fix: open refuses a hard state older than the newest term of any WAL record or of the snapshot, counting records that were replaced or compacted since. A vote in a term the log never reached, and a stale file of the right term with another vote, still go unnoticed
+- Regression: `DiskStorage.RefusesAHardStateOlderThanTheLog`, `DiskStorage.RefusesAHardStateOlderThanWhatTheLogDropped`, `DiskStorage.RefusesAHardStateOlderThanAnUnmarkedSnapshot`
+
+## B-021: entries whose fsync failed come back as durable after a restart
+- Found by: review of B-017, then reproduced on Linux 6.8 with ext4 on a disk that fails writes to the WAL
+- Symptom: `fdatasync: Input/output error` ends the process, and after a restart the node opens with the entries that failed to sync and acts on them. Once the page cache is dropped they are gone: 1..120 reads back as 1..100
+- Root cause: the kernel reports a failed write once and marks its pages clean. Open synced the files again and took success for proof, though nothing was written
+- Fix: open writes the last segment over itself before syncing it, zeroes past the end included. Earlier segments cannot be affected, since the next one is only created after a successful sync, and neither can the hard state or snapshot, which are renamed into place only after theirs
+- Regression: `DiskStorageCrash.EntriesOfAFailedSyncAreWrittenAgainAfterARestart`, `DiskStorageCrash.TornTailWhoseZeroesFailedToSyncStaysGone`, `StorageThreadDeathTest.AFailedSyncStopsTheProcess`, and `CrashFuzz.NothingActedOnIsEverLost`, which now fails syncs too
+
+## B-022: damage in the last WAL segment is cut off as a torn write
+- Found by: review of B-018
+- Symptom: with 1..40 synced one by one and one sector of the last segment zeroed since, the node opens with a prefix of the log and erases the rest
+- Root cause: an unwritten sector is how a torn write shows, and nothing on disk said which part of the segment had been synced
+- Fix: every record carries how much of its segment was synced before it was written. When an intact record after the damage says its place was synced, open refuses. Damage to the last batch, or that leaves no intact record behind it, still reads as a torn write
+- Regression: `DiskStorage.RefusesAnUnwrittenSectorInTheSyncedPartOfTheLastSegment`, `DiskStorage.RefusesALastSegmentThatLostItsSyncedStart`, `DiskStorage.OpensALogWhoseRecordsDoNotSayWhatWasSynced`
+
+## B-023: a second process on a data directory can erase synced entries
+- Found by: review of B-021, whose fix writes the last segment over itself on open
+- Symptom: a second node or an audit opens a directory that a node is using. With the node at 1..5 when the other one reads the last segment, and at 1..9 when it writes that back, the log is 1..5 again
+- Root cause: nothing kept two processes out of one directory, although open repairs files in place and both append to the same segment
+- Fix: open takes an exclusive lock on the directory before reading it, holds it until the storage closes, and refuses if another process has it. The kernel releases it when the owner dies
+- Regression: `DiskStorage.RefusesADirectoryThatIsOpen`, `DiskStorage.AKilledOwnerLeavesItsDirectoryFree`, `AuditTest.ARunningNodesDirectoryIsLeftAlone`
+
+## B-024: a client that does not read its acks fills the leader's memory
+- Found by: a load client that sent commands without reading; the leader grew from 17 MB to 1.4 GB in 10 seconds
 - Symptom: the leader's memory grows by the size of every ack the client leaves unread, until the node is killed
 - Root cause: the gateway kept reading and submitting a connection's commands whatever its client had yet to take, and queued every ack without a limit. Stopping to read is not enough on its own: commands already in the pipeline still owe their acks, and resending one 64-byte command can owe megabytes again. The ring that carries acks from the core was bounded by their number, not their size, on every node
-- Fix: a connection is not read while more than 256 KB wait for its client or 16,384 of its commands are unanswered, and is closed past 16 MB. Acks that an earlier connection of a session is still owed are dropped rather than counted against the new one. The core drops an ack that would take the ring past 16 MB, as it does when the ring is full. A connection also gets one snapshot at a time, and is closed for a frame longer than any client sends
-- Regression: `GatewayBacklog.*`, `StalledGateway.LargeAcksCannotFillTheRing`, `Gateway.UnansweredCommandsDoNotKeepAClientFromItsRedirect`
-
-- Regression: `RecoveryTest.LateAckFromAnEarlierRun*`, `RecoveryTest.TrafficMeantForAnEarlierRunCannotEndRecovery`, `RecoveryTest.TermsToldToAnEarlierRunCannotEndRecovery`, `RecoveryTest.VoteForAnEarlierRunDoesNotElectThisOne`; the four seeds in the sim suite. Since the simulator gained slow storage 76 and 175 no longer reach the bug; 96 and 251 still do for the commit, 160 and 229 for the recovery
+- Fix: each connection has a bound of its own. It is not read while more than 256 KB wait for its client or 16,384 of its commands are unanswered, and it is closed past 16 MB; acks that an earlier connection of its sessions is still owed may take up half of that. The core drops an ack that would take the ring past 16 MB, as it does when the ring is full. A connection also gets one snapshot at a time, and is closed for a frame longer than any client sends. Nothing bounds the number of connections, so the total is that many times a connection's share
+- Regression: `GatewayBacklog.*`, `Gateway.LargeAcksCannotFillTheRing`, `Gateway.AcksThatFindTheRingFullTakeNoneOfItsBytes`, `Gateway.UnansweredCommandsDoNotKeepAClientFromItsRedirect`
 
 ## B-025: resending one command with a large result exhausts memory on every node and costs the leader its place
 - Found by: a load client that swept 20,000 resting orders with one command and then resent it, while the gateway's ack backlog was being fixed
