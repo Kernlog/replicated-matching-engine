@@ -1,0 +1,9 @@
+load("//buck2:cxx.bzl", "rme_pch")
+
+# Only what third parties ship: a change to anything in here recompiles every test.
+rme_pch(
+    name = "test_pch",
+    src = "test_pch.hpp",
+    deps = ["//third_party:gtest"],
+    visibility = ["PUBLIC"],
+)
