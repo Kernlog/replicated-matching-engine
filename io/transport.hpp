@@ -16,6 +16,7 @@
 
 #include "consensus/types.hpp"
 #include "core/spsc.hpp"
+#include "io/frame.hpp"
 
 namespace rme::io {
 
@@ -69,6 +70,7 @@ class Transport {
   asio::awaitable<void> dial(Peer* peer);
   asio::awaitable<void> write_loop(Peer* peer);
   void drain();
+  void report_version(const Frame& frame);
 
   consensus::NodeId self_;
   Handler on_message_;

@@ -14,13 +14,16 @@ std::vector<Message> samples() {
   const Entry a{Term(3), Index(10), EntryType::kCommand, {std::byte{1}, std::byte{2}}};
   const Entry b{Term(3), Index(11), EntryType::kNoop, {}};
   return {
-      Message{NodeId(1), NodeId(2), Term(3), VoteRequest{Index(9), Term(2), true}},
-      Message{NodeId(2), NodeId(1), Term(3), VoteResponse{true, false}},
-      Message{NodeId(1), NodeId(3), Term(3), AppendRequest{Index(9), Term(2), {a, b}, Index(8)}},
+      Message{NodeId(1), NodeId(2), Term(3), VoteRequest{Index(9), Term(2), true, Incarnation(21)}},
+      Message{NodeId(2), NodeId(1), Term(3), VoteResponse{true, false, Incarnation(22)}},
+      Message{NodeId(1), NodeId(3), Term(3),
+              AppendRequest{Index(9), Term(2), {a, b}, Index(8), Incarnation(23)}},
       Message{NodeId(3), NodeId(1), Term(3),
-              AppendResponse{false, Index(4), Index(5), Term(1), true}},
+              AppendResponse{false, Index(4), Index(5), Term(1), true, Incarnation(24),
+                             Incarnation(25)}},
       Message{NodeId(1), NodeId(2), Term(4),
-              InstallSnapshot{Snapshot{Index(100), Term(4), std::vector<std::byte>(300)}}},
+              InstallSnapshot{Snapshot{Index(100), Term(4), std::vector<std::byte>(300)},
+                              Incarnation(26)}},
   };
 }
 
