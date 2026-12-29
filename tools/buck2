@@ -77,6 +77,6 @@ fi
 if [ "$command" = tidy ]; then
   tidy=$(find_tool "$([ "$(uname -s)" = Linux ] && echo clang-tidy-18 || echo clang-tidy)")
   tidy_id=$(tools/toolchain.sh "$cxx" "$ar" "$tidy" | sha256 | cut -c1-16)
-  exec "${buck2[@]}" bxl "${args[@]}" "$@" //tools/tidy.bxl:tidy -- --tool "$tidy" --id "$tidy_id"
+  exec "${buck2[@]}" bxl "${args[@]}" -c rme.pch=false "$@" //tools/tidy.bxl:tidy -- --tool "$tidy" --id "$tidy_id"
 fi
 exec "${buck2[@]}" "$command" "${args[@]}" "$@"
