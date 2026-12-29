@@ -190,3 +190,10 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Root cause: the leader took a slow link for a lossy one. When acks did not advance for an election timeout, which a full window of large entries needs to drain, it went back to the last ack and sent the window again, and while probing it sent a whole batch on every heartbeat. A snapshot counted as lost when acks for entries queued ahead of it kept arriving
 - Fix: links keep order, so the leader asks instead. An empty request right behind the last entry is answered only after everything before it arrived or was lost, and entries go out again only when the follower says they are missing. Only an answer to a heartbeat sent behind a snapshot counts toward the snapshot being lost
 - Regression: `SlowLinkTest.*`
+
+## B-028: snapshot requests hold the core and fill the leader's memory
+- Found by: review of B-026, whose limits leave out snapshot requests
+- Symptom: 500 clients that each ask a leader with 1,000,000 sessions for a snapshot take it to 4.7 GB, and other clients wait 87 s. With 200,000 sessions it is 1.4 GB and 20 s, and the leader loses its place either way
+- Root cause: a client was held to one request at a time, but each request had an image built for it on the core thread, all that were waiting one after another, and each client was sent a copy of its own. Finished images waited for the gateway thread without being counted
+- Fix: one snapshot is built at a time, for all that asked before it was begun, and the core then does other work for nine times as long. Its bytes are shared by the clients and count once among the replies not taken. When a new one takes those past their limit, clients that have not taken all of an earlier one are disconnected
+- Regression: `GatewaySnapshots.*`
