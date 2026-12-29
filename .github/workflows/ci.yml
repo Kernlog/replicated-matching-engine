@@ -16,24 +16,19 @@ env:
   VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-cache
 
 jobs:
+  # Another compiler and build system than the ones that make what ships.
   build-test:
-    name: build-test (${{ matrix.compiler }})
+    name: build-test (gcc)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { compiler: clang, cxx: clang++-18 }
-          - { compiler: gcc, cxx: g++-13 }
     env:
-      CXX: ${{ matrix.cxx }}
+      CXX: g++-13
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
         with:
-          cache-key: ${{ matrix.compiler }}-release
+          cache-key: gcc-release
       - run: cmake --preset release
       - run: cmake --build --preset release
       - run: ctest --preset release
@@ -42,22 +37,22 @@ jobs:
         run: |
           log="$RUNNER_TEMP/replay.log"
           build/release/tools/gen_log 1 10000000 "$log"
-          { sha256sum "$log" | cut -d' ' -f1; build/release/tools/replay "$log"; } | tee replay-${{ matrix.compiler }}.txt
+          { sha256sum "$log" | cut -d' ' -f1; build/release/tools/replay "$log"; } | tee replay-gcc.txt
       - uses: actions/upload-artifact@v7
         with:
-          name: replay-${{ matrix.compiler }}
-          path: replay-${{ matrix.compiler }}.txt
+          name: replay-gcc
+          path: replay-gcc.txt
 
   replay-gate:
-    needs: build-test
+    needs: [build-test, buck2]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: replay-*
+          pattern: "*replay*"
           merge-multiple: true
-      - run: grep -q book_hash replay-clang.txt && diff replay-clang.txt replay-gcc.txt && cat replay-clang.txt
+      - run: grep -q book_hash replay-gcc.txt && diff replay-gcc.txt replay-buck2.txt && cat replay-gcc.txt
 
   buck2:
     name: buck2 (${{ matrix.mode }})
@@ -104,7 +99,7 @@ jobs:
           path: ${{ runner.temp }}/build-cache
           key: build-cache-${{ matrix.mode }}-${{ github.sha }}
 
-  # The same checks as tidy, but only for the files a change can affect.
+  # Only the files a change can affect run again.
   buck2-tidy:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -121,17 +116,6 @@ jobs:
           path: ${{ runner.temp }}/build-cache
           key: build-cache-tidy-${{ github.sha }}
 
-  buck2-parity:
-    needs: [build-test, buck2]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: "*replay*"
-          merge-multiple: true
-      - run: grep -q book_hash replay-buck2.txt && diff replay-clang.txt replay-buck2.txt && cat replay-buck2.txt
-
   sim:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -146,65 +130,22 @@ jobs:
       - name: 900 new seeds, and 50 fixed ones twice
         run: tools/sim_seeds.py pr
 
-  asan:
-    name: asan-ubsan
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      CXX: clang++-18
-      CMAKE_CXX_COMPILER_LAUNCHER: ccache
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-        with:
-          cache-key: clang-asan
-      - run: cmake --preset asan
-      - run: cmake --build --preset asan
-      - run: ctest --preset asan
-
-  tsan:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      CXX: clang++-18
-      CMAKE_CXX_COMPILER_LAUNCHER: ccache
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-        with:
-          cache-key: clang-tsan
-      - run: cmake --preset tsan
-      - run: cmake --build --preset tsan
-      - run: ctest --preset tsan
-
   fuzz:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      CXX: clang++-18
-      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
+      - uses: ./.github/actions/buck2
         with:
-          cache-key: clang-fuzz
-      - run: cmake --preset fuzz
-      - run: cmake --build --preset fuzz
-      - run: build/fuzz/fuzz/decode_fuzz -max_total_time=30 -print_final_stats=1
-      - run: build/fuzz/fuzz/frame_fuzz -max_total_time=30 -print_final_stats=1
-
-  tidy:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      CXX: clang++-18
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-        with:
-          cache-key: clang-tidy
-      - run: cmake --preset release -DRME_BUILD_BENCH=ON -DVCPKG_MANIFEST_FEATURES=bench
-      - run: run-clang-tidy-18 -p build/release -quiet
+          cache-key: build-cache-release
+      - run: |
+          for target in decode_fuzz frame_fuzz; do
+            tools/buck2 build --target-platforms //buck2:fuzz "//fuzz:$target" --out "$RUNNER_TEMP/$target"
+          done
+      - run: |
+          "$RUNNER_TEMP/decode_fuzz" -max_total_time=30 -print_final_stats=1 &
+          "$RUNNER_TEMP/frame_fuzz" -max_total_time=30 -print_final_stats=1
+          wait $!
 
   format:
     runs-on: ubuntu-24.04
