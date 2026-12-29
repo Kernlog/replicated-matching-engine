@@ -153,8 +153,10 @@ class Lives {
   // One sync's worth of work. Storage writes the hard state, then the snapshot, then the entries in
   // order, so a crash may leave the state after any of those steps.
   void work(DiskStorage& storage, Durable& now) {
-    const std::uint64_t elections = rng_.below(4) == 0 ? 1 + rng_.below(2) : 0;
-    const std::uint64_t old_term = term_;
+    // Entries carry the node's own term, which a crash may have set back behind term_.
+    const bool no_term = now.state.term == Term(0);
+    const std::uint64_t elections = no_term || rng_.below(4) == 0 ? 1 + rng_.below(2) : 0;
+    const std::uint64_t first = elections != 0 ? term_ + 1 : now.state.term.value();
     term_ += elections;
     if (elections != 0) {
       now.state = HardState{.term = Term(term_), .vote = NodeId(1)};
@@ -168,7 +170,7 @@ class Lives {
       install(storage, now);
     }
     if (kind > 3 || rng_.below(2) == 0) {
-      for (std::uint64_t term = old_term + (elections != 0 ? 1 : 0); term <= term_; ++term) {
+      for (std::uint64_t term = first; term <= now.state.term.value(); ++term) {
         append(storage, now, term, elections != 0);
       }
     }
@@ -220,7 +222,7 @@ class Lives {
   Stats* stats_;
   Disk disk_ = Disk::empty();
   std::vector<Durable> allowed_{Durable{}};
-  std::uint64_t term_ = 1;
+  std::uint64_t term_ = 0;
 };
 
 std::uint64_t env_or(const char* name, std::uint64_t fallback) {

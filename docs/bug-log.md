@@ -135,6 +135,13 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Fix: every start of a node draws a unique incarnation. A request names the run it is meant for and the answer repeats it, so the leader drops acks that answer an earlier run and starts over for a new one, votes count only for the run that asked, and recovery ends only on terms and a commit index sent to this run. The Raft frame type is now 2, so all nodes must be upgraded together
 - Regression: `RecoveryTest.LateAckFromAnEarlierRun*`, `RecoveryTest.TrafficMeantForAnEarlierRunCannotEndRecovery`, `RecoveryTest.TermsToldToAnEarlierRunCannotEndRecovery`, `RecoveryTest.VoteForAnEarlierRunDoesNotElectThisOne`; the four seeds in the sim suite
 
+## B-020: a node that lost its hard state file starts over at term 0 and can vote twice
+- Found by: review of B-016 to B-018
+- Symptom: with `hard_state` deleted, or an older copy put back, the node opens its log as usual and forgets the vote it cast in a newer term
+- Root cause: open took a missing file for a new node's and never compared the term with the log, although the hard state is always durable before any entry of its term
+- Fix: open refuses a hard state older than the newest term of any WAL record or of the snapshot, counting records that were replaced or compacted since. A vote in a term the log never reached, and a stale file of the right term with another vote, still go unnoticed
+- Regression: `DiskStorage.RefusesAHardStateOlderThanTheLog`, `DiskStorage.RefusesAHardStateOlderThanWhatTheLogDropped`, `DiskStorage.RefusesAHardStateOlderThanAnUnmarkedSnapshot`
+
 ## B-021: entries whose fsync failed come back as durable after a restart
 - Found by: review of B-017, then reproduced on Linux 6.8 with ext4 on a disk that fails writes to the WAL
 - Symptom: `fdatasync: Input/output error` ends the process, and after a restart the node opens with the entries that failed to sync and acts on them. Once the page cache is dropped they are gone: 1..120 reads back as 1..100

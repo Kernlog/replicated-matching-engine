@@ -234,6 +234,7 @@ std::uint64_t Wal::replay_segment(const std::filesystem::path& path,
 void Wal::apply(const RecordHeader& header, std::span<const std::byte> body) {
   const consensus::Index index(header.index);
   const consensus::Term term(header.term);
+  newest_term_ = std::max(newest_term_, term);
   const consensus::Index first =
       entries_.empty() ? mark_index_ + consensus::Index(1) : entries_.front().index;
   if (header.kind == RecordKind::kSnapshot) {
