@@ -1,6 +1,5 @@
 #include "gateway/gateway.hpp"
 
-#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -718,7 +717,7 @@ struct Limited {
     config.id = consensus::NodeId(1);
     config.data_dir = dir.path();
     config.members = {{.id = config.id, .host = "127.0.0.1", .port = 0}};
-    node.emplace(config, gateway.outcome_handler());
+    node = std::make_unique<node::Node>(config, gateway.outcome_handler());
     node->on_entry([this](const consensus::Entry& entry, std::uint64_t) {
       applied.fetch_add(entry.data.size() / codec::kClientRecordSize);
     });
@@ -740,7 +739,7 @@ struct Limited {
   io::TempDir dir;
   std::atomic<std::uint64_t> applied{0};
   Gateway gateway;
-  std::optional<node::Node> node;
+  std::unique_ptr<node::Node> node;
 };
 
 bool answers(Wire& wire, std::uint64_t session, std::uint64_t seq) {
@@ -850,7 +849,7 @@ class NoFilesLeft {
  public:
   NoFilesLeft() {
     ::getrlimit(RLIMIT_NOFILE, &before_);
-    const int next = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    const int next = ::dup(STDERR_FILENO);
     ::close(next);
     rlimit now = before_;
     now.rlim_cur = static_cast<rlim_t>(next);
@@ -889,9 +888,10 @@ TEST(GatewayLimits, LeavesFilesForTheNode) {
   rlimit low = before;
   low.rlim_cur = 128;
   ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &low), 0);
-  Limited limited(GatewayLimits{.clients = 1000});
+  const Limited limited(GatewayLimits{.clients = 1000});
   ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &before), 0);
   std::vector<std::unique_ptr<Wire>> wires;
+  wires.reserve(64);
   for (int i = 0; i < 64; ++i) {
     wires.push_back(std::make_unique<Wire>(limited.gateway.port()));
   }
