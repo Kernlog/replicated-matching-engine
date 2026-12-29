@@ -127,6 +127,27 @@ TEST(Node, RestartedFollowerRecoversFromDiskAndCatchesUp) {
   EXPECT_TRUE(LocalCluster::eventually([&] { return converged(cluster, 3); }));
 }
 
+// Hashing walks the whole replica on the core thread, so a node that nobody compares must not do
+// it.
+TEST(Node, HashesTheReplicaOnlyWhenAsked) {
+  for (const bool publish_hash : {false, true}) {
+    const io::TempDir dir;
+    NodeConfig config;
+    config.id = consensus::NodeId(1);
+    config.members = {{config.id, "127.0.0.1", 0}};
+    config.data_dir = dir.path();
+    config.listen_host = "127.0.0.1";
+    config.publish_hash = publish_hash;
+    Node node(config);
+    node.start();
+    // A lone node elects itself; the core has gone idle many times before that first tick-driven
+    // entry is applied.
+    ASSERT_TRUE(LocalCluster::eventually([&] { return node.status().applied != 0; }));
+    node.stop();
+    EXPECT_EQ(node.status().replica_hash != 0, publish_hash);
+  }
+}
+
 // A leader at its uncommitted limit must hold commands back, not drop them: a dropped seq would
 // make every later command of the session out of order.
 TEST(Node, LeaderAtItsUncommittedLimitHoldsCommandsInsteadOfDroppingThem) {

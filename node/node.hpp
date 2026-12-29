@@ -39,6 +39,9 @@ struct NodeConfig {
   bool busy_poll = false;
   // Snapshot the replica and drop the log behind it every this many applied entries; 0 never.
   std::uint64_t snapshot_every = 100'000;
+  // Publish NodeStatus::replica_hash whenever the core goes idle, so tests can compare nodes. It
+  // walks the whole book and every session, and a command arriving meanwhile waits for it.
+  bool publish_hash = false;
 };
 
 // The Raft settings a node with this config runs with.
@@ -51,6 +54,7 @@ struct NodeStatus {
   std::uint32_t leader = 0;
   std::uint64_t commit = 0;
   std::uint64_t applied = 0;
+  // 0 unless NodeConfig::publish_hash.
   std::uint64_t replica_hash = 0;
   std::uint64_t snapshot_index = 0;
   bool recovering = false;
