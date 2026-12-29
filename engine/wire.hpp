@@ -28,6 +28,7 @@ class Writer {
   void u64(std::uint64_t value) { append(std::bit_cast<std::array<std::byte, 8>>(value)); }
   void i64(std::int64_t value) { u64(std::bit_cast<std::uint64_t>(value)); }
   void bytes(std::span<const std::byte> data) { append(data); }
+  void words(std::span<const std::uint64_t> values) { append(std::as_bytes(values)); }
 
   [[nodiscard]] std::vector<std::byte> seal() && {
     const std::uint32_t crc = codec::crc32c(std::span(bytes_).subspan(kHeaderSize));

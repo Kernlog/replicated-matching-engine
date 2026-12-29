@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <optional>
 #include <set>
 #include <span>
@@ -13,6 +12,7 @@
 #include "engine/client_command.hpp"
 #include "engine/event.hpp"
 #include "engine/order_book.hpp"
+#include "engine/session_table.hpp"
 
 namespace rme::engine {
 
@@ -74,14 +74,6 @@ struct ReplicaConfig {
 // The largest Replica::snapshot() with this config.
 [[nodiscard]] std::uint64_t max_snapshot_bytes(const ReplicaConfig& config);
 
-struct Session {
-  std::uint64_t last_seq = 0;
-  std::uint64_t last_index = 0;
-  std::vector<Event> events;
-
-  friend bool operator==(const Session&, const Session&) = default;
-};
-
 class Replica {
  public:
   explicit Replica(ReplicaConfig config = {});
@@ -104,23 +96,26 @@ class Replica {
   [[nodiscard]] const OrderBook& book() const noexcept { return book_; }
 
  private:
+  using Used = std::pair<std::uint64_t, std::uint64_t>;
+
   Replica(ReplicaConfig config, OrderBook book);
 
   void expire(std::uint64_t log_index);
+  [[nodiscard]] std::set<Used>& uses(const Session& session);
+  [[nodiscard]] std::set<Used>& least_used();
   void forget_oldest();
   void drop_results();
-  void touch(std::uint64_t id, Session& session, std::uint64_t log_index);
   [[nodiscard]] std::uint64_t open_session(std::uint64_t log_index, std::uint64_t position);
   void execute(std::uint64_t log_index, const ClientCommand& command, const Sink& sink);
 
   ReplicaConfig config_;
   OrderBook book_;
-  std::map<std::uint64_t, Session> sessions_;
-  using Used = std::pair<std::uint64_t, std::uint64_t>;
-  std::set<Used> by_last_index_;
+  SessionTable sessions_;
+  // Every session is in one of these, by last_index and id. The oldest result has to be at hand:
+  // looking for it among half a million sessions without one would hold every replica for 100 ms.
+  std::set<Used> with_result_;
+  std::set<Used> without_result_;
   std::uint64_t result_events_ = 0;
-  // No session up to here has a result left.
-  Used dropped_;
   std::uint64_t applied_index_ = 0;
   std::uint64_t sequenced_ = 0;
 };
