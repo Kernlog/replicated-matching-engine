@@ -10,10 +10,8 @@ runs:
     # limit. A package server that is slow, not dead, runs into none of apt's own.
     - shell: bash
       run: |
-        for try in 1 2 3; do
-          sudo timeout 60 apt-get install -y -q --download-only ccache && break
-          sudo timeout 60 apt-get update -q || true
-        done
+        download() { sudo timeout 60 apt-get install -y -q --download-only ccache; }
+        download || { sudo timeout 60 apt-get update -q || true; download; }
         sudo apt-get install -y -q --no-download ccache
     - uses: actions/checkout@v7
       with:
