@@ -100,28 +100,54 @@ together. The limits on sessions and results changed it again, and need more tha
 
 Peer frame type 3 stands for a new rule: a replica forgets sessions past 524,288 and drops results past
 524,288 events. A node replays its log from its last snapshot, by the rules of the version it runs. If
-the state was ever past a limit, the old version applied commands that the new one refuses, and nodes
-that replay from different snapshots end up with different order books. An order that was acked can be
-missing on some of them. **Nothing detects this**: a node only refuses to start if the snapshot itself is
-past a limit.
+the state went past a limit after that snapshot, the old version applied commands that the new one
+refuses, and orders that were acked are gone: on every node, or only on those with an older snapshot,
+which then hold different order books. **Nothing shows this.** The nodes start, are healthy and log no
+warning. A node refuses to start only if the snapshot itself is past a limit.
 
 If the state cannot have been past a limit, stop every node, then start all of them on the new version.
-A `snapshot` file has 32 bytes for each session and 40 for each event of a result, so it stays below
-16 MB until the state is near one. If it may have been, first on the old version:
+Judge that by how many sessions clients open, not by the size of the `snapshot` files. Those show the
+state as it was up to 100,000 entries ago, and one entry can open over a thousand sessions: a cluster
+with 600,000 of them had snapshots of 1 kB. If in doubt, do this first, on the old version:
 
-1. Stop new registrations, and keep commands flowing until 2^20 more entries are committed. Sessions that
-   sent nothing meanwhile have then expired. An idle cluster writes no entries, so waiting is not enough.
-2. Check that the snapshots are below 16 MB again.
-3. Wait until every node has written a snapshot after that point, so that no node replays an older entry.
-4. Stop every node, then start all of them on the new version.
+1. Start any node that runs with `--snapshot-every=0` again without it, since it writes no snapshots.
+2. Stop every program that opens sessions. The nodes have no switch for it, and most clients open one
+   when they start, so it is simplest to stop them all.
+3. Keep commands flowing until every node has replaced its `snapshot`, which takes 100,000 to 200,000
+   entries. Note the highest index any of them ends at. It is the first number in the file, and in no
+   log:
+
+   ```sh
+   docker cp NODE:/data/snapshot . && od -An -tu8 -N8 snapshot && ls -l snapshot
+   ```
+
+4. Go on until the snapshot of **every** node ends at that index plus 1,048,576, or
+   later. Sessions that sent nothing meanwhile have expired by then, and no node replays an entry from
+   before. An idle cluster writes no entries, so waiting is not enough. Entries are not commands either:
+   a client that waits for each answer adds one per command, about a thousand a second, but one that
+   does not wait can put a hundred commands in each. A cancel for an order that never existed is
+   enough, and changes nothing but its own session. `loadgen` places real orders, so keep it away.
+5. Check that every one of these snapshots is below 16 MB: 32 bytes for each session and 40 for each
+   event of a result.
+6. Stop every node, then start all of them on the new version.
 
 Readers of the market data feed run the same rules on the same entries, and the feed does not say which
 version it comes from. Upgrade them together with the nodes.
 
-Going back has the same danger: once the new version has forgotten a session or dropped a result, the old
-one would replay those entries by its own rules. Stopping all nodes and starting them on the old image is
-safe only if that has not happened since the oldest of their snapshots, and nothing logs it. If the state
-may have reached a limit, treat this change as one of the third row, and fix forward.
+If a node exits with `snapshot does not decode, or is past the limits of this version`, or acked orders
+are missing, stop every node at once and start all of them on the old version. Until the new one has
+written a snapshot, the old one replays the same log by its own rules and has every acked order again.
+Commands that the new version refused in between then count as applied. After that, follow the steps.
+
+Nodes on different versions log that they refuse each other, every 5 s, as in
+`node 1 refuses node 3: it sent Raft frame type 3, not 2; all nodes must run the same version`. A cluster
+upgraded node by node looks like that and has no node to spare until the last one is done.
+
+Going back later has the same danger: once the new version has forgotten a session or dropped a result,
+the old one would replay those entries by its own rules, and orders that clients were told were refused
+appear on some nodes. Stopping all nodes and starting them on the old image is safe only if that has
+not happened since the oldest of their snapshots, and nothing logs it. If the state may have reached a
+limit, treat this change as one of the third row, and fix forward.
 
 ## What is guaranteed
 
