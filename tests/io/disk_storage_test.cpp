@@ -1,9 +1,12 @@
 #include "io/disk_storage.hpp"
 
 #include <gtest/gtest.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
+#include <csignal>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -880,6 +883,57 @@ TEST(DiskStorage, KeepsEveryEntryWhenTheSegmentSizeChanges) {
   }
   DiskStorage disk(dir.path(), {.segment_bytes = 1024});
   EXPECT_EQ(disk.take_recovered().log, run(1, 1, last));
+}
+
+void expect_in_use(const std::filesystem::path& dir) {
+  try {
+    const DiskStorage disk(dir);
+    ADD_FAILURE() << "opened a directory that is in use";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string(error.what()).find("is in use by another process"), std::string::npos)
+        << error.what();
+  }
+}
+
+TEST(DiskStorage, RefusesADirectoryThatIsOpen) {
+  const TempDir dir;
+  {
+    DiskStorage disk(dir.path());
+    disk.save(HardState{.term = Term(1), .vote = {}});
+    disk.append(run(1, 1, 5));
+    disk.sync();
+    expect_in_use(dir.path());
+    disk.append(run(1, 6, 9));
+    disk.sync();
+    expect_in_use(dir.path());
+  }
+  EXPECT_EQ(DiskStorage(dir.path()).take_recovered().log, run(1, 1, 9));
+}
+
+TEST(DiskStorage, AKilledOwnerLeavesItsDirectoryFree) {
+  const TempDir dir;
+  std::array<int, 2> ready{};
+  ASSERT_EQ(::pipe(ready.data()), 0);
+  const pid_t owner = ::fork();
+  if (owner == 0) {
+    const DiskStorage disk(dir.path());
+    const char byte = 1;
+    if (::write(ready[1], &byte, 1) == 1) {
+      ::pause();
+    }
+    ::_exit(1);
+  }
+  ASSERT_GT(owner, 0);
+  char byte = 0;
+  EXPECT_EQ(::read(ready[0], &byte, 1), 1);
+  expect_in_use(dir.path());
+  EXPECT_EQ(::kill(owner, SIGKILL), 0);
+  int status = 0;
+  EXPECT_EQ(::waitpid(owner, &status, 0), owner);
+  EXPECT_TRUE(WIFSIGNALED(status));
+  EXPECT_NO_THROW(DiskStorage{dir.path()});
+  ::close(ready[0]);
+  ::close(ready[1]);
 }
 
 // An operator may let the node use its own directory without letting it list the one above.
