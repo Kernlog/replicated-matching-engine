@@ -100,6 +100,13 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Fix: when Raft leaves recovery the core notes the sequence number of the last storage work handed out, and removes the marker once storage reports it synced; `NodeStatus::recovering` stays true until then
 - Regression: `Node.LostStateMarkerOutlivesTheWritesRecoveryDependsOn` (holds the disk back while recovery completes; without the fix the marker is already gone)
 
+## B-015: the log was not compacted while the node stayed busy
+- Found by: reading the node's core loop, then the open-loop load generator at 20k commands/s on three local nodes: with `--snapshot-every 1000` the leader got more than 28,000 entries past its last snapshot
+- Symptom: the in-memory log and the WAL grew for as long as writes kept overlapping; compaction ran only when the pipeline happened to drain
+- Root cause: compaction cut the log at Raft's applied index, which runs ahead of the replica while applies wait for storage, so it had to wait until nothing was held. Under steady load the next write is queued before the last one syncs, and that moment need never come
+- Fix: the log is cut at the replica's applied index (`Raft::compact` takes the index); entries are applied only after storage has synced them, so everything dropped is durable. A leader holds the cut back for up to one more interval while a follower still has to be sent those entries, which would otherwise cost that follower a snapshot
+- Regression: `Node.CompactsWhileWritesAreAlwaysInFlight` (the disk never syncs a batch until later entries wait behind it; without the fix the snapshot index stays at 0), `Node.DownFollowerHoldsTheCutBackOneIntervalAtMost`
+
 ## B-016: an old snapshot mark clears synced entries on replay
 - Found by: review of the fixes for B-011 to B-013; no crash is needed
 - Symptom: with 1..14 synced and snapshots taken at 1 and then 13, the node reopens at snapshot 13 with an empty log. With more entries after that it refuses to open instead

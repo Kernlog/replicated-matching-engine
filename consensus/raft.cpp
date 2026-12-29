@@ -156,11 +156,17 @@ bool Raft::has_ready() const noexcept {
          !pending_.empty() || installed_.has_value() || commit_ > applied_;
 }
 
-const Snapshot& Raft::compact(std::vector<std::byte> data) {
-  RME_ASSERT(applied_ > log_.snapshot_index());
-  log_.compact(applied_);
-  snapshot_ = Snapshot{applied_, log_.snapshot_term(), std::move(data)};
+const Snapshot& Raft::compact(Index index, std::vector<std::byte> data) {
+  RME_ASSERT(index > log_.snapshot_index() && index <= applied_);
+  log_.compact(index);
+  snapshot_ = Snapshot{index, log_.snapshot_term(), std::move(data)};
   return *snapshot_;
+}
+
+bool Raft::sent_to_all(Index index) const noexcept {
+  return std::ranges::none_of(progress_, [&](const Progress& peer) {
+    return peer.id != config_.id && (peer.probing || peer.next <= index);
+  });
 }
 
 void Raft::persisted(Index index) {
