@@ -91,9 +91,8 @@ one.
 The simulator is a pure function of its seed, so any failure reproduces exactly:
 
 ```sh
-cmake --preset release && cmake --build --preset release --target sim
-build/release/tools/sim --seeds 4242 --verbose   # one seed with its fault schedule and trace
-build/release/tools/sim --seeds 1..500            # the per-PR range
+tools/buck2 run //tools:sim -- --seeds 4242 --verbose   # one seed with its fault schedule and trace
+tools/buck2 run //tools:sim -- --seeds 1..500            # the per-PR range
 ```
 
 A chaos run keeps its nemesis schedule, client history and every node's data directory:
@@ -114,3 +113,4 @@ FAULTS=kill,partition SEED=7 chaos/run.sh && chaos/check.sh chaos/runs/kill,part
 | `io/` | frames, WAL, `DiskStorage`, storage thread, peer transport |
 | `node/`, `gateway/`, `md/` | the node binary, client protocol, market data |
 | `chaos/`, `bench/` | fault injection, history checks, load generation |
+| `buck2/`, `third_party/` | toolchain, build modes and pinned dependencies ([building](build.md)) |
