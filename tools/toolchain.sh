@@ -16,7 +16,7 @@ includes=$({
   git grep -hoE '^#include <[^>]+>' -- '*.cpp' '*.hpp' 2>/dev/null ||
     grep -rhoE '^#include <[^>]+>' --include='*.[ch]pp' --exclude-dir={buck-out,build,vcpkg,vcpkg_installed} .
   printf '#include <%s>\n' bits/stdc++.h coroutine cxxabi.h experimental/{source_location,string_view} \
-    linux/{futex,version}.h net/if.h netdb.h netinet/tcp.h poll.h regex.h stdio.h \
+    linux/{futex,version}.h net/if.h netdb.h netinet/tcp.h poll.h regex.h sanitizer/common_interface_defs.h stdio.h \
     sys/{epoll,eventfd,ioctl,personality,stat,timerfd,un,wait}.h
 } | sort -u)
 
@@ -44,6 +44,7 @@ list() {
   ld=$("$cxx" -print-prog-name="$(linux && echo ld.lld || echo ld)")
   printf '%s\n' "$cxx" "$ar" "$ld"
   headers
+  find "$("$cxx" -print-resource-dir)/share" -type f 2>/dev/null | sort  # what the sanitizers skip
   if linux; then
     ldd "$cxx" "$ar" "$ld" | sed -n 's|.* => \(/[^ ]*\).*|\1|p' | sort -u
     libraries=$(linked)
