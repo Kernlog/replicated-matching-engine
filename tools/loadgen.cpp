@@ -57,18 +57,14 @@ class Stream {
  public:
   Stream(asio::io_context& io, const rme::gateway::Endpoint& leader, std::uint64_t nonce,
          std::size_t capacity)
-      : socket_(io), intended_(capacity + 1), histogram_(make_histogram()), stream_(nonce) {
+      : socket_(io),
+        intended_(capacity + 1),
+        histogram_(make_histogram()),
+        stream_(nonce),
+        session_(open_session(leader, nonce)) {
     asio::ip::tcp::resolver resolver(io);
     asio::connect(socket_, resolver.resolve(leader.host, std::to_string(leader.port)));
     socket_.set_option(asio::ip::tcp::no_delay(true));
-    std::vector<std::byte> frame;
-    rme::gateway::encode_submit(rme::codec::encode_register(nonce), frame);
-    asio::write(socket_, asio::buffer(frame));
-    const rme::gateway::Ack ack = next_ack().value_or(rme::gateway::Ack{});
-    if (ack.result != rme::engine::SessionResult::kRegistered) {
-      throw std::runtime_error("registration was not acked; is this node the leader?");
-    }
-    session_ = ack.client;
   }
 
   // False once close() has ended the run, which also frees a write the cluster is not taking.
@@ -108,6 +104,16 @@ class Stream {
   }
 
  private:
+  // By a client that asks again if the ack is lost. The first command moves the session here.
+  static std::uint64_t open_session(const rme::gateway::Endpoint& leader, std::uint64_t nonce) {
+    rme::gateway::ClientOptions options;
+    options.members = {leader};
+    options.nonce = nonce;
+    rme::gateway::Client client(options);
+    client.open();
+    return client.session();
+  }
+
   std::optional<rme::gateway::Ack> next_ack() {
     for (;;) {
       if (const std::optional<rme::io::Frame> frame = decoder_.next()) {
@@ -129,7 +135,7 @@ class Stream {
   rme::testing::CommandStream stream_;
   rme::io::FrameDecoder decoder_{std::size_t{1} << 20U};
   std::vector<std::byte> frame_;
-  std::uint64_t session_ = 0;
+  std::uint64_t session_;
   std::uint64_t sent_ = 0;
   std::atomic<std::uint64_t> acked_{0};
   std::uint64_t applied_ = 0;

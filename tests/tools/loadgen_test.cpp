@@ -30,12 +30,13 @@ namespace {
 
 using asio::ip::tcp;
 
-// Answers a connection's first two commands, which is a leader check or a registration and one
-// command, and then stops reading, as a leader that no longer keeps up does. It hangs up after half
-// a minute, so that a loadgen without a deadline of its own fails instead of hanging the test.
+// Answers a connection's first two commands, enough for a leader check, and then stops reading, as
+// a leader that no longer keeps up does. It hangs up after half a minute, so that a loadgen without
+// a deadline of its own fails instead of hanging the test.
 class StallingLeader {
  public:
-  StallingLeader() : acceptor_(io_) {
+  explicit StallingLeader(bool drops_first_registration = false)
+      : acceptor_(io_), drops_registration_(drops_first_registration) {
     const tcp::endpoint any_port(asio::ip::make_address("127.0.0.1"), 0);
     acceptor_.open(any_port.protocol());
     // Small, so that the client's writes soon have nowhere to go.
@@ -61,7 +62,7 @@ class StallingLeader {
     }
   }
 
-  static asio::awaitable<void> serve(tcp::socket socket) {
+  asio::awaitable<void> serve(tcp::socket socket) {
     io::FrameDecoder decoder(std::size_t{64} << 10U);
     for (int answered = 0; answered < 2;) {
       const std::span<std::byte> space = decoder.writable();
@@ -76,8 +77,15 @@ class StallingLeader {
         if (!frame) {
           break;
         }
+        const engine::ClientCommand command =
+            gateway::decode_submit(frame->body).value_or(engine::ClientCommand{});
+        if (drops_registration_ && command.client == engine::kRegisterClient &&
+            command.seq == kFirstStream) {
+          drops_registration_ = false;
+          continue;
+        }
         std::vector<std::byte> out;
-        gateway::encode_ack(answer(gateway::decode_submit(frame->body)), out);
+        gateway::encode_ack(answer(command), out);
         co_await asio::async_write(socket, asio::buffer(out), asio::use_awaitable);
       }
     }
@@ -85,8 +93,7 @@ class StallingLeader {
     co_await patience.async_wait(asio::use_awaitable);
   }
 
-  static gateway::Ack answer(const std::optional<engine::ClientCommand>& command) {
-    const engine::ClientCommand got = command.value_or(engine::ClientCommand{});
+  static gateway::Ack answer(const engine::ClientCommand& got) {
     const bool registers = got.client == engine::kRegisterClient;
     return {
         .index = 1,
@@ -96,27 +103,46 @@ class StallingLeader {
         .events = {}};
   }
 
+  // The nonce of loadgen's first stream; its leader check has another.
+  static constexpr std::uint64_t kFirstStream = 1;
+
   asio::io_context io_{1};
   tcp::acceptor acceptor_;
+  bool drops_registration_;
   std::jthread thread_;
 };
 
-TEST(Loadgen, EndsWhenTheClusterStopsTakingCommands) {
-  const StallingLeader leader;
-  const std::string command = std::string(RME_LOADGEN_PATH) +
+// Its exit code and what it printed; 124 if it had to be stopped.
+std::pair<int, std::string> loadgen(const StallingLeader& leader, const std::string& load) {
+  const std::string command = "timeout 60 " + std::string(RME_LOADGEN_PATH) +
                               " --member 127.0.0.1:" + std::to_string(leader.port()) +
-                              " --connections 1 --rate 1000000 --seconds 1 --warmup 0";
+                              " --connections 1 --warmup 0 " + load;
   std::FILE* pipe = ::popen(command.c_str(), "r");  // NOLINT(cert-env33-c)
-  ASSERT_NE(pipe, nullptr);
+  if (pipe == nullptr) {
+    return {-1, {}};
+  }
   std::string text;
   std::array<char, 256> chunk{};
   while (std::fgets(chunk.data(), static_cast<int>(chunk.size()), pipe) != nullptr) {
     text += chunk.data();
   }
   const int status = ::pclose(pipe);
-  ASSERT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 1);
-  EXPECT_THAT(text, ::testing::HasSubstr(" acked=1 applied=1 "));
+  return {WIFEXITED(status) ? WEXITSTATUS(status) : -1, text};
+}
+
+TEST(Loadgen, EndsWhenTheClusterStopsTakingCommands) {
+  const StallingLeader leader;
+  const auto [code, text] = loadgen(leader, "--rate 1000000 --seconds 1");
+  EXPECT_EQ(code, 1);
+  EXPECT_THAT(text, ::testing::HasSubstr(" acked=2 applied=2 "));
+}
+
+// As when the leader's ack ring is full.
+TEST(Loadgen, RegistersAgainWhenTheAckIsLost) {
+  const StallingLeader leader(true);
+  const auto [code, text] = loadgen(leader, "--rate 2 --seconds 1");
+  EXPECT_EQ(code, 0);
+  EXPECT_THAT(text, ::testing::HasSubstr(" sent=2 acked=2 applied=2 "));
 }
 
 }  // namespace
