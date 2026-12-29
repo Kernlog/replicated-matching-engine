@@ -157,7 +157,7 @@ void Node::run(const std::stop_token& stop) {
     if (busy) {
       publish();
       idle = 0;
-    } else if (++idle == 1) {
+    } else if (++idle == 1 && config_.publish_hash) {
       published_.replica_hash.store(replica_.hash(), std::memory_order_relaxed);
     } else if (config_.busy_poll || idle < kSpinsBeforeSleep) {
       cpu_relax();
