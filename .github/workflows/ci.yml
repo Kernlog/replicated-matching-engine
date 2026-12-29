@@ -111,6 +111,7 @@ jobs:
       - uses: ./.github/actions/buck2
         with:
           cache-key: build-cache-tidy
+      - run: sudo apt-get install -y -q clang-tidy-18
       - run: tools/buck2 tidy
       - if: github.ref == 'refs/heads/main'
         uses: actions/cache/save@v6
