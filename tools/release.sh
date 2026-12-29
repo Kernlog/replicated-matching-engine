@@ -18,6 +18,8 @@ commit=$(git rev-parse HEAD)
 if [ "$version" != dev ]; then
   [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-z.]+)?$ ]] ||
     refuse "a release is tagged like v1.2.3 or v1.2.3-rc.1, not $version"
+  [ "$(sed -n 's/^project(.* VERSION \([0-9.]*\) .*/\1/p' CMakeLists.txt)" = "$(sed 's/^v//; s/-.*//' <<< "$version")" ] ||
+    refuse "CMakeLists.txt names another version than $version"
   [ "$(git rev-parse -q --verify "refs/tags/$version^{commit}")" = "$commit" ] ||
     refuse "$version is not a tag of HEAD"
 fi

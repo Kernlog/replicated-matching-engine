@@ -1,7 +1,31 @@
 # Releasing
 
-A release is one commit on `main`, built by Buck2 from nothing, tested as the exact bytes that ship,
-and signed. `.github/workflows/release.yml` does all of it except publishing.
+A release is one commit, built by Buck2 from nothing, tested as the exact bytes that ship, signed, and
+published to GitHub releases and `ghcr.io/kernlog/rme-node`. `.github/workflows/release.yml` does all of
+it when a `v*` tag is pushed.
+
+## Versions and branches
+
+Versions follow [SemVer](https://semver.org). What they promise covers the client protocol, the market
+data feed, what nodes send each other, the files in the data directory, and the options of `rme_node`.
+
+| Before 1.0 | When |
+|---|---|
+| `0.y` goes up | something in that list changed so that the old and the new version do not work together |
+| `0.y.z` goes up | everything else |
+| `-rc.N` | a candidate of that version; published as a prerelease |
+
+From 1.0 on, the first number takes the place of `y`.
+
+| Branch | Holds | Gets there by |
+|---|---|---|
+| `main` | the next version | pull requests |
+| `stage` | the commit being tried out for a release | a fast-forward from `main` |
+| `release/v0.y` | the `0.y` line, and the only branch its tags may be on | a fast-forward from `stage`, then pull requests with fixes picked from `main` |
+
+Rulesets keep `stage` and the release branches from being rewritten or deleted, and let nothing onto them
+that has not passed the checks. A `v*` tag can be neither moved nor deleted, and only an admin can create
+one. A GitHub release cannot be changed once it is published.
 
 | File | What it is |
 |---|---|
@@ -15,26 +39,25 @@ and signed. `.github/workflows/release.yml` does all of it except publishing.
 
 ## Making one
 
-1. Rehearse it: `gh workflow run release.yml --ref main`. A run started by hand does everything but
-   sign, and stamps the binary `dev`, whatever it runs on. Signing is rehearsed only by an `-rc` tag,
-   since every signature stays in Sigstore's public log for good.
-2. Tag a commit that is on `main`, as `v1.2.3` or `v1.2.3-rc.1`, and push the tag. A candidate that
-   passed is promoted by tagging the same commit again as `v1.2.3`; that builds and tests it again,
-   since the version is part of the binary.
-3. The workflow builds on two machines and stops unless every byte matches. It then runs all tests in
+1. On `main`, set the version in `CMakeLists.txt` and `vcpkg.json` and give it a section in
+   `CHANGELOG.md`. The tag has to match the first, and the section becomes the release notes.
+2. Rehearse it: `git push origin origin/main:refs/heads/stage`. This does everything but sign and publish,
+   and stamps the binary `dev`. `gh workflow run release.yml --ref BRANCH` does the same for any branch.
+3. When that is green, move the release branch and tag a candidate on it:
+
+   ```sh
+   git push origin origin/stage:refs/heads/release/v0.1
+   git tag v0.1.0-rc.1 origin/release/v0.1 && git push origin v0.1.0-rc.1
+   ```
+
+4. The workflow builds on two machines and stops unless every byte matches. It then runs all tests in
    `lto`, replays 10M commands against a gcc build of the same commit, and kills, partitions and wipes
-   a cluster of the image, with log compaction and without. Only then does it sign.
-4. Verify the `release` artifact as below. Workflow artifacts expire, so publish it soon.
+   a cluster of the image, with log compaction and without. Only then does it sign, and only what it
+   signed is published.
+5. A candidate that holds up is promoted by tagging the same commit `v0.1.0`. That builds and tests it
+   again, since the version is part of the binary.
 
-**Publishing is a manual step for the owner**, and nothing in the repository does it:
-
-```sh
-gh run download RUN_ID --name release --dir release && cd release && chmod +x rme_node
-gh release create v1.2.3 --verify-tag --notes "..." -- *   # add --prerelease for an -rc tag
-skopeo copy --preserve-digests "oci-archive:rme_node.image.tar" docker://REGISTRY/rme-node:v1.2.3
-```
-
-`skopeo` keeps the digest that was signed. `docker push` may pack the layers again and change it.
+Every signature stays in Sigstore's public log for good, and a published version is never replaced.
 
 ## Verifying one
 
@@ -50,7 +73,7 @@ gh attestation verify rme_node --repo Kernlog/replicated-matching-engine \
 The checksums only catch accidents, since whoever replaces a file can replace them too. The
 attestation is the real check. **Always pass `--source-ref` with the tag**: without it, a file signed for
 another tag, or by a branch whose copy of the workflow signs, passes too. The same command takes
-`rme_node.image.tar` or `oci://REGISTRY/rme-node:v1.2.3`,
+`rme_node.image.tar` or `oci://ghcr.io/kernlog/rme-node:v1.2.3`,
 and `--bundle provenance.sigstore.json` reads the signature from the file instead of from GitHub.
 
 Without trusting GitHub's machines, on any x86-64 Linux with docker:
@@ -83,7 +106,7 @@ or have no leader: watch the log for `leader`.
 
 ## Rolling back
 
-Published versions are never replaced: a bad one is followed by a new one. Whether the previous image
+A bad version is followed by a new one. Whether the previous image
 can take over depends on what changed since, so look before deploying, not after. Nothing tests this.
 
 | Changed since the previous version | Rolling back |
@@ -140,8 +163,8 @@ may have reached a limit, treat this change as one of the third row, and fix for
 - **Level 3** would need the build in a separate reusable workflow, so that a change to this one could
   not affect what the signature says.
 - **A signature says where a file came from, not that it is good.** A tag runs the workflow found in
-  the tagged commit, so whoever can push a `v*` tag can also change these rules. Restrict who can
-  create them with a repository ruleset, and check that the signed commit is on `main`.
+  the tagged commit, so whoever can create a `v*` tag can also change these rules. Only the repository's
+  admin can.
 - **Reproducible does not mean trustworthy.** Two builds agree even if the pinned compiler is
   malicious.
 - **Build actions can reach the network** inside the container, which has no user namespaces to take it
