@@ -108,9 +108,12 @@ TEST(ClusterTest, ReportsANodeStillRecoveringWhenTheWindowEnds) {
     SimConfig config;
     config.seed = seed;
     config.duration = Time(20'000);
-    config.heal_window = Time(100);
+    config.heal_window = Time(5);
     config.faults.crash_one_in = 0;
     config.faults.wipe_one_in = 400;
+    // Down long enough to count as idle, with a window too short to hear from the leader.
+    config.faults.min_down = Time(3'000);
+    config.faults.max_down = Time(3'000);
     config.workload.snapshot_every = 64;
     for (const std::string& violation : Cluster(config).run().violations) {
       reported += violation.ends_with("is still recovering") ? 1 : 0;

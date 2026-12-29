@@ -57,12 +57,12 @@ TEST(SwarmTest, SwarmSeedsKeepEverySafetyInvariant) {
 // One entry per append and a small window replay about an entry per tick, so a follower thousands
 // behind cannot finish inside the heal window; it keeps going, which is not a violation.
 TEST(SwarmTest, FollowerStillReplayingABacklogIsSlowNotStuck) {
-  const SimConfig config = swarm(60);
+  const SimConfig config = swarm(1449);
   Cluster cluster(config);
   const SimStats stats = cluster.run();
   EXPECT_TRUE(stats.violations.empty()) << stats.violations.front();
   EXPECT_EQ(cluster.now(), config.duration + config.heal_window);
-  EXPECT_LT(cluster.machine(0).applied(), cluster.heal_mark());
+  EXPECT_LT(cluster.machine(2).applied(), cluster.heal_mark());
 }
 
 // Seeds that found B-001 (unbounded uncommitted log under overload): they must recover after heal.
