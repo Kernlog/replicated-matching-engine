@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdint>
 #include <ctime>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -87,6 +88,8 @@ class Wire {
   void write(std::span<const std::byte> bytes) {
     asio::write(socket_, asio::buffer(bytes.data(), bytes.size()));
   }
+
+  [[nodiscard]] bool answered() const { return socket_.available() != 0; }
 
   void ask_snapshot() {
     std::vector<std::byte> request;
@@ -755,6 +758,41 @@ TEST_F(GatewayBacklog, GoesOnAfterASnapshot) {
   EXPECT_TRUE(
       LocalCluster::eventually([&] { return reader.answered() == 1; }, std::chrono::seconds(20)));
   wire.hang_up();
+}
+
+TEST(Gateway, StopsWhileTheNodeHasNoRoomForCommands) {
+  std::atomic<bool> held{false};
+  Gateway* gateway = nullptr;
+  node::NodeConfig config;
+  // One entry waits for the disk, and all commands after it wait for that one.
+  config.raft.max_uncommitted_entries = 1;
+  LocalCluster cluster(
+      1,
+      [&](std::uint32_t, node::Node& node, Gateway& started) {
+        gateway = &started;
+        node.before_sync([&] { held.wait(true); });
+      },
+      config);
+  ASSERT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
+  Wire wire(cluster.client_port(1));
+  Wire other(cluster.client_port(1));
+  const std::vector<codec::ClientRecordBytes> flood = cancels(wire.open_session(1), 12'000);
+  held.store(true);
+  EXPECT_EQ(wire.submit_all(flood), flood.size());
+  // The gateway answers nobody once it waits for room.
+  const auto answers = [&] {
+    other.ask_snapshot();
+    if (!LocalCluster::eventually([&] { return other.answered(); }, std::chrono::seconds(1))) {
+      return false;
+    }
+    other.next_snapshot();
+    return true;
+  };
+  EXPECT_TRUE(LocalCluster::eventually([&] { return !answers(); }));
+  const std::future<void> stopped = std::async(std::launch::async, [&] { gateway->stop(); });
+  EXPECT_EQ(stopped.wait_for(std::chrono::seconds(20)), std::future_status::ready);
+  held.store(false);
+  held.notify_all();
 }
 
 // A leader that loses its place never answers what it had taken, and the client has to hear where

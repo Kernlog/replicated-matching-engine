@@ -117,6 +117,10 @@ void Node::submit(std::vector<std::byte> command) noexcept {
   commands_.push(std::move(command));
 }
 
+bool Node::try_submit(std::vector<std::byte>& command) noexcept {
+  return commands_.try_push(std::move(command));
+}
+
 void Node::request_snapshot(SnapshotHandler done) noexcept {
   snapshots_.push(std::move(done));
 }
