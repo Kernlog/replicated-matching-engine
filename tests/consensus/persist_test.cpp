@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -315,6 +316,40 @@ TEST(ReadyQueueTest, ReplacedEntriesDoNotCountTowardTheLeadersOwnMatch) {
   storage.durable = storage.writes.size();
   queue.release(raft, storage, recorder, recorder);
   EXPECT_EQ(raft.commit(), before + Index(2));
+}
+
+// Entries 3 and 4 were synced, then a snapshot replaced them, so the disk holds nothing past 2.
+TEST(ReadyQueueTest, EntriesDroppedByASnapshotDoNotCountTowardTheLeadersOwnMatch) {
+  std::vector<Entry> synced;
+  for (std::uint64_t i = 1; i <= 4; ++i) {
+    synced.push_back(Entry{Term(1), Index(i), EntryType::kCommand, {}});
+  }
+  Raft raft(
+      RaftConfig{.id = NodeId(1), .members = {NodeId(1), NodeId(2), NodeId(3)}, .pre_vote = false},
+      HardState{Term(1), std::nullopt}, synced);
+  ManualStorage storage;
+  Recorder recorder;
+  ReadyQueue queue;
+  const auto sync = [&] {
+    storage.durable = storage.writes.size();
+    queue.release(raft, storage, recorder, recorder);
+  };
+  raft.step({NodeId(2), NodeId(1), Term(2),
+             InstallSnapshot{Snapshot{Index(2), Term(2), {}}, Incarnation(0)}});
+  queue.take(raft, storage, recorder);
+  sync();
+  while (raft.role() != Role::kCandidate) {
+    raft.tick();
+  }
+  queue.take(raft, storage, recorder);
+  sync();
+  raft.step({NodeId(3), NodeId(1), raft.term(), VoteResponse{true, false}});
+  ASSERT_EQ(raft.role(), Role::kLeader);
+  queue.take(raft, storage, recorder);
+  raft.step({NodeId(3), NodeId(1), raft.term(), AppendResponse{true, Index(3), Index(0), Term(0)}});
+  EXPECT_EQ(raft.commit(), Index(2));
+  sync();
+  EXPECT_EQ(raft.commit(), Index(3));
 }
 
 TEST(SelfAckTest, FollowersAloneFormAMajorityBeforeLeaderFsync) {
