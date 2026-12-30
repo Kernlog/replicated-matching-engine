@@ -1,11 +1,12 @@
 #pragma once
 
+#include <compare>
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <optional>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "consensus/types.hpp"
 #include "core/strong.hpp"
@@ -51,11 +52,22 @@ class EventQueue {
   std::optional<Event> pop_until(Time end);
 
   [[nodiscard]] Time now() const noexcept { return now_; }
-  [[nodiscard]] bool empty() const noexcept { return events_.empty(); }
-  [[nodiscard]] std::size_t size() const noexcept { return events_.size(); }
+  [[nodiscard]] bool empty() const noexcept { return due_.empty(); }
+  [[nodiscard]] std::size_t size() const noexcept { return due_.size(); }
 
  private:
-  std::map<std::pair<Time, std::uint64_t>, Event> events_;
+  struct Due {
+    Time at;
+    std::uint64_t seq = 0;
+    std::size_t slot = 0;
+
+    friend auto operator<=>(const Due&, const Due&) = default;
+  };
+
+  // A heap with the earliest first. Events are large, so they stay in their slots.
+  std::vector<Due> due_;
+  std::vector<Event> slots_;
+  std::vector<std::size_t> free_;
   Time now_;
   std::uint64_t next_seq_ = 0;
 };

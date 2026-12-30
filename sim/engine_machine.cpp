@@ -21,9 +21,10 @@ void EngineMachine::apply(const consensus::Entry& entry) {
   RME_ASSERT(entry.index == applied_ + consensus::Index(1));
   applied_ = entry.index;
   outcomes_.clear();
-  replica_.apply(entry.index.value(), entry.data, outcomes_);
   Hasher digest;
-  for (const engine::Outcome& outcome : outcomes_) {
+  replica_.apply(entry.index.value(), entry.data, [&](const engine::LentOutcome& outcome) {
+    outcomes_.push_back(
+        {.client = outcome.client, .seq = outcome.seq, .result = outcome.result, .events = {}});
     digest.add(outcome.client);
     digest.add(outcome.seq);
     digest.add(static_cast<std::uint64_t>(outcome.result));
@@ -32,7 +33,7 @@ void EngineMachine::apply(const consensus::Entry& entry) {
     forgotten_ += outcome.result == engine::SessionResult::kUnknownSession ? 1U : 0U;
     without_result_ +=
         outcome.result == engine::SessionResult::kDuplicate && outcome.events.empty() ? 1U : 0U;
-  }
+  });
   entry_hash_ = digest.digest();
   outcomes_hash_.add(entry_hash_);
 }
