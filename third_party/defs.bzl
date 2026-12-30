@@ -1,6 +1,8 @@
 def github_archive(name, repo, ref, prefix, sha256, files = []):
     native.http_archive(
         name = name,
+        # In the path, so that another version changes the commands of all that see its headers.
+        out = "{}-{}".format(repo.split("/")[1], sha256[:12]),
         urls = ["https://github.com/{}/archive/refs/tags/{}.tar.gz".format(repo, ref)],
         sha256 = sha256,
         strip_prefix = prefix,

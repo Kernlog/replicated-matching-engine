@@ -66,6 +66,11 @@ bazel-remote --dir ~/.cache/rme-build-cache --max_size 5 --grpc_address 127.0.0.
   link and cached test run. Plain `buck2` passes no hash and gets no cache.
   In CI the libraries are those of the runner's image, so an image with newer ones builds everything
   once.
+- **A header edit recompiles only what read the header.** A compile also stores the list of headers it
+  read. Pull requests set `RME_DEP_FILES=on` and take its object if those are unchanged; `main` does
+  not, so it compiles whatever changed itself. Such a list cannot show a new header that an include
+  would now find first, so the names of all headers a file can see are part of its command, and
+  `tools/check_dep_files.py` tries the ways that can happen. This needs the macros in `buck2/cxx.bzl`.
 - **The environment stays out.** Compilers read variables such as `CPATH`, which no key covers, so
   `tools/buck2` starts its own daemon with a fixed environment.
 - **Build actions have no network** on Linux, so none can fetch what its key does not name.
