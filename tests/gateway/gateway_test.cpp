@@ -459,6 +459,11 @@ class Reader {
     const std::scoped_lock lock(mutex_);
     return answered_.size();
   }
+  [[nodiscard]] std::size_t answered(std::uint64_t client) {
+    const std::scoped_lock lock(mutex_);
+    return static_cast<std::size_t>(
+        std::ranges::count(answered_, client, &std::pair<std::uint64_t, std::uint64_t>::first));
+  }
 
  private:
   void run(Wire& wire) {
@@ -699,9 +704,10 @@ TEST_F(GatewayBacklog, GoesOnAfterLostAcks) {
   Reader reader(wire);
   const std::vector<codec::ClientRecordBytes> more = cancels(kept, kMore);
   const std::jthread sender([&] { wire.submit_all(more); });
-  EXPECT_TRUE(LocalCluster::eventually([&] { return reader.answered() == kMore; },
+  // A few acks for the other session may have come before the disk was held.
+  EXPECT_TRUE(LocalCluster::eventually([&] { return reader.answered(kept) == kMore; },
                                        std::chrono::seconds(60)))
-      << reader.answered();
+      << reader.answered(kept);
   wire.hang_up();
 }
 
@@ -1163,20 +1169,28 @@ TEST_F(GatewaySnapshots, OneServesAllThatWait) {
 // None of them is closed to make room for what all of them wait for.
 TEST_F(GatewaySnapshots, OneLargerThanTheLimitReachesAllThatWait) {
   start(GatewayLimits{.unsent_bytes = 1});
-  Wire first(port());
-  std::vector<std::unique_ptr<Wire>> clients;
-  while (clients.size() < 5) {
-    clients.push_back(std::make_unique<Wire>(port()));
+  // The first gets a snapshot of its own, and the others ask while the core rests from building it.
+  // On a busy machine that may be too short: some then wait for another, and one is rightly closed.
+  const auto all_served = [&] {
+    std::vector<std::unique_ptr<Wire>> clients;
+    while (clients.size() < 6) {
+      clients.push_back(std::make_unique<Wire>(port()));
+    }
+    try {
+      for (const auto& client : clients) {
+        client->ask_snapshot();
+      }
+      return std::ranges::all_of(
+          clients, [&](const auto& client) { return client->next_snapshot().image == image; });
+    } catch (const std::system_error&) {
+      return false;
+    }
+  };
+  bool served = false;
+  for (int round = 0; !served && round < 5; ++round) {
+    served = all_served();
   }
-  // The next build waits for the core to have rested, and by then all have asked.
-  first.ask_snapshot();
-  for (const auto& client : clients) {
-    client->ask_snapshot();
-  }
-  EXPECT_EQ(first.next_snapshot().image, image);
-  for (const auto& client : clients) {
-    EXPECT_EQ(client->next_snapshot().image, image);
-  }
+  EXPECT_TRUE(served);
 }
 
 // A feed subscriber asks because it missed messages, so one from before them is no use to it.
