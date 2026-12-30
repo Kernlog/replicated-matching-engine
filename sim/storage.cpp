@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <iterator>
+#include <utility>
 
 namespace rme::sim {
 
@@ -18,7 +19,7 @@ bool Storage::start_sync(Rng& rng) {
 }
 
 bool Storage::finish_sync() {
-  for (const consensus::Write& write : syncing_) {
+  for (consensus::Write& write : syncing_) {
     stage(write);
   }
   disk_.sync();
@@ -58,15 +59,15 @@ bool Storage::saving_snapshot() const {
       syncing_, [](const consensus::Write& write) { return write.snapshot.has_value(); });
 }
 
-void Storage::stage(const consensus::Write& write) {
+void Storage::stage(consensus::Write& write) {
   if (write.state) {
     disk_.save(*write.state);
   }
   if (write.snapshot) {
-    disk_.save_snapshot(*write.snapshot);
+    disk_.save_snapshot(std::move(*write.snapshot));
   }
   if (!write.entries.empty()) {
-    disk_.append(write.entries);
+    disk_.append(std::move(write.entries));
   }
 }
 

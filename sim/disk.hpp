@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <vector>
@@ -22,8 +23,11 @@ class Disk {
   explicit Disk(std::uint64_t seed) : rng_(seed) {}
 
   void save(const consensus::HardState& state);
-  void save_snapshot(const consensus::Snapshot& snapshot);
-  void append(std::span<const consensus::Entry> entries);
+  void save_snapshot(consensus::Snapshot snapshot);
+  void append(std::vector<consensus::Entry> entries);
+  void append(std::span<const consensus::Entry> entries) {
+    append(std::vector<consensus::Entry>(entries.begin(), entries.end()));
+  }
   void sync();
   void crash(Crash mode);
   // The next sync crashes instead of completing, as power loss during fsync would.
@@ -47,9 +51,7 @@ class Disk {
   [[nodiscard]] consensus::Index last_index() const;
   // The durable entries after the snapshot point, as a restart reads them.
   [[nodiscard]] std::vector<consensus::Entry> log() const;
-  [[nodiscard]] bool dirty() const noexcept {
-    return state_dirty_ || snapshot_dirty_ || dirty_from_.has_value();
-  }
+  [[nodiscard]] bool dirty() const noexcept { return state_ || snapshot_ || tail_from_; }
 
  private:
   // Entries keep absolute positions; compacted ones remain as placeholders below the snapshot.
@@ -59,16 +61,26 @@ class Disk {
     std::vector<consensus::Entry> entries;
   };
 
+  [[nodiscard]] std::size_t written_size() const;
+  [[nodiscard]] consensus::Term written_term(std::size_t at) const;
+  // Drops every written entry from here on.
+  void cut(std::size_t from);
+  // Adds placeholders up to here.
+  void pad(std::size_t end);
+  void forget_unsynced();
   void tear();
-  void persist(std::size_t from, std::span<const consensus::Entry> fresh);
+  // Makes the first count entries of the tail durable, in place of all that were from there on.
+  void persist(std::size_t from, std::size_t count);
 
   Rng rng_;
-  Image written_;
   Image durable_;
-  std::vector<std::uint64_t> sums_;
-  bool state_dirty_ = false;
-  bool snapshot_dirty_ = false;
-  std::optional<std::size_t> dirty_from_;
+  // Writes since the last sync. The tail replaces the durable entries from tail_from_ on.
+  std::optional<consensus::HardState> state_;
+  std::optional<consensus::Snapshot> snapshot_;
+  std::optional<std::size_t> tail_from_;
+  std::vector<consensus::Entry> tail_;
+  // Corrupted entries, with the checksum each was written with.
+  std::map<std::size_t, std::uint64_t> sums_;
   std::optional<Crash> armed_;
   bool crashed_ = false;
 };
