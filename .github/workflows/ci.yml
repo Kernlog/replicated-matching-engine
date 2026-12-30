@@ -87,6 +87,8 @@ jobs:
         mode: [release, lto, asan, tsan]
     env:
       PLATFORM: //buck2:${{ matrix.mode }}
+      # Main compiles what changed itself, so an object that is wrong all the same cannot last.
+      RME_DEP_FILES: ${{ github.event_name == 'pull_request' && 'on' || 'off' }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/buck2
@@ -114,6 +116,9 @@ jobs:
           run() { tools/buck2 run --target-platforms "$PLATFORM" "$@"; }
           run //tools:gen_log -- 1 10000000 "$log"
           { sha256sum "$log" | cut -d' ' -f1; run //tools:replay -- "$log"; } | tee replay-buck2.txt
+      - if: matrix.mode == 'release' && github.ref != 'refs/heads/main'
+        name: a new header is never missed
+        run: tools/check_dep_files.py
       - if: matrix.mode == 'release'
         name: fuzz targets still build
         run: "tools/buck2 build --target-platforms //buck2:fuzz //fuzz:"

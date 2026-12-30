@@ -35,7 +35,7 @@ class Storage {
   [[nodiscard]] const Disk& disk() const noexcept { return disk_; }
 
  private:
-  void stage(const consensus::Write& write);
+  void stage(consensus::Write& write);
 
   Disk disk_;
   std::vector<consensus::Write> queued_;

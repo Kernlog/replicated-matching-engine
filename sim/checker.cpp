@@ -26,6 +26,14 @@ std::string node_name(consensus::NodeId node) {
   return "node " + std::to_string(node.value());
 }
 
+// Where seq is in a list sorted by seq, or belongs. Unless one is missing, that is seq - 1.
+auto place_of(const auto& effects, std::uint64_t seq) {
+  if (seq > 0 && seq <= effects.size() && effects[seq - 1].first == seq) {
+    return effects.begin() + static_cast<std::ptrdiff_t>(seq - 1);
+  }
+  return std::ranges::lower_bound(effects, seq, {}, [](const auto& e) { return e.first; });
+}
+
 }  // namespace
 
 std::uint64_t entry_digest(const consensus::Entry& entry) {
@@ -214,7 +222,7 @@ void Checker::check_log_matching(const std::vector<const consensus::RaftLog*>& l
       for (consensus::Index index = shared; index > floor; index -= consensus::Index(1)) {
         const bool same_term = left.at(index).term == right.at(index).term;
         matched = matched || same_term;
-        if (matched && entry_digest(left.at(index)) != entry_digest(right.at(index))) {
+        if (matched && left.at(index) != right.at(index)) {
           fail("log matching: logs " + std::to_string(a + 1) + " and " + std::to_string(b + 1) +
                " agree on a later term but differ" + at(index));
           return;
@@ -229,8 +237,11 @@ void Checker::on_outcomes(consensus::Index index, std::span<const engine::Outcom
     if (outcome.result != engine::SessionResult::kApplied) {
       continue;
     }
-    const auto [it, inserted] = took_effect_.try_emplace({outcome.client, outcome.seq}, index);
-    if (!inserted && it->second != index) {
+    std::vector<Effect>& effects = took_effect_[outcome.client];
+    const auto it = place_of(effects, outcome.seq);
+    if (it == effects.end() || it->first != outcome.seq) {
+      effects.emplace(it, outcome.seq, index);
+    } else if (it->second != index) {
       fail("exactly-once: session " + std::to_string(outcome.client) + " seq " +
            std::to_string(outcome.seq) + " took effect at index " +
            std::to_string(it->second.value()) + " and" + at(index));
@@ -241,8 +252,9 @@ void Checker::on_outcomes(consensus::Index index, std::span<const engine::Outcom
 void Checker::check_acked(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& acked,
                           const std::vector<const consensus::RaftLog*>& logs) {
   for (const auto& [session, seq] : acked) {
-    const auto it = took_effect_.find({session, seq});
-    if (it == took_effect_.end()) {
+    const std::vector<Effect>& effects = took_effect_[session];
+    const auto it = place_of(effects, seq);
+    if (it == effects.end() || it->first != seq) {
       fail("durability: acked session " + std::to_string(session) + " seq " + std::to_string(seq) +
            " never took effect");
       return;

@@ -43,11 +43,27 @@ TOOLCHAIN_ID = attrs.default_only(attrs.string(default = read_config("rme", "too
 # but never uploads one: tools/record_passes.py does, for main, which runs them all every time.
 _REUSE_PASSES = read_config("rme", "reuse_passes", "false") == "true"
 
+def _with_header_names(name, kwargs):
+    """Puts the names of all headers a compile could find into its command, as a macro nothing uses.
+
+    Buck2 reuses an object while the headers its compile read stay the same, and does not notice a new
+    one that an include would now find first. tools/check_dep_files.py checks that this does.
+    """
+    # An include in quotes looks beside the source first, even for a file that no rule declares.
+    names = {"preprocessor_flags": list(kwargs.get("headers", [])) + glob(["**/*.h", "**/*.hpp"])}
+    if "exported_headers" in kwargs:
+        names["exported_preprocessor_flags"] = list(kwargs["exported_headers"])
+    target = "{}_{}".format(package_name().replace("/", "_"), name)
+    return kwargs | {
+        flag: kwargs.get(flag, []) + ["-DRME_{}_{}={}".format(flag, target, sha256(" ".join(sorted(found))))]
+        for flag, found in names.items()
+    }
+
 def rme_cxx_library(name, **kwargs):
-    native.cxx_library(name = name, archive_allow_cache_upload = True, **(_COMMON | kwargs))
+    native.cxx_library(name = name, archive_allow_cache_upload = True, **(_COMMON | _with_header_names(name, kwargs)))
 
 def rme_cxx_binary(name, **kwargs):
-    native.cxx_binary(name = name, **(_COMMON | kwargs))
+    native.cxx_binary(name = name, **(_COMMON | _with_header_names(name, kwargs)))
 
 def _pch_impl(ctx: AnalysisContext) -> list[Provider]:
     compiler = ctx.attrs._cxx_toolchain[CxxToolchainInfo].cxx_compiler_info

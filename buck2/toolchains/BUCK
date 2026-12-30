@@ -3,6 +3,7 @@ load("@prelude//toolchains:cxx.bzl", "system_cxx_toolchain")
 load("@prelude//toolchains:genrule.bzl", "system_genrule_toolchain")
 load("@prelude//toolchains:python.bzl", "system_python_bootstrap_toolchain")
 load("@prelude//toolchains:remote_test_execution.bzl", "remote_test_execution_toolchain")
+load(":dep_files.bzl", "cxx_toolchain_with_dep_files")
 
 _LINUX = host_info().os.is_linux
 _CXX = read_config("rme", "cxx", "clang++-18" if _LINUX else "clang++")
@@ -38,8 +39,14 @@ _MODE_LINK = select({
     "root//buck2:mode-tsan": _TSAN,
 })
 
-system_cxx_toolchain(
+cxx_toolchain_with_dep_files(
     name = "cxx",
+    base = ":cxx_base",
+    visibility = ["PUBLIC"],
+)
+
+system_cxx_toolchain(
+    name = "cxx_base",
     archiver = read_config("rme", "ar", "llvm-ar-18" if _LINUX else "ar"),
     c_flags = _TOOLCHAIN_ID + _ARCH + _MODE_COMPILE,
     compiler = _CC,
