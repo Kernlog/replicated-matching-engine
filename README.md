@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/Kernlog/replicated-matching-engine/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Kernlog/replicated-matching-engine/actions/workflows/ci.yml)
 [![chaos](https://github.com/Kernlog/replicated-matching-engine/actions/workflows/chaos.yml/badge.svg?branch=main)](https://github.com/Kernlog/replicated-matching-engine/actions/workflows/chaos.yml)
-[![release](https://img.shields.io/github/v/release/Kernlog/replicated-matching-engine?include_prereleases)](https://github.com/Kernlog/replicated-matching-engine/releases)
+[![release](https://github.com/Kernlog/replicated-matching-engine/actions/workflows/release.yml/badge.svg?event=push)](https://github.com/Kernlog/replicated-matching-engine/releases)
 
 A limit order book replicated across three nodes with Raft, written in C++20.
 
