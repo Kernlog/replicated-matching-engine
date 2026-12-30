@@ -39,6 +39,10 @@ NO_SANITIZERS = select({
 # good for the toolchain they came with.
 TOOLCHAIN_ID = attrs.default_only(attrs.string(default = read_config("rme", "toolchain_id", "")))
 
+# A pull request sets it to take a real-IO test's pass from the cache. Buck2 looks test runs up there
+# but never uploads one: tools/record_passes.py does, for main, which runs them all every time.
+_REUSE_PASSES = read_config("rme", "reuse_passes", "false") == "true"
+
 def rme_cxx_library(name, **kwargs):
     native.cxx_library(name = name, archive_allow_cache_upload = True, **(_COMMON | kwargs))
 
@@ -98,11 +102,13 @@ def _gtest_impl(ctx: AnalysisContext) -> list[Provider]:
             default_executor = None if ctx.attrs.deterministic else CommandExecutorConfig(
                 local_enabled = True,
                 network_access = "all",
+                remote_cache_enabled = _REUSE_PASSES,
                 remote_enabled = False,
             ),
+            env = {"RME_TOOLCHAIN_ID": ctx.attrs._toolchain_id},
             labels = ctx.attrs.labels,
             run_from_project_root = True,
-            supports_test_execution_caching = False,
+            supports_test_execution_caching = _REUSE_PASSES and not ctx.attrs.deterministic,
         ),
     ]
 
@@ -120,7 +126,8 @@ def rme_cxx_tests(srcs, deps, deterministic, **kwargs):
     """One gtest binary per source file, so an edit reruns only the files it can affect.
 
     deterministic: the result depends on nothing but the binary, so a pass may come from the cache.
-    Tests that touch real sockets, disks, threads or clocks must run every time.
+    Tests that touch real sockets, disks, threads or clocks run every time, except in a pull request
+    that did not change what they run.
     """
     for src in srcs:
         name = src.removesuffix(".cpp")

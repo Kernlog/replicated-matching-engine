@@ -1,7 +1,7 @@
 name: cross-check
 
 # What Buck2 checks on every pull request, once a day with CMake, Ubuntu's clang and vcpkg's builds of
-# the libraries.
+# the libraries. Also gcc with link-time optimization, which pull requests leave out.
 on:
   schedule:
     - cron: "41 6 * * *"
@@ -16,17 +16,22 @@ env:
   VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-cache
 
 jobs:
-  clang:
+  release:
+    name: release (${{ matrix.cxx }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        cxx: [clang++-18, g++-13]
     env:
-      CXX: clang++-18
+      CXX: ${{ matrix.cxx }}
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
         with:
-          cache-key: clang-release
+          cache-key: lto-${{ matrix.cxx }}
       - run: cmake --preset release
       - run: cmake --build --preset release
       - run: ctest --preset release
@@ -76,7 +81,7 @@ jobs:
       - run: run-clang-tidy-18 -p build/release -quiet
 
   report:
-    needs: [clang, asan, tsan, tidy]
+    needs: [release, asan, tsan, tidy]
     if: failure() && github.event_name == 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
