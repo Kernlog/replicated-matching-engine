@@ -96,8 +96,15 @@ jobs:
       - name: deterministic tests, cached
         run: tools/buck2 test --target-platforms "$PLATFORM" //tests/... --include deterministic
       # These wait on real clocks and disks, so they run one at a time instead of starving each other.
-      - name: real IO tests, never cached
-        run: tools/buck2 test -j 1 --target-platforms "$PLATFORM" //tests/... --include real_io
+      # A pull request takes the passes main recorded for binaries it did not change. Main runs them all,
+      # so that one that fails now and then cannot hide behind an old pass.
+      - name: real IO tests
+        run: >
+          tools/buck2 test -c rme.reuse_passes=${{ github.event_name == 'pull_request' }} -j 1
+          --target-platforms "$PLATFORM" //tests/... --include real_io
+      - if: github.ref == 'refs/heads/main'
+        name: record the passes
+        run: tools/buck2 log show | tools/record_passes.py http://127.0.0.1:9093
       - if: matrix.mode == 'lto'
         name: replay 10M commands
         shell: bash
