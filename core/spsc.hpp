@@ -1,5 +1,7 @@
 #pragma once
 
+#include <sched.h>
+
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -138,7 +140,7 @@ class SpscQueue {
       if (producer_.tail.load(std::memory_order_acquire) != head) {
         return;
       }
-      cpu_relax();
+      ::sched_yield();
     }
     producer_.tail.wait(head, std::memory_order_acquire);
   }

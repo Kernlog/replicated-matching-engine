@@ -10,7 +10,7 @@ import numpy as np
 
 KINDS = """intended sent client_ack gateway propose refuse ready taken release applied reply_out step_append step_ack
 commit queued written net_read recv_append recv_ack sync_start synced ack_pop gap sleep image image_end erased compact_end
-roll roll_end drop_segment drop_segment_end ack_write""".split()
+roll roll_end drop_segment drop_segment_end ack_write busy""".split()
 K = {name: i + 1 for i, name in enumerate(KINDS)}
 EVENT = np.dtype([("t", "<i8"), ("a", "<u8"), ("b", "<u8"), ("kind", "<u4"), ("who", "<u4")])
 
@@ -170,6 +170,9 @@ def counts(T, leader, paths, index):
               f"(works each {works.mean() if len(works) else 0:.2f}), client writes {per('ack_write'):.3f}; "
               f"refusals {len(inside('refuse'))}, sleeps {len(inside('sleep'))}, "
               f"core loops over 50 us {len(gaps)}, over 1 ms {int((gaps > 1e6).sum())}, longest {gaps.max() / 1e3 if len(gaps) else 0:.0f} us")
+        busy = inside("busy")
+        if len(busy) > 1:
+            print(f"    core busy {100 * (busy['a'][-1] - busy['a'][0]) / (busy['t'][-1] - busy['t'][0]):.0f}% of the time")
         for title, begin, end in (("snapshot image", "image", "image_end"), ("cut the log", "image_end", "erased"),
                                   ("copy the image, hand it over", "erased", "compact_end"), ("segment change", "roll", "roll_end"),
                                   ("segment removal", "drop_segment", "drop_segment_end")):

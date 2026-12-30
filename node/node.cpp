@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "core/assert.hpp"
+#include "core/probe.hpp"
 #include "io/affinity.hpp"
 #include "io/atomic_file.hpp"
 #include "io/fs.hpp"
@@ -143,20 +144,44 @@ void Node::run(const std::stop_token& stop) {
   Disk disk{this};
   Wire wire{this};
   Machine machine{this};
+  std::int64_t last_loop = probe::now();
+  std::uint64_t commit = 0;
+  std::uint64_t busy_ns = 0;
+  bool was_busy = false;
+  const auto note_commit = [&](std::uint64_t cause) {
+    if (raft_.commit().value() != commit) {
+      commit = raft_.commit().value();
+      probe::mark(probe::kCommit, commit, cause);
+    }
+  };
   while (!stop.stop_requested()) {
     bool busy = false;
     while (std::optional<consensus::Message> message = inbox_.try_pop()) {
       raft_.step(*message);
+      if (const auto* append = std::get_if<consensus::AppendRequest>(&message->body)) {
+        if (!append->entries.empty()) {
+          probe::mark(probe::kStepAppend, append->entries.back().index.value(), 0, config_.id.value());
+        }
+      } else if (const auto* ack = std::get_if<consensus::AppendResponse>(&message->body)) {
+        probe::mark(probe::kStepAck, ack->match.value(), 0, message->from.value());
+      }
+      note_commit(0);
       busy = true;
     }
     busy = propose_commands() || busy;
     const auto now = Clock::now();
+    if (const std::int64_t at = now.time_since_epoch().count(); at - last_loop > 50'000) {
+      probe::mark_at(at, probe::kGap, static_cast<std::uint64_t>(at - last_loop));
+    }
+    busy_ns += was_busy ? static_cast<std::uint64_t>(now.time_since_epoch().count() - last_loop) : 0;
+    last_loop = now.time_since_epoch().count();
     if (now >= next_snapshot_) {
       busy = serve_snapshot(now) || busy;
     }
     if (now >= next_tick) {
       tick();
       next_tick = std::max(next_tick + config_.tick, now);
+      probe::mark(probe::kBusy, busy_ns);
       report_refused_matches(now);
       busy = true;
     }
@@ -167,24 +192,32 @@ void Node::run(const std::stop_token& stop) {
       busy = true;
     }
     busy = readies_.release(raft_, disk, wire, machine) || busy;
+    note_commit(1);
     if (!storage_thread().full()) {
       readies_.compact(raft_, disk, consensus::Index(replica_.applied_index()),
                        {.entries = config_.snapshot_every, .bytes = config_.snapshot_every_bytes},
-                       [this] { return replica_.snapshot(); });
+                       [this] {
+                         probe::mark(probe::kImage, replica_.applied_index());
+                         std::vector<std::byte> image = replica_.snapshot();
+                         probe::mark(probe::kImageEnd, image.size());
+                         return image;
+                       });
     }
     finish_recovery();
     if (sent_) {
       transport_.flush();
       sent_ = false;
     }
+    was_busy = busy;
     if (busy) {
       publish();
       idle = 0;
     } else if (++idle == 1 && config_.publish_hash) {
       published_.replica_hash.store(replica_.hash(), std::memory_order_relaxed);
     } else if (config_.busy_poll || idle < kSpinsBeforeSleep) {
-      cpu_relax();
+      std::this_thread::yield();
     } else {
+      probe::mark(probe::kSleep, 0);
       std::this_thread::sleep_for(kIdleSleep);
     }
   }
@@ -212,8 +245,10 @@ bool Node::propose_commands() {
     }
     any = true;
     if (!raft_.propose(*deferred_) && raft_.role() == consensus::Role::kLeader) {
+      probe::mark(probe::kRefuse, 0);
       return any;
     }
+    probe::mark_record(probe::kPropose, *deferred_);
     deferred_.reset();
   }
 }

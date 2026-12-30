@@ -1,0 +1,13 @@
+diff --git a/consensus/raft.hpp b/consensus/raft.hpp
+index 971a913..34dd097 100644
+--- a/consensus/raft.hpp
++++ b/consensus/raft.hpp
+@@ -22,7 +22,7 @@ struct RaftConfig {
+   std::size_t max_entries_per_append = 64;
+   std::size_t max_entry_bytes = std::size_t{64} << 10U;
+   std::uint32_t max_inflight = 8;
+-  std::uint64_t max_uncommitted_entries = 256;
++  std::uint64_t max_uncommitted_entries = 4096;
+   bool pre_vote = true;
+   bool check_quorum = true;
+   // The node restarted without its durable state (disk lost or wiped), so it may have voted in

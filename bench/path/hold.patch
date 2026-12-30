@@ -1,0 +1,73 @@
+diff --git a/consensus/node.hpp b/consensus/node.hpp
+index 19c6ffe..2303f5e 100644
+--- a/consensus/node.hpp
++++ b/consensus/node.hpp
+@@ -68,8 +68,22 @@ class ReadyQueue {
+     }
+     held.seq = seq_;
+     held.snapshot = std::move(ready.snapshot);
+-    held.committed = std::move(ready.committed);
++    if (held.last) {
++      writes_.emplace_back(held.last->first, seq_);
++    }
+     held_.push_back(std::move(held));
++    if (!ready.committed.empty()) {
++      const Index last = ready.committed.back().index;
++      std::uint64_t seq = 0;
++      while (!writes_.empty() && writes_.front().first < last) {
++        seq = writes_.front().second;
++        writes_.pop_front();
++      }
++      if (!writes_.empty()) {
++        seq = writes_.front().second;
++      }
++      applies_.push_back(Apply{seq, std::move(ready.committed)});
++    }
+   }
+ 
+   // Lets go of everything whose writes are durable by now; false if there was nothing.
+@@ -91,11 +105,16 @@ class ReadyQueue {
+         machine.restore(*held.snapshot);
+         bytes_ = 0;
+       }
+-      for (const Entry& entry : held.committed) {
++      held_.pop_front();
++      stalled_ticks_ = 0;
++      released = true;
++    }
++    while (!applies_.empty() && applies_.front().seq <= synced) {
++      for (const Entry& entry : applies_.front().committed) {
+         machine.apply(entry);
+         bytes_ += sizeof(Entry) + entry.data.size();
+       }
+-      held_.pop_front();
++      applies_.pop_front();
+       stalled_ticks_ = 0;
+       released = true;
+     }
+@@ -106,8 +125,7 @@ class ReadyQueue {
+   // loyal while a stalled one keeps every client waiting for what they have long committed. Once
+   // nothing was let go for this long, it leaves the lead to them. True if it did.
+   bool tick(Raft& raft) {
+-    const bool waiting =
+-        std::ranges::any_of(held_, [](const Held& held) { return !held.committed.empty(); });
++    const bool waiting = !applies_.empty();
+     stalled_ticks_ = waiting ? stalled_ticks_ + 1 : 0;
+     return stalled_ticks_ >= kStalledTimeouts * raft.election_ticks() && raft.hand_over();
+   }
+@@ -158,10 +176,15 @@ class ReadyQueue {
+     std::optional<std::pair<Index, Term>> last;
+     std::vector<Message> replies;
+     std::optional<Snapshot> snapshot;
++  };
++  struct Apply {
++    std::uint64_t seq = 0;
+     std::vector<Entry> committed;
+   };
+ 
+   std::deque<Held> held_;
++  std::deque<Apply> applies_;
++  std::deque<std::pair<Index, std::uint64_t>> writes_;
+   std::uint64_t seq_ = 0;
+   std::uint64_t bytes_ = 0;
+   std::uint32_t stalled_ticks_ = 0;

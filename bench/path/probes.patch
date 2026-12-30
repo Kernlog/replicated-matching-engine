@@ -93,10 +93,10 @@ index a1bae97..835c3df 100644
  }
 diff --git a/core/probe.hpp b/core/probe.hpp
 new file mode 100644
-index 0000000..44a5c76
+index 0000000..a17bbbd
 --- /dev/null
 +++ b/core/probe.hpp
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,117 @@
 +#pragma once
 +
 +#include <fcntl.h>
@@ -147,6 +147,7 @@ index 0000000..44a5c76
 +  kDropSegment = 31,
 +  kDropSegmentEnd = 32,
 +  kAckWrite = 33,    // gateway: bytes written to a client
++  kBusy = 34,        // core: ns spent so far in loops that found something to do
 +};
 +
 +struct Event {
@@ -399,7 +400,7 @@ index 78480db..1b65d48 100644
      ++stats_.segments_removed;
    }
 diff --git a/node/node.cpp b/node/node.cpp
-index 7db48a4..fc10b26 100644
+index 7db48a4..772207d 100644
 --- a/node/node.cpp
 +++ b/node/node.cpp
 @@ -8,6 +8,7 @@
@@ -410,12 +411,14 @@ index 7db48a4..fc10b26 100644
  #include "io/affinity.hpp"
  #include "io/atomic_file.hpp"
  #include "io/fs.hpp"
-@@ -143,14 +144,34 @@ void Node::run(const std::stop_token& stop) {
+@@ -143,20 +144,44 @@ void Node::run(const std::stop_token& stop) {
    Disk disk{this};
    Wire wire{this};
    Machine machine{this};
 +  std::int64_t last_loop = probe::now();
 +  std::uint64_t commit = 0;
++  std::uint64_t busy_ns = 0;
++  bool was_busy = false;
 +  const auto note_commit = [&](std::uint64_t cause) {
 +    if (raft_.commit().value() != commit) {
 +      commit = raft_.commit().value();
@@ -441,11 +444,19 @@ index 7db48a4..fc10b26 100644
 +    if (const std::int64_t at = now.time_since_epoch().count(); at - last_loop > 50'000) {
 +      probe::mark_at(at, probe::kGap, static_cast<std::uint64_t>(at - last_loop));
 +    }
++    busy_ns += was_busy ? static_cast<std::uint64_t>(now.time_since_epoch().count() - last_loop) : 0;
 +    last_loop = now.time_since_epoch().count();
      if (now >= next_snapshot_) {
        busy = serve_snapshot(now) || busy;
      }
-@@ -167,10 +188,16 @@ void Node::run(const std::stop_token& stop) {
+     if (now >= next_tick) {
+       tick();
+       next_tick = std::max(next_tick + config_.tick, now);
++      probe::mark(probe::kBusy, busy_ns);
+       report_refused_matches(now);
+       busy = true;
+     }
+@@ -167,16 +192,23 @@ void Node::run(const std::stop_token& stop) {
        busy = true;
      }
      busy = readies_.release(raft_, disk, wire, machine) || busy;
@@ -463,7 +474,14 @@ index 7db48a4..fc10b26 100644
      }
      finish_recovery();
      if (sent_) {
-@@ -185,6 +212,7 @@ void Node::run(const std::stop_token& stop) {
+       transport_.flush();
+       sent_ = false;
+     }
++    was_busy = busy;
+     if (busy) {
+       publish();
+       idle = 0;
+@@ -185,6 +217,7 @@ void Node::run(const std::stop_token& stop) {
      } else if (config_.busy_poll || idle < kSpinsBeforeSleep) {
        cpu_relax();
      } else {
@@ -471,7 +489,7 @@ index 7db48a4..fc10b26 100644
        std::this_thread::sleep_for(kIdleSleep);
      }
    }
-@@ -212,8 +240,10 @@ bool Node::propose_commands() {
+@@ -212,8 +245,10 @@ bool Node::propose_commands() {
      }
      any = true;
      if (!raft_.propose(*deferred_) && raft_.role() == consensus::Role::kLeader) {

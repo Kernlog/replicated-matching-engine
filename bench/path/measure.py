@@ -17,6 +17,8 @@ import tempfile
 import time
 
 WARMUP = 2.0
+CALLS = ",".join("syscalls:sys_enter_" + name for name in """futex sendmsg sendto recvfrom recvmsg epoll_wait epoll_ctl
+timerfd_settime ioctl read write pwritev fdatasync fsync clock_nanosleep sched_yield mprotect madvise munmap mmap""".split())
 
 
 def read(path):
@@ -128,7 +130,7 @@ def main():
             command = {
                 "cpu": ["perf", "record", "-q", "-e", "cpu-clock", "-F", "1999", "-p", who, "-o", out, "--", "sleep", span],
                 "graph": ["perf", "record", "-q", "-e", "cpu-clock", "-F", "299", "--call-graph", "dwarf,8192", "-p", who, "-o", out, "--", "sleep", span],
-                "calls": ["perf", "trace", "-s", "-o", out, "-p", who, "--", "sleep", span],
+                "calls": ["perf", "stat", "--per-thread", "-x", ",", "-e", CALLS, "-o", out, "-p", who, "--", "sleep", span],
                 "sched": ["perf", "record", "-q", "-e", "sched:sched_switch,sched:sched_wakeup", "-a", "-k", "CLOCK_MONOTONIC", "-m", "4096", "-o", out, "--", "sleep", str(args.seconds - 1)],
             }[args.perf]
             perf = subprocess.run(["sudo", *command], capture_output=True, text=True)

@@ -11,6 +11,7 @@
 
 #include "consensus/concepts.hpp"
 #include "consensus/raft.hpp"
+#include "core/probe.hpp"
 
 namespace rme::consensus {
 
@@ -57,16 +58,24 @@ class ReadyQueue {
         held.replies.push_back(std::move(message));
       }
     }
+    const Index first = ready.entries.empty() ? Index(0) : ready.entries.front().index;
     if (ready.hard_state || ready.snapshot || !ready.entries.empty()) {
       if (!ready.entries.empty()) {
         held.last = {ready.entries.back().index, ready.entries.back().term};
       }
       storage.submit(Write{++seq_, ready.hard_state, ready.snapshot, std::move(ready.entries)});
     }
+    if (held.last) {
+      probe::mark(probe::kReady, first.value(), held.last->first.value());
+    }
     if (!raft.recovering() && !recovery_seq_) {
       recovery_seq_ = seq_;
     }
     held.seq = seq_;
+    if (!ready.committed.empty()) {
+      probe::mark(probe::kTaken, ready.committed.front().index.value(),
+                  ready.committed.back().index.value());
+    }
     held.snapshot = std::move(ready.snapshot);
     held.committed = std::move(ready.committed);
     held_.push_back(std::move(held));
@@ -85,15 +94,26 @@ class ReadyQueue {
         raft.persisted(held.last->first);
       }
       for (Message& message : held.replies) {
+        if (const auto* reply = std::get_if<AppendResponse>(&message.body)) {
+          probe::mark(probe::kReplyOut, reply->match.value());
+        }
         transport.send(std::move(message));
       }
       if (held.snapshot) {
         machine.restore(*held.snapshot);
         bytes_ = 0;
       }
+      if (!held.committed.empty()) {
+        probe::mark(probe::kRelease, held.committed.front().index.value(),
+                    held.committed.back().index.value());
+      }
       for (const Entry& entry : held.committed) {
         machine.apply(entry);
         bytes_ += sizeof(Entry) + entry.data.size();
+      }
+      if (!held.committed.empty()) {
+        probe::mark(probe::kApplied, held.committed.front().index.value(),
+                    held.committed.back().index.value());
       }
       held_.pop_front();
       stalled_ticks_ = 0;
@@ -134,6 +154,7 @@ class ReadyQueue {
       return false;
     }
     storage.submit(Write{++seq_, std::nullopt, raft.compact(applied, image()), {}});
+    probe::mark(probe::kCompactEnd, applied.value());
     bytes_ = 0;
     return true;
   }

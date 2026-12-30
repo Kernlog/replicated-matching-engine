@@ -1,0 +1,60 @@
+diff --git a/core/spsc.hpp b/core/spsc.hpp
+index 975887b..b0fc096 100644
+--- a/core/spsc.hpp
++++ b/core/spsc.hpp
+@@ -37,8 +37,8 @@ template <typename T>
+   requires std::is_nothrow_move_assignable_v<T> && std::is_nothrow_default_constructible_v<T>
+ class SpscQueue {
+  public:
+-  explicit SpscQueue(std::size_t capacity)
+-      : slots_(capacity), capacity_(capacity), mask_(capacity - 1) {
++  explicit SpscQueue(std::size_t capacity, bool sleeps = false)
++      : slots_(capacity), capacity_(capacity), mask_(capacity - 1), sleeps_(sleeps) {
+     RME_ASSERT(std::has_single_bit(capacity));
+   }
+ 
+@@ -146,7 +146,9 @@ class SpscQueue {
+  private:
+   void publish(std::uint64_t tail) noexcept {
+     producer_.tail.store(tail, std::memory_order_release);
+-    producer_.tail.notify_one();
++    if (sleeps_) {
++      producer_.tail.notify_one();
++    }
+   }
+ 
+   struct alignas(kFalseSharingRange) Producer {
+@@ -163,6 +165,7 @@ class SpscQueue {
+   std::vector<T> slots_;
+   std::size_t capacity_;
+   std::uint64_t mask_;
++  bool sleeps_;
+ };
+ 
+ }  // namespace rme
+diff --git a/io/storage_thread.cpp b/io/storage_thread.cpp
+index a433f13..666810d 100644
+--- a/io/storage_thread.cpp
++++ b/io/storage_thread.cpp
+@@ -18,7 +18,7 @@ StorageThread::StorageThread(DiskStorage& storage, std::function<void()> before_
+                              std::size_t capacity, std::optional<int> cpu)
+     : storage_(storage),
+       before_sync_(std::move(before_sync)),
+-      queue_(capacity),
++      queue_(capacity, true),
+       thread_([this, cpu] {
+         pin_this_thread(cpu);
+         run();
+diff --git a/md/publisher.hpp b/md/publisher.hpp
+index fd45aaa..881259d 100644
+--- a/md/publisher.hpp
++++ b/md/publisher.hpp
+@@ -46,7 +46,7 @@ class Publisher {
+ 
+   int fd_ = -1;
+   sockaddr_in destination_{};
+-  SpscQueue<Message> queue_{std::size_t{1} << 16U};
++  SpscQueue<Message> queue_{std::size_t{1} << 16U, true};
+   std::vector<Message> split_;
+   std::uint64_t dropped_ = 0;
+   PublisherStats stats_;

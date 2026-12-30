@@ -1,0 +1,59 @@
+diff --git a/core/spsc.hpp b/core/spsc.hpp
+index 975887b..a0e70c0 100644
+--- a/core/spsc.hpp
++++ b/core/spsc.hpp
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <sched.h>
++
+ #include <algorithm>
+ #include <atomic>
+ #include <bit>
+@@ -138,7 +140,7 @@ class SpscQueue {
+       if (producer_.tail.load(std::memory_order_acquire) != head) {
+         return;
+       }
+-      cpu_relax();
++      ::sched_yield();
+     }
+     producer_.tail.wait(head, std::memory_order_acquire);
+   }
+diff --git a/gateway/gateway.cpp b/gateway/gateway.cpp
+index 5386871..5ae9176 100644
+--- a/gateway/gateway.cpp
++++ b/gateway/gateway.cpp
+@@ -489,7 +489,7 @@ void Gateway::on_submit(const std::shared_ptr<Connection>& connection,
+   // There is no room for as long as the node cannot commit, which must not keep stop() waiting.
+   std::vector<std::byte> record(body.begin(), body.end());
+   while (!node_->try_submit(record) && !io_.stopped()) {
+-    cpu_relax();
++    ::sched_yield();
+   }
+ }
+ 
+diff --git a/node/node.cpp b/node/node.cpp
+index 7db48a4..7f64624 100644
+--- a/node/node.cpp
++++ b/node/node.cpp
+@@ -183,7 +183,7 @@ void Node::run(const std::stop_token& stop) {
+     } else if (++idle == 1 && config_.publish_hash) {
+       published_.replica_hash.store(replica_.hash(), std::memory_order_relaxed);
+     } else if (config_.busy_poll || idle < kSpinsBeforeSleep) {
+-      cpu_relax();
++      std::this_thread::yield();
+     } else {
+       std::this_thread::sleep_for(kIdleSleep);
+     }
+diff --git a/tools/loadgen.cpp b/tools/loadgen.cpp
+index 9d9a985..a787686 100644
+--- a/tools/loadgen.cpp
++++ b/tools/loadgen.cpp
+@@ -229,6 +229,7 @@ int run(const std::vector<rme::gateway::Endpoint>& endpoints, double rate, doubl
+       const auto intended =
+           start + std::chrono::duration_cast<Clock::duration>(interval * static_cast<double>(sent));
+       while (Clock::now() < intended) {
++        std::this_thread::yield();
+       }
+       if (!streams[sent % connections]->send(intended, intended >= measured_from)) {
+         break;

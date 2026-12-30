@@ -15,6 +15,7 @@
 #include <chrono>
 #include <utility>
 
+#include "core/probe.hpp"
 #include "io/affinity.hpp"
 #include "io/raft_codec.hpp"
 
@@ -29,6 +30,15 @@ constexpr auto kMaxRetry = std::chrono::milliseconds(500);
 constexpr std::size_t kMaxQueuedFrames = 4096;
 constexpr auto kReportEvery = std::chrono::seconds(5);
 constexpr auto kAcceptRetry = std::chrono::milliseconds(100);
+
+// 0 for what carries no entries and acknowledges none.
+std::uint64_t position(const consensus::Message& message) {
+  if (const auto* append = std::get_if<consensus::AppendRequest>(&message.body)) {
+    return append->entries.empty() ? 0 : append->entries.back().index.value();
+  }
+  const auto* ack = std::get_if<consensus::AppendResponse>(&message.body);
+  return ack == nullptr ? 0 : ack->match.value();
+}
 
 void configure(asio::ip::tcp::socket& socket) {
   asio::error_code ignored;
@@ -50,6 +60,8 @@ struct Transport::Peer {
   std::vector<std::vector<std::byte>> spare;
   std::vector<asio::const_buffer> buffers;
   bool connected = false;
+  std::uint64_t frames_queued = 0;
+  std::uint64_t frames_written = 0;
   std::chrono::steady_clock::time_point next_report;
 };
 
@@ -122,6 +134,7 @@ void Transport::drain() {
     encode_message(*message, scratch_);
     encode_frame(kRaftFrame, scratch_, frame);
     peer.queued.push_back(std::move(frame));
+    probe::mark(probe::kQueued, position(*message), ++peer.frames_queued, message->to.value());
     peer.wake.cancel();
   }
 }
@@ -174,6 +187,7 @@ asio::awaitable<void> Transport::serve(asio::ip::tcp::socket socket) {
       co_return;
     }
     decoder.commit(read);
+    probe::mark(probe::kNetRead, read);
     while (const std::optional<Frame> frame = decoder.next()) {
       if (frame->type != kRaftFrame) {
         report_version(*frame);
@@ -182,6 +196,10 @@ asio::awaitable<void> Transport::serve(asio::ip::tcp::socket socket) {
       std::optional<consensus::Message> message = decode_message(frame->body);
       if (!message || message->to != self_) {
         co_return;
+      }
+      if (const std::uint64_t at = position(*message); at != 0) {
+        const bool ack = std::holds_alternative<consensus::AppendResponse>(message->body);
+        probe::mark(ack ? probe::kRecvAck : probe::kRecvAppend, at, 0, message->from.value());
       }
       on_message_(std::move(*message));
     }
@@ -232,6 +250,8 @@ asio::awaitable<void> Transport::write_loop(Peer* peer) {
     }
     auto [error, written] = co_await asio::async_write(peer->socket, peer->buffers, kNoThrow);
     ++stats_.writes;
+    peer->frames_written += peer->writing.size();
+    probe::mark(probe::kWritten, peer->frames_written, written, peer->address.id.value());
     stats_.frames_sent += error ? 0 : peer->writing.size();
     for (std::vector<std::byte>& frame : peer->writing) {
       peer->spare.push_back(std::move(frame));
