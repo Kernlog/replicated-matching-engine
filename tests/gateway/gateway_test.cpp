@@ -789,7 +789,7 @@ TEST(Gateway, StopsWhileTheNodeHasNoRoomForCommands) {
     return true;
   };
   EXPECT_TRUE(LocalCluster::eventually([&] { return !answers(); }));
-  std::future<void> stopped = std::async(std::launch::async, [&] { gateway->stop(); });
+  const std::future<void> stopped = std::async(std::launch::async, [&] { gateway->stop(); });
   EXPECT_EQ(stopped.wait_for(std::chrono::seconds(20)), std::future_status::ready);
   held.store(false);
   held.notify_all();
