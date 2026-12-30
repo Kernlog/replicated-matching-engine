@@ -3,7 +3,8 @@
 #   tools/buck2 build //...        tools/buck2 test //tests/...
 #   tools/buck2 toolchain          lists what the toolchain adds to the cache's keys
 # RME_CACHE=off skips the cache. RME_CXX=clang++-18 builds with that clang instead of the pinned one.
-# RME_SALT=x starts an empty cache.
+# RME_SALT=x starts an empty cache. RME_DEP_FILES=on also takes an object from the cache if only headers
+# its compile did not read have changed.
 set -euo pipefail
 version=2026-12-15
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -91,6 +92,7 @@ if [ "${RME_CACHE:-on}" = off ]; then
   :
 elif python3 -c "$probe" "$address" 2>/dev/null; then
   args+=(-c rme.remote_cache=true)
+  [ "${RME_DEP_FILES:-off}" = off ] || args+=(-c rme.remote_dep_files=true)
 else
   echo "tools/buck2: no cache at $address, building without one" >&2
 fi
