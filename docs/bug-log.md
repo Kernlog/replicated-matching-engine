@@ -56,7 +56,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: node 1 applied a different entry at index 3079 than the committed one, and 15 client commands took effect twice, at 3079 and at 3081
 - Root cause: a leader cut off in term 72 kept replicating. Nodes 2 and 3 committed term 73 entries at 3079-3082; then node 3's disk was wiped and node 2 crashed. Recovering node 3 could not vote, but it still acknowledged node 1's conflicting term-72 entries, and node 1 counted those acks toward a majority and committed over term 73's entries
 - Fix: a recovering node marks its AppendEntries acks as recovering; the leader keeps replicating to it but leaves its match out of the commit quorum until recovery ends
-- Regression: `RecoveryTest.StaleLeaderCannotCommitThroughARecoveringFollower` (commit index reaches 6 without the fix, stays at 4 with it), `RecoveryTest.RecoveringFollowerMarksItsAcks`; seed 97276 passes
+- Regression: `RecoveryTest.StaleLeaderCannotCommitThroughARecoveringFollower` (commit index reaches 6 without the fix, stays at 4 with it), `RecoveryTest.RecoveringFollowerMarksItsAcks`; seeds 43, 251 and 291 in the sim suite reach the bug. Since snapshots leave at once seed 97276 no longer does
 
 ## B-009: node shutdown hangs once the gateway stops draining acks
 - Found by: TSan on #103; `Node.WipedFollowerRecoversAndClearsItsMarker` ran into the 1,500 s CTest timeout
@@ -218,3 +218,10 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Root cause: past the limit, the gateway closed whoever was served next, not whoever held the room
 - Fix: it closes the client that takes its replies slowest, by what has left the kernel for it since they were sent, until the rest is within the limit, and never the one being served
 - Regression: `GatewayLimits.AClientThatReadsGetsALargeResultWhileOthersHoldTheLimit`, `GatewayLimits.AClientOnASlowLinkOutlastsThoseThatTakeNothing`
+
+## B-032: a leader whose disk hangs piles up snapshots for a follower that waits for one
+- Found by: review of what a node keeps while its disk hangs, then a leader and a follower with an empty log in a test
+- Symptom: the follower gets no snapshot for as long as the leader's disk hangs, and the leader keeps one more copy of it every 8 election timeouts: 40 to 48 in 30 seconds. The largest snapshot is 38 MB, so that would be 1.5 GB
+- Root cause: a snapshot waited for the leader's own disk, but the heartbeats behind it did not. The follower answered them without having the snapshot, so the leader took it for lost and made another
+- Fix: a snapshot leaves at once, like AppendEntries. It holds only committed entries, and the leader's term was durable before it won, so nothing in it depends on what the disk has yet to write
+- Regression: `ReadyQueueTest.AFollowerGetsOneSnapshotWhileTheLeadersDiskHangs`, `ReadyQueueTest.AnInstalledSnapshotIsDurableBeforeTheNodeAsksForVotes`

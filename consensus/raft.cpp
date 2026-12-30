@@ -337,9 +337,9 @@ void Raft::probe_from(Progress& peer, Index next) {
 // Links are FIFO, so a follower that keeps answering heartbeats without acknowledging the snapshot
 // sent before them has lost it, while one still receiving it answers nothing. A tick counts once
 // however many answers it brings: a backlog of earlier heartbeats is answered in one burst. The
-// wait doubles because heartbeats can overtake a snapshot that waits for the leader's disk, up to a
-// bound, so a run of losses never puts off the next copy for long. Accepted limit: if snapshots
-// keep waiting longer than that bound and the leader compacts as often, the follower never has one.
+// wait doubles because the answers to those heartbeats keep coming for a round trip, which can take
+// longer than an election timeout, up to a bound, so a run of losses never puts off the next copy
+// for long. Over a round trip longer than that bound some copies are sent for nothing.
 bool Raft::snapshot_lost(Progress& peer) const {
   if (!std::exchange(peer.answered, false)) {
     return false;
