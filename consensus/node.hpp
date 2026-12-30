@@ -38,8 +38,10 @@ concept AsyncStorage = requires(S& storage, const S& reader, Write write) {
 
 // Carries what Raft hands out through storage that completes later. A vote or an acknowledged entry
 // must be durable before any message that depends on it leaves, so everything in a Ready is held
-// until its writes and all earlier ones are. Only the leader's AppendEntries depend on neither:
-// they leave at once, and the write overlaps the network round trip (Raft thesis 10.2.1).
+// until its writes and all earlier ones are. Only what a leader replicates depends on neither,
+// since its term was durable before it won. AppendEntries leave at once, and the write overlaps the
+// network round trip (Raft thesis 10.2.1). So do snapshots: they hold only committed entries, which
+// a majority has on disk whether or not the leader's snapshot file is written yet.
 class ReadyQueue {
  public:
   template <AsyncStorage S, Transport T>
@@ -47,7 +49,8 @@ class ReadyQueue {
     Ready ready = raft.ready();
     Held held;
     for (Message& message : ready.messages) {
-      if (std::holds_alternative<AppendRequest>(message.body)) {
+      if (std::holds_alternative<AppendRequest>(message.body) ||
+          std::holds_alternative<InstallSnapshot>(message.body)) {
         transport.send(std::move(message));
       } else {
         held.replies.push_back(std::move(message));

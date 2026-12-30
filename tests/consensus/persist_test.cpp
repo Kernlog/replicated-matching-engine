@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -350,6 +351,110 @@ TEST(ReadyQueueTest, EntriesDroppedByASnapshotDoNotCountTowardTheLeadersOwnMatch
   EXPECT_EQ(raft.commit(), Index(2));
   sync();
   EXPECT_EQ(raft.commit(), Index(3));
+}
+
+// Node 3 was away and has nothing. It returns once the leader has cut its log, when the leader's
+// disk hangs with a command still to write. Node 2 has everything.
+struct ReturningFollower {
+  Raft leader{config(1)};
+  Raft follower{config(3)};
+  ManualStorage storage{};
+  Recorder recorder{};
+  Recorder follower_disk{};
+  ReadyQueue queue{};
+  bool back = false;
+  int copies = 0;
+
+  ReturningFollower() {
+    while (leader.role() != Role::kCandidate) {
+      leader.tick();
+    }
+    leader.step({NodeId(2), NodeId(1), leader.term(), VoteResponse{true, false}});
+    for (int i = 0; i < 3; ++i) {
+      run();
+      storage.durable = storage.writes.size();
+    }
+    EXPECT_EQ(leader.applied(), leader.log().last_index());
+    EXPECT_TRUE(queue.compact(leader, storage, leader.applied(), {.entries = 1, .bytes = 1},
+                              [] { return std::vector<std::byte>{}; }));
+    EXPECT_TRUE(leader.propose(std::array{std::byte{1}}));
+    back = true;
+  }
+
+  static RaftConfig config(std::uint32_t id) {
+    return {.id = NodeId(id), .members = {NodeId(1), NodeId(2), NodeId(3)}, .pre_vote = false};
+  }
+
+  void run() {
+    while (leader.has_ready()) {
+      queue.take(leader, storage, recorder);
+    }
+    queue.release(leader, storage, recorder, recorder);
+    for (const Message& message : std::exchange(recorder.sent, {})) {
+      copies += std::holds_alternative<InstallSnapshot>(message.body) ? 1 : 0;
+      if (back && message.to == follower.id()) {
+        follower.step(message);
+      }
+    }
+    process_ready(follower, follower_disk, follower_disk, follower_disk);
+    for (const Message& message : std::exchange(follower_disk.sent, {})) {
+      leader.step(message);
+    }
+    leader.step({NodeId(2), NodeId(1), leader.term(),
+                 AppendResponse{true, leader.log().last_index(), Index(0), Term(0)}});
+  }
+};
+
+// For 30 seconds of 10 ms ticks.
+TEST(ReadyQueueTest, AFollowerGetsOneSnapshotWhileTheLeadersDiskHangs) {
+  ReturningFollower nodes;
+  const Index cut = nodes.leader.log().snapshot_index();
+  const std::uint64_t durable = nodes.storage.durable;
+  for (int tick = 0; tick < 3000; ++tick) {
+    nodes.leader.tick();
+    nodes.run();
+  }
+  EXPECT_EQ(nodes.leader.role(), Role::kLeader);
+  EXPECT_LT(durable, nodes.storage.writes.size());
+  EXPECT_EQ(nodes.storage.durable, durable);
+  EXPECT_EQ(nodes.follower.log().snapshot_index(), cut);
+  EXPECT_EQ(nodes.follower.log().last_index(), nodes.leader.log().last_index());
+  EXPECT_EQ(nodes.copies, 1);
+  // Nor does a copy leave once the disk is back, so none was kept.
+  nodes.storage.durable = nodes.storage.writes.size();
+  nodes.run();
+  EXPECT_EQ(nodes.copies, 1);
+}
+
+// What lets a leader send its snapshot before the disk has it: one it was sent itself is durable
+// before anybody can vote for it.
+TEST(ReadyQueueTest, AnInstalledSnapshotIsDurableBeforeTheNodeAsksForVotes) {
+  Raft raft(RaftConfig{.id = NodeId(1), .members = {NodeId(1), NodeId(2), NodeId(3)}});
+  ManualStorage storage;
+  Recorder recorder;
+  ReadyQueue queue;
+  raft.step({NodeId(2), NodeId(1), Term(1),
+             InstallSnapshot{Snapshot{Index(50), Term(1), {}}, Incarnation(0)}});
+  const auto run = [&] {
+    while (raft.has_ready()) {
+      queue.take(raft, storage, recorder);
+    }
+    queue.release(raft, storage, recorder, recorder);
+  };
+  run();
+  const std::uint64_t installed = storage.writes.size();
+  while (raft.role() == Role::kFollower) {
+    raft.tick();
+  }
+  run();
+  EXPECT_TRUE(recorder.sent.empty());
+  storage.durable = installed;
+  run();
+  EXPECT_EQ(std::ranges::count_if(recorder.sent,
+                                  [](const Message& message) {
+                                    return std::holds_alternative<VoteRequest>(message.body);
+                                  }),
+            2);
 }
 
 TEST(SelfAckTest, FollowersAloneFormAMajorityBeforeLeaderFsync) {

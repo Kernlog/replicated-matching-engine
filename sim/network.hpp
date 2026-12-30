@@ -25,8 +25,8 @@ struct NetworkConfig {
   // node that sent it or was meant to get it.
   std::uint32_t late = 0;
   Time late_by = Time(2000);
-  // How long a snapshot's transfer takes on top of its latency. Later messages pass it, as they do
-  // one that waits for the sender's disk, unless it blocks the link, as one does on a TCP stream.
+  // How long a snapshot's transfer takes on top of its latency. Later messages pass it, unless it
+  // blocks the link, as one does on a TCP stream.
   Time snapshot_transfer = Time(0);
   bool snapshots_block = false;
   bool partitions = false;

@@ -218,3 +218,10 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Root cause: past the limit, the gateway closed whoever was served next, not whoever held the room
 - Fix: it closes the client that takes its replies slowest, by what has left the kernel for it since they were sent, until the rest is within the limit, and never the one being served
 - Regression: `GatewayLimits.AClientThatReadsGetsALargeResultWhileOthersHoldTheLimit`, `GatewayLimits.AClientOnASlowLinkOutlastsThoseThatTakeNothing`
+
+## B-032: a leader whose disk hangs piles up snapshots for a follower that waits for one
+- Found by: review of what a node keeps while its disk hangs, then a leader and a follower with an empty log in a test
+- Symptom: the follower gets no snapshot for as long as the leader's disk hangs, and the leader keeps one more copy of it every 8 election timeouts: 40 to 48 in 30 seconds. The largest snapshot is 38 MB, so that would be 1.5 GB
+- Root cause: a snapshot waited for the leader's own disk, but the heartbeats behind it did not. The follower answered them without having the snapshot, so the leader took it for lost and made another
+- Fix: a snapshot leaves at once, like AppendEntries. It holds only committed entries, and the leader's term was durable before it won, so nothing in it depends on what the disk has yet to write
+- Regression: `ReadyQueueTest.AFollowerGetsOneSnapshotWhileTheLeadersDiskHangs`, `ReadyQueueTest.AnInstalledSnapshotIsDurableBeforeTheNodeAsksForVotes`
