@@ -429,32 +429,41 @@ TEST(ReadyQueueTest, AFollowerGetsOneSnapshotWhileTheLeadersDiskHangs) {
 // What lets a leader send its snapshot before the disk has it: one it was sent itself is durable
 // before anybody can vote for it.
 TEST(ReadyQueueTest, AnInstalledSnapshotIsDurableBeforeTheNodeAsksForVotes) {
-  Raft raft(RaftConfig{.id = NodeId(1), .members = {NodeId(1), NodeId(2), NodeId(3)}});
-  ManualStorage storage;
-  Recorder recorder;
-  ReadyQueue queue;
-  raft.step({NodeId(2), NodeId(1), Term(1),
-             InstallSnapshot{Snapshot{Index(50), Term(1), {}}, Incarnation(0)}});
-  const auto run = [&] {
-    while (raft.has_ready()) {
-      queue.take(raft, storage, recorder);
+  for (const bool pre_vote : {true, false}) {
+    Raft raft(RaftConfig{
+        .id = NodeId(1), .members = {NodeId(1), NodeId(2), NodeId(3)}, .pre_vote = pre_vote});
+    ManualStorage storage;
+    Recorder recorder;
+    ReadyQueue queue;
+    raft.step({NodeId(2), NodeId(1), Term(1),
+               InstallSnapshot{Snapshot{Index(50), Term(1), {}}, Incarnation(0)}});
+    const auto run = [&] {
+      while (raft.has_ready()) {
+        queue.take(raft, storage, recorder);
+      }
+      queue.release(raft, storage, recorder, recorder);
+    };
+    run();
+    const std::uint64_t installed = storage.writes.size();
+    while (raft.role() == Role::kFollower) {
+      raft.tick();
     }
-    queue.release(raft, storage, recorder, recorder);
-  };
-  run();
-  const std::uint64_t installed = storage.writes.size();
-  while (raft.role() == Role::kFollower) {
-    raft.tick();
+    run();
+    EXPECT_TRUE(recorder.sent.empty()) << "PreVote " << pre_vote;
+    const auto requests = [&] {
+      return std::ranges::count_if(recorder.sent, [&](const Message& message) {
+        const auto* request = std::get_if<VoteRequest>(&message.body);
+        return request != nullptr && request->pre_vote == pre_vote;
+      });
+    };
+    storage.durable = installed;
+    run();
+    // A real request also waits for its own term and vote.
+    EXPECT_EQ(requests(), pre_vote ? 2 : 0);
+    storage.durable = storage.writes.size();
+    run();
+    EXPECT_EQ(requests(), 2) << "PreVote " << pre_vote;
   }
-  run();
-  EXPECT_TRUE(recorder.sent.empty());
-  storage.durable = installed;
-  run();
-  EXPECT_EQ(std::ranges::count_if(recorder.sent,
-                                  [](const Message& message) {
-                                    return std::holds_alternative<VoteRequest>(message.body);
-                                  }),
-            2);
 }
 
 constexpr int kElectionTicks = 10;
