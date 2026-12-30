@@ -626,9 +626,18 @@ TEST_F(AuditTest, CompactingRunAcceptsAcksOfExpiredSessions) {
   for (std::uint64_t index = kEntries + 1; index <= last; ++index) {
     log_.push_back({Term(1), Index(index), EntryType::kNoop, {}});
   }
-  write(1, {.last = last, .compacted_at = {last}, .segment_bytes = std::uint64_t{64} << 20U});
-  std::filesystem::copy(node(1), node(2), std::filesystem::copy_options::recursive);
-  std::filesystem::copy(node(1), node(3), std::filesystem::copy_options::recursive);
+  // One log of a million entries is enough to replay, so the others only have the snapshot.
+  const Snapshot end = image(log_, last);
+  for (const int id : {1, 2, 3}) {
+    std::filesystem::create_directories(node(id));
+    io::DiskStorage storage(node(id), {.segment_bytes = std::uint64_t{64} << 20U});
+    storage.save(kState);
+    if (id == 1) {
+      append(storage, log_, 0, last);
+    }
+    storage.save_snapshot(end);
+    storage.sync();
+  }
   write_history();
   const Report report = audit(100);
   EXPECT_EQ(report.exit, kClean) << report.text;
