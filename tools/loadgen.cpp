@@ -17,7 +17,6 @@
 #include <thread>
 #include <vector>
 
-#include "core/probe.hpp"
 #include "gateway/client.hpp"
 #include "gateway/protocol.hpp"
 #include "io/frame.hpp"
@@ -77,8 +76,6 @@ class Stream {
                                     .client = session_, .seq = seq, .command = stream_.next()}),
                                 frame_);
     asio::error_code error;
-    rme::probe::mark_at(ns(intended), rme::probe::kIntended, seq, 0, static_cast<std::uint32_t>(session_));
-    rme::probe::mark(rme::probe::kSent, seq, 0, static_cast<std::uint32_t>(session_));
     asio::write(socket_, asio::buffer(frame_), error);
     return !error;
   }
@@ -87,7 +84,6 @@ class Stream {
   // both ends of the connection, and then its own writes never return.
   void read_until_closed() {
     while (const std::optional<rme::gateway::Ack> ack = next_ack()) {
-      rme::probe::mark(rme::probe::kClientAck, ack->seq, ack->index, static_cast<std::uint32_t>(ack->client));
       acked_.fetch_add(1, std::memory_order_release);
       applied_ += ack->result == rme::engine::SessionResult::kApplied ? 1U : 0U;
       const std::int64_t intended = intended_[ack->seq].load(std::memory_order_acquire);
@@ -233,7 +229,6 @@ int run(const std::vector<rme::gateway::Endpoint>& endpoints, double rate, doubl
       const auto intended =
           start + std::chrono::duration_cast<Clock::duration>(interval * static_cast<double>(sent));
       while (Clock::now() < intended) {
-        std::this_thread::yield();
       }
       if (!streams[sent % connections]->send(intended, intended >= measured_from)) {
         break;

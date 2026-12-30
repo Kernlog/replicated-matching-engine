@@ -22,7 +22,6 @@
 #include <utility>
 #include <vector>
 
-#include "core/probe.hpp"
 #include "io/frame.hpp"
 
 namespace rme::gateway {
@@ -486,12 +485,11 @@ void Gateway::on_submit(const std::shared_ptr<Connection>& connection,
     connection->closed = true;
     return;
   }
-  probe::mark_record(probe::kGateway, body);
   connection->in_flight.emplace_back(command->client, command->seq);
   // There is no room for as long as the node cannot commit, which must not keep stop() waiting.
   std::vector<std::byte> record(body.begin(), body.end());
   while (!node_->try_submit(record) && !io_.stopped()) {
-    ::sched_yield();
+    cpu_relax();
   }
 }
 
@@ -500,7 +498,6 @@ void Gateway::drain() {
   // would find a drain already posted and wait for the next one.
   drain_posted_.exchange(false, std::memory_order_acq_rel);
   while (std::optional<Ack> ack = acks_.try_pop()) {
-    probe::mark(probe::kAckPop, ack->seq, ack->index, static_cast<std::uint32_t>(ack->client));
     ring_bytes_.fetch_sub(event_bytes(ack->events), std::memory_order_relaxed);
     std::shared_ptr<Connection> connection;
     if (ack->result == engine::SessionResult::kRegistered) {
@@ -555,7 +552,6 @@ asio::awaitable<void> Gateway::write_loop(std::shared_ptr<Connection> connection
       return failed ? 0 : kSendChunk;
     };
     auto [error, written] = co_await asio::async_write(connection->socket, bytes, count, kNoThrow);
-    probe::mark(probe::kAckWrite, written);
     connection->passed_on = before + written;
     if (!acks) {
       connection->snapshot.reset();

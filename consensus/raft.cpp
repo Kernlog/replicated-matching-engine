@@ -7,7 +7,6 @@
 #include <variant>
 
 #include "core/assert.hpp"
-#include "core/probe.hpp"
 
 namespace rme::consensus {
 
@@ -174,7 +173,6 @@ bool Raft::has_ready() const noexcept {
 const Snapshot& Raft::compact(Index index, std::vector<std::byte> data) {
   RME_ASSERT(index > log_.snapshot_index() && index <= applied_);
   log_.compact(index);
-  probe::mark(probe::kErased, index.value());
   snapshot_ = Snapshot{index, log_.snapshot_term(), std::move(data)};
   return *snapshot_;
 }

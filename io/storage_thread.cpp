@@ -4,7 +4,6 @@
 #include <utility>
 
 #include "core/assert.hpp"
-#include "core/probe.hpp"
 #include "io/affinity.hpp"
 
 namespace rme::io {
@@ -58,8 +57,6 @@ void StorageThread::run() {
     queue_.wait();
     const std::size_t count = queue_.pop_n(batch);
     std::uint64_t last = 0;
-    std::uint64_t index = 0;
-    probe::mark(probe::kSyncStart, count);
     bool pending = false;
     bool stop = false;
     for (std::size_t i = 0; i < count; ++i) {
@@ -71,7 +68,6 @@ void StorageThread::run() {
       stage(work, pending);
       pending = true;
       last = work.seq;
-      index = work.entries.empty() ? index : work.entries.back().index.value();
       ++stats_.works;
       work = StorageWork{};
     }
@@ -82,7 +78,6 @@ void StorageThread::run() {
       storage_.sync();
       ++stats_.syncs;
       synced_.store(last, std::memory_order_release);
-      probe::mark(probe::kSynced, index);
     }
     if (stop) {
       return;

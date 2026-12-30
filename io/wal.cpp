@@ -12,7 +12,6 @@
 
 #include "codec/crc32c.hpp"
 #include "core/assert.hpp"
-#include "core/probe.hpp"
 #include "io/frame.hpp"
 #include "io/fs.hpp"
 
@@ -364,7 +363,6 @@ void Wal::flush() {
 // The full segment is synced before the next one exists, so a power loss can never keep records of
 // a later segment without those before them.
 void Wal::roll() {
-  probe::mark(probe::kRoll, sequence_);
   if (current_) {
     sync_data(current_->fd());
 #if defined(__linux__)
@@ -383,7 +381,6 @@ void Wal::roll() {
   sync_dir(dir_);
   offset_ = 0;
   synced_ = 0;
-  probe::mark(probe::kRollEnd, sequence_);
 }
 
 void Wal::sync() {
@@ -401,10 +398,8 @@ void Wal::sync() {
 void Wal::release() {
   while (!closed_.empty() && closed_.front().sequence < mark_sequence_ &&
          closed_.front().last_index < mark_index_.value()) {
-    probe::mark(probe::kDropSegment, 0);
     std::filesystem::remove(segment_path(dir_, closed_.front().sequence));
     sync_dir(dir_);
-    probe::mark(probe::kDropSegmentEnd, 0);
     closed_.erase(closed_.begin());
     ++stats_.segments_removed;
   }
