@@ -450,18 +450,19 @@ TEST(ReadyQueueTest, AnInstalledSnapshotIsDurableBeforeTheNodeAsksForVotes) {
     }
     run();
     EXPECT_TRUE(recorder.sent.empty()) << "PreVote " << pre_vote;
+    const auto requests = [&] {
+      return std::ranges::count_if(recorder.sent, [&](const Message& message) {
+        const auto* request = std::get_if<VoteRequest>(&message.body);
+        return request != nullptr && request->pre_vote == pre_vote;
+      });
+    };
     storage.durable = installed;
     run();
-    // A real request also waits for the term and the vote it is made in.
-    EXPECT_EQ(recorder.sent.empty(), !pre_vote);
+    // A real request also waits for its own term and vote.
+    EXPECT_EQ(requests(), pre_vote ? 2 : 0);
     storage.durable = storage.writes.size();
     run();
-    EXPECT_EQ(std::ranges::count_if(recorder.sent,
-                                    [&](const Message& message) {
-                                      const auto* request = std::get_if<VoteRequest>(&message.body);
-                                      return request != nullptr && request->pre_vote == pre_vote;
-                                    }),
-              2);
+    EXPECT_EQ(requests(), 2) << "PreVote " << pre_vote;
   }
 }
 
