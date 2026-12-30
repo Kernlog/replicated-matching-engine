@@ -14,12 +14,23 @@ _WARNINGS = [
     "-Werror",
 ]
 
-# The prelude's C++ rules never upload to the cache unless the target asks.
-_COMMON = {
-    "allow_cache_upload": True,
-    "compiler_flags": _WARNINGS,
-    "visibility": ["PUBLIC"],
-}
+def _use_pch(pch):
+    # clang-tidy takes what a precompiled header declares for our code, so tools/buck2 tidy goes without.
+    if not pch or read_config("rme", "pch", "true") == "false":
+        return []
+    return ["-Xclang", "-include-pch", "-Xclang", "$(location {})".format(pch)]
+
+def _common(pch = None, **kwargs):
+    return {
+        # The prelude's C++ rules never upload to the cache unless the target asks.
+        "allow_cache_upload": True,
+        # What ships goes without: a precompiled header moves initializers and functions around.
+        "compiler_flags": _WARNINGS + select({
+            "DEFAULT": _use_pch(pch),
+            "//buck2:mode-lto": [],
+        }),
+        "visibility": ["PUBLIC"],
+    } | kwargs
 
 # For code that needs Linux or its standard library; elsewhere //... skips it and its dependents.
 LINUX_ONLY = select({
@@ -60,40 +71,39 @@ def _with_header_names(name, kwargs):
     }
 
 def rme_cxx_library(name, **kwargs):
-    native.cxx_library(name = name, archive_allow_cache_upload = True, **(_COMMON | _with_header_names(name, kwargs)))
+    native.cxx_library(name = name, archive_allow_cache_upload = True, **_common(**_with_header_names(name, kwargs)))
 
 def rme_cxx_binary(name, **kwargs):
-    native.cxx_binary(name = name, **(_COMMON | _with_header_names(name, kwargs)))
+    native.cxx_binary(name = name, **_common(**_with_header_names(name, kwargs)))
 
 def _pch_impl(ctx: AnalysisContext) -> list[Provider]:
     compiler = ctx.attrs._cxx_toolchain[CxxToolchainInfo].cxx_compiler_info
     headers = cxx_merge_cpreprocessors(ctx.actions, [], cxx_inherited_preprocessor_infos(ctx.attrs.deps))
+    src = ctx.actions.write(ctx.label.name + ".hpp", ["#include <{}>".format(header) for header in ctx.attrs.headers])
     pch = ctx.actions.declare_output(ctx.label.name + ".pch")
     ctx.actions.run(
         # A precompiled header records absolute paths, which would tie its users' cached objects to
         # one directory. Clang trusts PWD if it names the current directory, and this name fits all.
         ["env", "PWD=/proc/self/cwd", compiler.compiler, compiler.compiler_flags, _WARNINGS]
         + [headers.set.project_as_args("args"), "-fpch-instantiate-templates", "-Xclang", "-fno-pch-timestamp"]
-        + ["-x", "c++-header", "-c", ctx.attrs.src, "-o", pch.as_output()],
+        + ["-x", "c++-header", "-c", src, "-o", pch.as_output()],
         category = "cxx_compile",
-        identifier = ctx.attrs.src.short_path,
+        identifier = src.short_path,
         allow_cache_upload = True,
     )
     # Clang looks for the original header again wherever the precompiled one is used.
-    return [DefaultInfo(pch.with_associated_artifacts([ctx.attrs.src]))]
+    return [DefaultInfo(pch.with_associated_artifacts([src]))]
 
 # The prelude's cxx_precompiled_header works for libraries only: binaries ignore it without a word.
+# Who uses one has to depend on its deps too: Clang wants every header in it to be there.
 rme_pch = rule(
     impl = _pch_impl,
     attrs = {
         "deps": attrs.list(attrs.dep()),
-        "src": attrs.source(),
+        "headers": attrs.list(attrs.string(), doc = "of deps only: a change to one recompiles every user"),
         "_cxx_toolchain": attrs.toolchain_dep(default = "toolchains//:cxx", providers = [CxxToolchainInfo]),
     },
 )
-
-# clang-tidy takes what a precompiled header declares for our code, so tools/buck2 tidy goes without.
-_TEST_PCH = [] if read_config("rme", "pch", "true") == "false" else ["-Xclang", "-include-pch", "-Xclang", "$(location //tests:test_pch)"]
 
 def _gtest_impl(ctx: AnalysisContext) -> list[Provider]:
     binary = ctx.attrs.binary[RunInfo]
@@ -105,7 +115,7 @@ def _gtest_impl(ctx: AnalysisContext) -> list[Provider]:
         ctx.actions.run(
             ["sh", "-c", '"$1" > "$2" 2>&1 || { cat "$2" >&2; exit 1; }', "--", binary, log.as_output()],
             category = "gtest",
-            env = {"RME_TOOLCHAIN_ID": ctx.attrs._toolchain_id},
+            env = {"RME_TOOLCHAIN_ID": ctx.attrs._toolchain_id} | ctx.attrs.env,
             allow_cache_upload = True,
         )
         command = ["cat", log]
@@ -121,7 +131,7 @@ def _gtest_impl(ctx: AnalysisContext) -> list[Provider]:
                 remote_cache_enabled = _REUSE_PASSES,
                 remote_enabled = False,
             ),
-            env = {"RME_TOOLCHAIN_ID": ctx.attrs._toolchain_id},
+            env = {"RME_TOOLCHAIN_ID": ctx.attrs._toolchain_id} | ctx.attrs.env,
             labels = ctx.attrs.labels,
             run_from_project_root = True,
             supports_test_execution_caching = _REUSE_PASSES and not ctx.attrs.deterministic,
@@ -133,17 +143,20 @@ _gtest = rule(
     attrs = {
         "binary": attrs.dep(providers = [RunInfo]),
         "deterministic": attrs.bool(),
+        "env": attrs.dict(attrs.string(), attrs.string()),
         "labels": attrs.list(attrs.string()),
         "_toolchain_id": TOOLCHAIN_ID,
     },
 )
 
-def rme_cxx_tests(srcs, deps, deterministic, **kwargs):
+def rme_cxx_tests(srcs, deps, deterministic, pch = "//tests:test_pch", shards = {}, **kwargs):
     """One gtest binary per source file, so an edit reruns only the files it can affect.
 
     deterministic: the result depends on nothing but the binary, so a pass may come from the cache.
     Tests that touch real sockets, disks, threads or clocks run every time, except in a pull request
     that did not change what they run.
+
+    shards: by name, how many targets share out the tests of a file that would keep the others waiting.
     """
     for src in srcs:
         name = src.removesuffix(".cpp")
@@ -151,12 +164,15 @@ def rme_cxx_tests(srcs, deps, deterministic, **kwargs):
             name = name + "_bin",
             srcs = [src],
             deps = deps + ["//third_party:gtest_main"],
-            compiler_flags = _WARNINGS + _TEST_PCH,
+            compiler_flags = _WARNINGS + _use_pch(pch),
             **kwargs
         )
-        _gtest(
-            name = name,
-            binary = ":{}_bin".format(name),
-            deterministic = deterministic,
-            labels = ["deterministic" if deterministic else "real_io"],
-        )
+        count = shards.get(name, 1)
+        for shard in range(count):
+            _gtest(
+                name = name if count == 1 else "{}_{}".format(name, shard),
+                binary = ":{}_bin".format(name),
+                deterministic = deterministic,
+                env = {} if count == 1 else {"GTEST_SHARD_INDEX": str(shard), "GTEST_TOTAL_SHARDS": str(count)},
+                labels = ["deterministic" if deterministic else "real_io"],
+            )

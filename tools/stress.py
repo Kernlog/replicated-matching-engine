@@ -84,8 +84,9 @@ def run_all(args):
     deadline = started + args.minutes * 60
     order = random.Random(args.seed)
 
+    # The first round ends late rather than leave a test out.
     def job(case):
-        if time.monotonic() > deadline:
+        if done and time.monotonic() > deadline:
             return None
         return run_once(cases[case])
 
@@ -93,7 +94,7 @@ def run_all(args):
     # changes every round.
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         done = 0
-        while done < args.runs and time.monotonic() < deadline:
+        while done < args.runs and (done == 0 or time.monotonic() < deadline):
             copies = min(args.jobs, args.runs - done)
             share = MAX_SHARE * args.jobs * (time.monotonic() - started)
             due = [case for case in sorted(cases) if results[case]["seconds"] <= share]
@@ -184,21 +185,23 @@ def report(args):
     if not totals:
         sys.exit(f"no results below {args.dir}")
     failed = sum(failures > 0 for _, failures, _ in totals.values())
+    missed = [f"{case} ({condition})" for (condition, case), (runs, _, _) in sorted(totals.items()) if runs == 0]
     print(f"{failed} of {len(totals)} test and condition pairs failed at least once.\n")
+    if missed:
+        print(f"{len(missed)} never ran: {', '.join(missed)}\n")
     print("| condition | test | runs | failures | rate | 95% upper bound | mean s |")
     print("|---|---|--:|--:|--:|--:|--:|")
     for (condition, case), (runs, failures, seconds) in sorted(
         totals.items(), key=lambda item: (-item[1][1] / max(item[1][0], 1), item[0])
     ):
         if runs == 0:
-            print(f"| {condition} | {case} | 0 | | | not run | |")
             continue
         bound = upper_bound(failures, runs)
         print(
             f"| {condition} | {case} | {runs} | {failures} | {failures / runs:.2%} "
             f"| {bound:.2%} | {seconds / runs:.2f} |"
         )
-    return 1 if failed or any(runs == 0 for runs, _, _ in totals.values()) else 0
+    return 1 if failed or missed else 0
 
 
 def main():

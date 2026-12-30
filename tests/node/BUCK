@@ -16,6 +16,7 @@ rme_cxx_library(
 rme_cxx_tests(
     srcs = glob(["*_test.cpp"]),
     deterministic = False,
+    pch = "//tests:asio_test_pch",
     deps = [
         ":cluster",
         "//codec:codec",

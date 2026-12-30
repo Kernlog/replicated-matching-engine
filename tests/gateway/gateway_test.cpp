@@ -207,7 +207,7 @@ TEST(Gateway, FollowerRedirectsToTheLeaderWithoutSubmitting) {
 }
 
 TEST(Gateway, RefusesClientsUntilItsNodeIsStarted) {
-  const io::TempDir dir;
+  const io::MemoryDir dir;
   Gateway gateway("127.0.0.1", 0);
   const auto connects = [&] {
     asio::io_context io;
@@ -254,7 +254,7 @@ struct StalledGateway : ::testing::Test {
         seq, engine::LentOutcome(to, seq, engine::SessionResult::kApplied, events));
   }
 
-  io::TempDir dir;
+  io::MemoryDir dir;
   Gateway gateway;
   std::optional<Wire> client;
   std::uint64_t session = 0;
@@ -344,7 +344,7 @@ TEST(Gateway, ClosingOtherSessionsConnectionsKeepsASessionsAcks) {
 }
 
 TEST(Gateway, QueuesNothingForASessionWhoseConnectionClosed) {
-  const io::TempDir dir;
+  const io::MemoryDir dir;
   Gateway gateway("127.0.0.1", 0);
   node::NodeConfig config;
   config.id = consensus::NodeId(1);
@@ -428,6 +428,26 @@ codec::ClientRecordBytes command(std::uint64_t session, std::uint64_t seq,
   return codec::encode(engine::ClientCommand{.client = session, .seq = seq, .command = body});
 }
 
+// Sells of one lot each, with ids from first_id on. Waiting for each ack before the next order
+// would cost a sync apiece.
+void rest_orders(Wire& wire, std::uint64_t session, std::uint64_t first_seq, std::uint64_t first_id,
+                 std::uint64_t count) {
+  constexpr std::uint64_t kBatch = 1000;
+  for (std::uint64_t from = 0; from < count; from += kBatch) {
+    const std::uint64_t to = std::min(from + kBatch, count);
+    std::vector<codec::ClientRecordBytes> batch;
+    for (std::uint64_t i = from; i < to; ++i) {
+      batch.push_back(
+          command(session, first_seq + i,
+                  engine::LimitOrder{OrderId(first_id + i), Side::kSell, Price(100), Qty(1)}));
+    }
+    ASSERT_EQ(wire.submit_all(batch), batch.size());
+    for (std::uint64_t i = from; i < to; ++i) {
+      ASSERT_EQ(wire.next_ack().seq, first_seq + i);
+    }
+  }
+}
+
 // Cancels of an unknown order: each is acked with one event, so every ack has the same size.
 std::vector<codec::ClientRecordBytes> cancels(std::uint64_t session, std::uint64_t count) {
   std::vector<codec::ClientRecordBytes> records;
@@ -485,19 +505,22 @@ class Reader {
 
 struct GatewayBacklog : ::testing::Test {
   GatewayBacklog()
-      : cluster(1, [this](std::uint32_t, node::Node& node, Gateway& started) {
-          gateway = &started;
-          node.on_entry([this](const consensus::Entry& entry, std::uint64_t) {
-            applied.fetch_add(entry.data.size() / codec::kClientRecordSize);
-          });
-          node.before_sync([this] {
-            if (disk_held.load()) {
-              waiting.store(true);
-              disk_held.wait(true);
-              waiting.store(false);
-            }
-          });
-        }) {
+      : cluster(
+            1,
+            [this](std::uint32_t, node::Node& node, Gateway& started) {
+              gateway = &started;
+              node.on_entry([this](const consensus::Entry& entry, std::uint64_t) {
+                applied.fetch_add(entry.data.size() / codec::kClientRecordSize);
+              });
+              node.before_sync([this] {
+                if (disk_held.load()) {
+                  waiting.store(true);
+                  disk_held.wait(true);
+                  waiting.store(false);
+                }
+              });
+            },
+            roomy()) {
     EXPECT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
   }
   void TearDown() override { release_disk(); }
@@ -528,6 +551,15 @@ struct GatewayBacklog : ::testing::Test {
   static codec::ClientRecordBytes buy(std::uint64_t session, std::uint64_t seq, std::uint64_t id) {
     return command(session, seq,
                    engine::MarketOrder{OrderId(1'000'000 + id), Side::kBuy, Qty(kFills)});
+  }
+
+  // While the disk is held nothing commits, and a core that keeps up makes an entry of each
+  // command. It takes 1,000 beyond what waits in its ring; the disk's queue would block it at
+  // 1,024.
+  static node::NodeConfig roomy() {
+    node::NodeConfig config;
+    config.raft.max_uncommitted_entries = 1000;
+    return config;
   }
 
   // What a node with a held disk surely takes in: the ring to its core has 8,192 slots.
@@ -586,11 +618,7 @@ TEST_F(GatewayBacklog, DisconnectsAClientWhoseFewCommandsOweTooMuch) {
   constexpr std::uint64_t kResends = 200;
   Wire maker(cluster.client_port(1));
   const std::uint64_t makers = maker.open_session(1);
-  for (std::uint64_t seq = 1; seq <= kMakers; ++seq) {
-    maker.submit(
-        command(makers, seq, engine::LimitOrder{OrderId(seq), Side::kSell, Price(100), Qty(1)}));
-    ASSERT_EQ(maker.next_ack().seq, seq);
-  }
+  ASSERT_NO_FATAL_FAILURE(rest_orders(maker, makers, 1, 1, kMakers));
   Wire greedy(cluster.client_port(1));
   const std::uint64_t session = greedy.open_session(2);
   const codec::ClientRecordBytes sweep =
@@ -649,8 +677,15 @@ TEST_F(GatewayBacklog, ReconnectLosesNoAckOfManySessions) {
   fill_book();
   auto old = std::make_unique<Wire>(cluster.client_port(1));
   std::vector<codec::ClientRecordBytes> window;
+  std::vector<codec::ClientRecordBytes> registrations;
   for (std::uint64_t nonce = 1; nonce <= kSessions; ++nonce) {
-    window.push_back(buy(old->open_session(nonce), 1, nonce));
+    registrations.push_back(codec::encode_register(nonce));
+  }
+  EXPECT_EQ(old->submit_all(registrations), kSessions);
+  for (std::uint64_t nonce = 1; nonce <= kSessions; ++nonce) {
+    const Ack ack = old->next_ack();
+    ASSERT_EQ(ack.seq, nonce);
+    window.push_back(buy(ack.client, 1, nonce));
   }
   EXPECT_EQ(old->submit_all(std::span(window).first(kAnswered)), kAnswered);
   // The maker's registration and orders, then this client's.
@@ -828,7 +863,7 @@ struct Limited {
     node->stop();
   }
 
-  io::TempDir dir;
+  io::MemoryDir dir;
   std::atomic<std::uint64_t> applied{0};
   Gateway gateway;
   std::unique_ptr<node::Node> node;
@@ -895,11 +930,7 @@ TEST(GatewayLimits, BoundsTheRepliesThatAllClientsLeaveUnread) {
   const Gateway& gateway = limited.gateway;
   Wire honest(gateway.port());
   const std::uint64_t session = honest.open_session(1);
-  for (std::uint64_t seq = 1; seq <= kMakers; ++seq) {
-    honest.submit(
-        command(session, seq, engine::LimitOrder{OrderId(seq), Side::kSell, Price(100), Qty(1)}));
-    ASSERT_EQ(honest.next_ack().seq, seq);
-  }
+  ASSERT_NO_FATAL_FAILURE(rest_orders(honest, session, 1, 1, kMakers));
   std::vector<std::unique_ptr<Wire>> deaf;
   deaf.push_back(std::make_unique<Wire>(gateway.port()));
   const codec::ClientRecordBytes sweep =
@@ -930,18 +961,8 @@ TEST(GatewayLimits, BoundsTheRepliesThatAllClientsLeaveUnread) {
 codec::ClientRecordBytes large_result(Wire& wire, std::uint64_t maker, std::uint64_t& seq,
                                       std::uint64_t orders) {
   const std::uint64_t first = 1'000'000 * (seq + 1);
-  for (std::uint64_t rested = 0; rested < orders;) {
-    std::vector<codec::ClientRecordBytes> batch;
-    for (; batch.size() < 1000 && rested < orders; ++rested) {
-      batch.push_back(
-          command(maker, ++seq,
-                  engine::LimitOrder{OrderId(first + rested), Side::kSell, Price(100), Qty(1)}));
-    }
-    EXPECT_EQ(wire.submit_all(batch), batch.size());
-    for (std::size_t i = 0; i < batch.size(); ++i) {
-      wire.next_ack();
-    }
-  }
+  rest_orders(wire, maker, seq + 1, first, orders);
+  seq += orders;
   const std::uint64_t taker = wire.open_session(1'000'000 + seq);
   const codec::ClientRecordBytes sweep =
       command(taker, 1,
@@ -1116,7 +1137,7 @@ TEST(GatewayLimits, AsksTheKernelToProbeIdleClients) {
     socklen_t size = sizeof value;
     return ::getsockopt(fd, level, name, &value, &size) == 0 ? value : -1;
   };
-  constexpr int kSeconds = Gateway::kSilentTimeout.count();
+  constexpr int kSeconds = GatewayLimits{}.silent_timeout.count();
   EXPECT_EQ(option(SOL_SOCKET, SO_KEEPALIVE), 1);
   EXPECT_EQ(option(IPPROTO_TCP, TCP_USER_TIMEOUT), kSeconds * 1000);
   // A probe has to go unanswered before the timeout can close the connection.
@@ -1125,7 +1146,7 @@ TEST(GatewayLimits, AsksTheKernelToProbeIdleClients) {
 }
 
 TEST(GatewayLimits, ClosesAConnectionWhoseClientTakesNothing) {
-  Limited limited(GatewayLimits{});
+  Limited limited(GatewayLimits{.silent_timeout = std::chrono::seconds(3)});
   Wire honest(limited.gateway.port());
   const std::uint64_t session = honest.open_session(1);
   Wire deaf(limited.gateway.port());
@@ -1133,7 +1154,7 @@ TEST(GatewayLimits, ClosesAConnectionWhoseClientTakesNothing) {
   const std::jthread sender([&] { deaf.submit_all(flood); });
   EXPECT_TRUE(LocalCluster::eventually([&] { return limited.gateway.paused() == 1; }));
   EXPECT_TRUE(LocalCluster::eventually([&] { return limited.gateway.clients() == 1; },
-                                       3 * Gateway::kSilentTimeout));
+                                       std::chrono::seconds(45)));
   EXPECT_TRUE(answers(honest, session, 1));
   deaf.hang_up();
 }
@@ -1144,17 +1165,7 @@ struct GatewaySnapshots : ::testing::Test {
     limited = std::make_unique<Limited>(limits);
     Wire maker(port());
     const std::uint64_t session = maker.open_session(1);
-    for (std::uint64_t seq = 1; seq <= kOrders;) {
-      std::vector<codec::ClientRecordBytes> orders;
-      for (; orders.size() < 1000; ++seq) {
-        orders.push_back(command(
-            session, seq, engine::LimitOrder{OrderId(seq), Side::kSell, Price(100), Qty(1)}));
-      }
-      ASSERT_EQ(maker.submit_all(orders), orders.size());
-      for (std::size_t i = 0; i < orders.size(); ++i) {
-        maker.next_ack();
-      }
-    }
+    ASSERT_NO_FATAL_FAILURE(rest_orders(maker, session, 1, 1, kOrders));
     maker.ask_snapshot();
     const FeedSnapshot snapshot = maker.next_snapshot();
     image = snapshot.image;
