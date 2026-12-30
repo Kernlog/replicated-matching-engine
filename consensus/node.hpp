@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <concepts>
 #include <cstdint>
 #include <deque>
@@ -92,9 +93,20 @@ class ReadyQueue {
         bytes_ += sizeof(Entry) + entry.data.size();
       }
       held_.pop_front();
+      stalled_ticks_ = 0;
       released = true;
     }
     return released;
+  }
+
+  // Call after every Raft::tick. A leader's heartbeats do not wait for its disk, so the others stay
+  // loyal while a stalled one keeps every client waiting for what they have long committed. Once
+  // nothing was let go for this long, it leaves the lead to them. True if it did.
+  bool tick(Raft& raft) {
+    const bool waiting =
+        std::ranges::any_of(held_, [](const Held& held) { return !held.committed.empty(); });
+    stalled_ticks_ = waiting ? stalled_ticks_ + 1 : 0;
+    return stalled_ticks_ >= kStalledTimeouts * raft.election_ticks() && raft.hand_over();
   }
 
   // Raft counts an entry as applied once it is handed out, but the machine applies it only when
@@ -139,6 +151,9 @@ class ReadyQueue {
   [[nodiscard]] std::uint64_t applied_bytes() const { return bytes_; }
 
  private:
+  // In election timeouts.
+  static constexpr std::uint32_t kStalledTimeouts = 10;
+
   struct Held {
     std::uint64_t seq = 0;
     std::optional<std::pair<Index, Term>> last;
@@ -150,6 +165,7 @@ class ReadyQueue {
   std::deque<Held> held_;
   std::uint64_t seq_ = 0;
   std::uint64_t bytes_ = 0;
+  std::uint32_t stalled_ticks_ = 0;
   // The last write recovery depended on, once Raft has left it.
   std::optional<std::uint64_t> recovery_seq_;
 };

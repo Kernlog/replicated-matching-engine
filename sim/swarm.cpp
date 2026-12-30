@@ -85,6 +85,14 @@ SimConfig swarm(std::uint64_t seed) {
     config.replica.max_sessions = 1 + limits.below(24);
     config.replica.max_result_events = 1 + limits.below(24);
   }
+  // Likewise. Long enough for a leader to hand over, and short enough to end well inside the heal
+  // window.
+  Rng hang(seed ^ 0x001B001B001B001BULL);
+  if (hang.chance(1, 4)) {
+    const std::uint64_t election = config.raft.election_ticks * config.tick_interval.value();
+    config.storage.hang_one_in = static_cast<std::uint32_t>(100 + hang.below(2000));
+    config.storage.max_hang = Time(std::min<std::uint64_t>(election * 40, 10'000));
+  }
   return config;
 }
 
@@ -104,7 +112,9 @@ std::string describe(const SimConfig& config) {
          " wipe=1/" + std::to_string(f.wipe_one_in) +
          " sync=" + std::to_string(config.storage.max_sync.value()) +
          " stall=" + std::to_string(config.storage.stall) + "x" +
-         std::to_string(config.storage.max_stall.value()) + " batch=1/" +
+         std::to_string(config.storage.max_stall.value()) + " hang=1/" +
+         std::to_string(config.storage.hang_one_in) + "x" +
+         std::to_string(config.storage.max_hang.value()) + " batch=1/" +
          std::to_string(config.storage.batch_one_in) +
          " clients=" + std::to_string(config.workload.clients.count) +
          " snapshot_every=" + std::to_string(config.workload.snapshot_every) +

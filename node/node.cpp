@@ -152,6 +152,9 @@ void Node::run(const std::stop_token& stop) {
     }
     if (now >= next_tick) {
       raft_.tick();
+      if (readies_.tick(raft_)) {
+        spdlog::warn("node {} gave up the lead: its disk has stalled", config_.id.value());
+      }
       next_tick = std::max(next_tick + config_.tick, now);
       report_refused_matches(now);
       busy = true;

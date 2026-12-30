@@ -41,6 +41,9 @@ struct StorageConfig {
   // Per mille of syncs that take up to max_stall instead.
   std::uint32_t stall = 0;
   Time max_stall = Time(1000);
+  // One in this many syncs hangs for up to max_hang, on one disk at a time; 0 turns it off.
+  std::uint32_t hang_one_in = 0;
+  Time max_hang = Time(0);
   // One in this many messages waits for the next event, so that one Ready covers both, as when the
   // core finds several in its inbox.
   std::uint32_t batch_one_in = 0;
@@ -181,6 +184,7 @@ class Cluster {
   std::vector<EngineMachine> machines_;
   std::vector<bool> up_;
   std::vector<Time> down_until_;
+  Time hangs_until_;
   std::vector<bool> lost_;
   // What a node held when it lost its disk: its earlier acks stay good for that until it votes.
   std::vector<Disk> lost_disks_;

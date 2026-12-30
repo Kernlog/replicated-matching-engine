@@ -225,6 +225,9 @@ void Cluster::on_tick(const Tick& tick) {
     return;
   }
   nodes_[i].tick();
+  if (queues_[i].tick(nodes_[i])) {
+    note(Situation::kStalledLeaderHandedOver);
+  }
   if (nodes_[i].role() == consensus::Role::kLeader) {
     if (healed_) {
       // Load stops once all have caught up: a follower that replicates no faster than the leader
@@ -371,6 +374,11 @@ bool Cluster::finish_sync(std::size_t i) {
 }
 
 Time Cluster::sync_time() {
+  if (queue_.now() >= hangs_until_ && roll(config_.storage.hang_one_in)) {
+    const Time takes(1 + rng_.below(config_.storage.max_hang.value()));
+    hangs_until_ = queue_.now() + takes;
+    return takes;
+  }
   if (config_.storage.max_sync == Time(0)) {
     return Time(0);
   }

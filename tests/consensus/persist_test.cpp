@@ -457,6 +457,235 @@ TEST(ReadyQueueTest, AnInstalledSnapshotIsDurableBeforeTheNodeAsksForVotes) {
             2);
 }
 
+constexpr int kElectionTicks = 10;
+// Long past any limit on how long a leader waits for its disk.
+constexpr int kLongStall = 1000 * kElectionTicks;
+
+// A leader whose followers answer every tick, over a disk that finishes only what the test says.
+struct SlowLeader {
+  Raft raft;
+  ManualStorage storage{};
+  Recorder recorder{};
+  ReadyQueue queue{};
+
+  explicit SlowLeader(std::uint32_t size)
+      : raft({.id = NodeId(1), .members = members(size), .pre_vote = false}) {
+    while (raft.role() != Role::kCandidate && raft.role() != Role::kLeader) {
+      raft.tick();
+    }
+    for (std::uint32_t id = 2; id <= size; ++id) {
+      raft.step({NodeId(id), NodeId(1), raft.term(), VoteResponse{true, false}});
+    }
+    EXPECT_EQ(raft.role(), Role::kLeader);
+    settle(others(size));
+  }
+
+  static std::vector<NodeId> members(std::uint32_t size) {
+    std::vector<NodeId> ids;
+    for (std::uint32_t id = 1; id <= size; ++id) {
+      ids.emplace_back(id);
+    }
+    return ids;
+  }
+
+  static std::vector<std::uint32_t> others(std::uint32_t size) {
+    std::vector<std::uint32_t> ids;
+    for (std::uint32_t id = 2; id <= size; ++id) {
+      ids.push_back(id);
+    }
+    return ids;
+  }
+
+  void run() {
+    while (raft.has_ready()) {
+      queue.take(raft, storage, recorder);
+    }
+    queue.release(raft, storage, recorder, recorder);
+  }
+
+  void acks(const std::vector<std::uint32_t>& from) {
+    for (const std::uint32_t id : from) {
+      raft.step({NodeId(id), NodeId(1), raft.term(),
+                 AppendResponse{true, raft.log().last_index(), Index(0), Term(0)}});
+    }
+    run();
+  }
+
+  void sync() {
+    storage.durable = storage.writes.size();
+    run();
+  }
+
+  void settle(const std::vector<std::uint32_t>& from) {
+    run();
+    acks(from);
+    sync();
+  }
+
+  void propose() {
+    ASSERT_TRUE(raft.propose(std::array{std::byte{1}}));
+    run();
+  }
+
+  void snapshot() {
+    ASSERT_TRUE(queue.compact(raft, storage, raft.applied(), {.entries = 1},
+                              [] { return std::vector<std::byte>{}; }));
+  }
+
+  // Ticks until it hands over, or limit. Those named answer each heartbeat.
+  int ticks_until_handed_over(const std::vector<std::uint32_t>& from, int limit) {
+    for (int tick = 1; tick <= limit; ++tick) {
+      raft.tick();
+      if (queue.tick(raft)) {
+        return tick;
+      }
+      acks(from);
+    }
+    return limit;
+  }
+};
+
+TEST(StalledDiskTest, LeaderHandsOverToThoseWhoCommittedWithoutIt) {
+  SlowLeader slow(3);
+  const Term term = slow.raft.term();
+  slow.propose();
+  slow.acks({2, 3});
+  const int ticks = slow.ticks_until_handed_over({2, 3}, kLongStall);
+  EXPECT_EQ(ticks, 10 * kElectionTicks);
+  EXPECT_EQ(slow.raft.role(), Role::kFollower);
+  EXPECT_EQ(slow.raft.term(), term);
+  // The heartbeats of its last tick still go out. After them nothing does until its disk is back,
+  // not even a request for votes, so it cannot take the lead again.
+  slow.run();
+  slow.recorder.sent.clear();
+  for (int tick = 0; tick < kLongStall; ++tick) {
+    slow.raft.tick();
+    EXPECT_FALSE(slow.queue.tick(slow.raft));
+    slow.run();
+  }
+  EXPECT_TRUE(slow.recorder.sent.empty());
+}
+
+TEST(StalledDiskTest, NothingIsForgottenByHandingOver) {
+  SlowLeader slow(3);
+  slow.propose();
+  slow.acks({2, 3});
+  slow.recorder.events.clear();
+  ASSERT_LT(slow.ticks_until_handed_over({2, 3}, kLongStall), kLongStall);
+  slow.run();
+  slow.recorder.sent.clear();
+  // It voted for itself in this term.
+  slow.raft.step({NodeId(3), NodeId(1), slow.raft.term(), VoteRequest{Index(100), Term(100)}});
+  EXPECT_EQ(std::ranges::count(slow.recorder.events, "apply"), 0);
+  slow.run();
+  slow.sync();
+  EXPECT_EQ(std::ranges::count(slow.recorder.events, "apply"), 1);
+  ASSERT_EQ(slow.recorder.sent.size(), 1U);
+  EXPECT_FALSE(std::get<VoteResponse>(slow.recorder.sent.front().body).granted);
+}
+
+// Entry 2 is synced, but it is applied only once the snapshot handed out before it is.
+TEST(StalledDiskTest, ASnapshotThatHangsCountsToo) {
+  SlowLeader slow(3);
+  slow.propose();
+  slow.sync();
+  slow.snapshot();
+  slow.acks({2, 3});
+  EXPECT_LT(slow.ticks_until_handed_over({2, 3}, kLongStall), kLongStall);
+}
+
+TEST(StalledDiskTest, LeaderStaysWhileItsVoteIsNeeded) {
+  SlowLeader slow(3);
+  slow.propose();
+  slow.sync();
+  slow.snapshot();
+  slow.acks({2});
+  ASSERT_EQ(slow.raft.commit(), slow.raft.log().last_index());
+  for (int tick = 0; tick < kLongStall; ++tick) {
+    slow.raft.tick();
+    ASSERT_FALSE(slow.queue.tick(slow.raft));
+    slow.acks({2});
+  }
+  EXPECT_EQ(slow.raft.role(), Role::kLeader);
+}
+
+// They answer, but do not have the entry yet, so its disk is not what clients wait for.
+TEST(StalledDiskTest, LeaderStaysWhileItWaitsForTheOthers) {
+  SlowLeader slow(3);
+  const Index held = slow.raft.log().last_index();
+  slow.propose();
+  for (int tick = 0; tick < kLongStall; ++tick) {
+    slow.raft.tick();
+    ASSERT_FALSE(slow.queue.tick(slow.raft));
+    for (const std::uint32_t id : {2U, 3U}) {
+      slow.raft.step(
+          {NodeId(id), NodeId(1), slow.raft.term(), AppendResponse{true, held, Index(0), Term(0)}});
+    }
+    slow.run();
+  }
+  EXPECT_EQ(slow.raft.role(), Role::kLeader);
+}
+
+// Its followers have it all, but one is rebuilding a lost disk and cannot vote.
+TEST(StalledDiskTest, ARecoveringFollowerCannotTakeOver) {
+  SlowLeader slow(3);
+  slow.propose();
+  slow.sync();
+  slow.snapshot();
+  const Index last = slow.raft.log().last_index();
+  for (int tick = 0; tick < kLongStall; ++tick) {
+    slow.raft.step({NodeId(3), NodeId(1), slow.raft.term(),
+                    AppendResponse{true, last, Index(0), Term(0), true}});
+    slow.acks({2});
+    slow.raft.tick();
+    ASSERT_FALSE(slow.queue.tick(slow.raft));
+  }
+  EXPECT_EQ(slow.raft.role(), Role::kLeader);
+}
+
+// Until it has its snapshot, nothing can be committed without the leader's disk.
+TEST(StalledDiskTest, HandsOverOnceAReturningFollowerHasItsSnapshot) {
+  ReturningFollower nodes;
+  int ticks = 0;
+  for (bool left = false; !left && ticks < kLongStall; ++ticks) {
+    nodes.leader.tick();
+    left = nodes.queue.tick(nodes.leader);
+    nodes.run();
+  }
+  EXPECT_LT(ticks, 11 * kElectionTicks);
+  EXPECT_EQ(nodes.leader.role(), Role::kFollower);
+  EXPECT_EQ(nodes.follower.log().last_index(), nodes.leader.commit());
+  EXPECT_EQ(nodes.copies, 1);
+}
+
+TEST(StalledDiskTest, ASingleNodeNeverStepsDown) {
+  SlowLeader slow(1);
+  slow.propose();
+  slow.sync();
+  slow.propose();
+  slow.storage.durable = slow.storage.writes.size();
+  slow.snapshot();
+  slow.run();
+  EXPECT_EQ(slow.ticks_until_handed_over({}, kLongStall), kLongStall);
+  EXPECT_EQ(slow.raft.role(), Role::kLeader);
+}
+
+// Every write takes nine election timeouts, and there is always the next.
+TEST(StalledDiskTest, ASlowDiskKeepsTheLead) {
+  SlowLeader slow(3);
+  for (int write = 0; write < 50; ++write) {
+    slow.propose();
+    slow.acks({2, 3});
+    const std::uint64_t handed_out = slow.storage.writes.size();
+    ASSERT_EQ(slow.ticks_until_handed_over({2, 3}, 9 * kElectionTicks), 9 * kElectionTicks);
+    slow.propose();
+    slow.acks({2, 3});
+    slow.storage.durable = handed_out;
+    slow.run();
+  }
+  EXPECT_EQ(slow.raft.role(), Role::kLeader);
+}
+
 TEST(SelfAckTest, FollowersAloneFormAMajorityBeforeLeaderFsync) {
   Raft raft = leader_of_three();
   const std::array command{std::byte{1}};
