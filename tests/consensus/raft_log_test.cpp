@@ -2,10 +2,36 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
+#include <new>
+#include <utility>
 #include <vector>
+
+namespace {
+
+std::size_t frees = 0;  // NOLINT(*-avoid-non-const-global-variables)
+
+}  // namespace
+
+void* operator new(std::size_t size) {
+  if (void* memory = std::malloc(size)) {
+    return memory;
+  }
+  throw std::bad_alloc();
+}
+
+void operator delete(void* memory) noexcept {
+  frees += memory != nullptr ? 1 : 0;
+  std::free(memory);
+}
+
+void operator delete(void* memory, [[maybe_unused]] std::size_t size) noexcept {
+  operator delete(memory);
+}
 
 namespace rme::consensus {
 namespace {
@@ -95,6 +121,51 @@ TEST(RaftLogTest, SliceClampsToLogAndLimit) {
   EXPECT_EQ(log.slice(Index(3), 10).size(), 2U);
   EXPECT_TRUE(log.slice(Index(5), 10).empty());
   EXPECT_TRUE(log.slice(Index(0), 10).empty());
+}
+
+TEST(RaftLogTest, ACutFreesItsEntriesOverTheAppendsThatFollow) {
+  RaftLog log;
+  const std::vector<std::byte> small(64);
+  const auto freed_by = [](auto action) {
+    const std::size_t before = frees;
+    action();
+    return frees - before;
+  };
+  std::size_t most = 0;
+  std::size_t total = 0;
+  for (int cut = 0; cut < 3; ++cut) {
+    for (int i = 0; i < 1000; ++i) {
+      std::vector<std::byte> data = small;
+      const std::size_t freed =
+          freed_by([&] { log.append(Term(1), EntryType::kCommand, std::move(data)); });
+      if (cut != 0) {
+        most = std::max(most, freed);
+        total += freed;
+      }
+    }
+    log.mark_stable(log.last_index());
+    EXPECT_LE(freed_by([&] { log.compact(log.last_index() - Index(10)); }), 2U);
+  }
+  EXPECT_LE(most, 3U);
+  EXPECT_GE(total, 1980U);
+}
+
+// Large entries behind small ones, so that two for each one added would let the bytes pile up.
+TEST(RaftLogTest, DroppedEntriesAreFreedFasterThanBytesAreAdded) {
+  RaftLog log;
+  for (int i = 0; i < 100; ++i) {
+    log.append(Term(1), EntryType::kCommand, std::vector<std::byte>(64'000));
+  }
+  for (int i = 0; i < 6400; ++i) {
+    log.append(Term(1), EntryType::kCommand, std::vector<std::byte>(1000));
+  }
+  log.mark_stable(log.last_index());
+  log.compact(log.last_index());
+  const std::size_t before = frees;
+  for (int i = 0; i < 110; ++i) {
+    log.append(Term(1), EntryType::kCommand, std::vector<std::byte>(64'000));
+  }
+  EXPECT_GE(frees - before, 6500U);
 }
 
 TEST(RaftLogDeathTest, MergeRequiresContiguousEntries) {

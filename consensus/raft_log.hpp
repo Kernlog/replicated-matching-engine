@@ -45,11 +45,17 @@ class RaftLog {
 
  private:
   void truncate_after(Index index);
+  // Takes the entries up to index out of the log.
+  void drop_to(Index index);
+  // Frees entries taken out earlier: two for every one added, and at least twice its bytes. Freeing
+  // 100,000 at once would hold the core for milliseconds, and this way none are left by the next cut.
+  void free_dropped(const Entry& added) noexcept;
   [[nodiscard]] std::size_t offset(Index index) const noexcept {
     return (index - snapshot_index_).value() - 1;
   }
 
   std::vector<Entry> entries_;
+  std::vector<Entry> dropped_;
   Index snapshot_index_;
   Term snapshot_term_;
   Index stable_;
