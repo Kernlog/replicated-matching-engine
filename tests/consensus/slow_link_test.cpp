@@ -240,15 +240,16 @@ TEST(SlowLinkTest, NothingLostStaysLostOnAnIdleLeader) {
   for (const std::uint64_t interval : {0U, 6U, 7U, 100U}) {
     for (const int reply_ticks : {0, 1, 2, 3, 2 * kElectionTicks}) {
       for (const int away : {1, 2, 3, 4, 60, 700}) {
+        SlowLink back({.entries = interval}, 0, 4 * kEntryBytes);
+        back.reply_ticks = reply_ticks;
+        back.connected = true;
+        back.run(20);
+        back.disconnect();
+        back.run(away);
+        back.connected = true;
         for (int second = 1; second <= 30; ++second) {
-          SlowLink slow({.entries = interval}, 0, 4 * kEntryBytes);
-          slow.reply_ticks = reply_ticks;
-          slow.connected = true;
-          slow.run(20);
-          slow.disconnect();
-          slow.run(away);
-          slow.connected = true;
-          slow.run(second);
+          back.run(1);
+          SlowLink slow = back;
           slow.disconnect();
           slow.connected = true;
           slow.run(60 * kElectionTicks, false);

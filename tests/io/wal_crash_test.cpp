@@ -27,6 +27,8 @@ using consensus::Index;
 using consensus::Term;
 
 constexpr std::size_t kSector = 512;
+// The default is 64 MB, and every open reads all of it.
+constexpr WalOptions kSmall{.segment_bytes = std::uint64_t{1} << 16U};
 
 std::vector<Entry> run(std::uint64_t term, std::uint64_t from, std::uint64_t to) {
   std::vector<Entry> out;
@@ -58,7 +60,7 @@ struct Images {
 
 // The segment after batch a is synced, and after batch b is written in full.
 Images images(const std::vector<Entry>& a, const std::vector<Entry>& b, WalOptions options) {
-  const TempDir dir;
+  const MemoryDir dir;
   Images out;
   Wal wal(dir.path(), options);
   wal.append(a);
@@ -76,7 +78,7 @@ Images images(const std::vector<Entry>& a, const std::vector<Entry>& b, WalOptio
 // that follow survive a second reopen without stale bytes coming back.
 void expect_recovers(const std::vector<std::byte>& image, const std::vector<Entry>& a,
                      const std::vector<Entry>& b, WalOptions options) {
-  const TempDir dir;
+  const MemoryDir dir;
   write_bytes(segment_path(dir.path(), 1), image);
   std::size_t kept = 0;
   {
@@ -154,14 +156,14 @@ TEST(WalCrash, LostTailBeforeAPersistedNextSegmentIsRefused) {
 TEST(WalCrash, FlippedBitInSyncedDataFailsStop) {
   const TempDir dir;
   {
-    Wal wal(dir.path());
+    Wal wal(dir.path(), kSmall);
     wal.append(run(1, 1, 50));
     wal.sync();
   }
   std::vector<std::byte> bytes = read_file(segment_path(dir.path(), 1));
   bytes[700] ^= std::byte{0x04};
   write_bytes(segment_path(dir.path(), 1), bytes);
-  EXPECT_THROW(Wal{dir.path()}, std::runtime_error);
+  EXPECT_THROW(Wal(dir.path(), kSmall), std::runtime_error);
 }
 
 // A crash right after a roll leaves an empty segment. A later, smaller record would have fit in the
@@ -171,7 +173,7 @@ TEST(WalCrash, CrashAnywhereInARollKeepsWhatIsSyncedAfterwards) {
   const WalOptions options{.segment_bytes = 1024};
   Rng rng(11);
   for (std::uint64_t held = 14; held <= 24; ++held) {
-    const TempDir dir;
+    const MemoryDir dir;
     Wal wal(dir.path(), options);
     wal.append(run(1, 1, held));
     wal.sync();
@@ -182,7 +184,7 @@ TEST(WalCrash, CrashAnywhereInARollKeepsWhatIsSyncedAfterwards) {
     for (std::size_t i = 0; i < points.size(); ++i) {
       for (const Disk& disk : {points[i], points[i].power_loss(rng)}) {
         SCOPED_TRACE("held " + std::to_string(held) + " write point " + std::to_string(i));
-        const TempDir crashed;
+        const MemoryDir crashed;
         disk.write_to(crashed.path());
         std::vector<Entry> expected;
         {
@@ -215,7 +217,7 @@ TEST(WalCrash, PowerLossDuringARollKeepsAWholePrefix) {
       log.push_back(Entry{Term(1), Index(i), EntryType::kCommand,
                           std::vector<std::byte>(rng.below(2) == 0 ? 480 : 2016, std::byte{1})});
     }
-    const TempDir dir;
+    const MemoryDir dir;
     Wal wal(dir.path(), options);
     wal.append(std::span(log).first(2));
     wal.sync();
@@ -223,7 +225,7 @@ TEST(WalCrash, PowerLossDuringARollKeepsAWholePrefix) {
            wal.append(std::span(log).subspan(2));
            wal.sync();
          })) {
-      const TempDir crashed;
+      const MemoryDir crashed;
       point.power_loss(rng).write_to(crashed.path());
       std::unique_ptr<Wal> reopened;
       ASSERT_NO_THROW(reopened = std::make_unique<Wal>(crashed.path(), options));
