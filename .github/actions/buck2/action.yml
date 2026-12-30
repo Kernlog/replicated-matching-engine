@@ -32,6 +32,12 @@ runs:
         SHA256: 6a6b64666c2238ec6b49b7b29f5e41e4149de09417a0028897c9bffe40376876
         CACHE: ${{ runner.temp }}/build-cache
       run: |
+        # Most of a large cache is what older commits built, and every job downloads all of it. So main's
+        # checks, which save it, build from nothing once it is large.
+        mkdir -p "$CACHE"
+        if [ "$GITHUB_REF $GITHUB_WORKFLOW" = "refs/heads/main ci" ] && [ "$(du -sm "$CACHE" | cut -f1)" -gt 500 ]; then
+          rm -rf "$CACHE"
+        fi
         curl -fsSL --retry 3 -o "$RUNNER_TEMP/bazel-remote" \
           "https://github.com/buchgr/bazel-remote/releases/download/v$VERSION/bazel-remote-$VERSION-linux-amd64"
         echo "$SHA256  $RUNNER_TEMP/bazel-remote" | sha256sum -c
