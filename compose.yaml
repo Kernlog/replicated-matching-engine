@@ -1,3 +1,4 @@
+# Three nodes on one disk stall together, so they wait 500 ms for a leader and not the usual 100.
 x-node: &node
   build: .
   image: ${RME_IMAGE:-rme-node:local}
@@ -14,19 +15,19 @@ services:
   node1:
     <<: *node
     hostname: node1
-    command: [--id=1, --data-dir=/data, --client-port=7000, "--snapshot-every=${SNAPSHOT_EVERY:-100000}", --member=node1:7100, --member=node2:7100, --member=node3:7100]
+    command: [--id=1, --data-dir=/data, --client-port=7000, "--snapshot-every=${SNAPSHOT_EVERY:-100000}", "--election-ticks=${ELECTION_TICKS:-50}", --member=node1:7100, --member=node2:7100, --member=node3:7100]
     ports: ["7001:7000"]
     volumes: [node1:/data]
   node2:
     <<: *node
     hostname: node2
-    command: [--id=2, --data-dir=/data, --client-port=7000, "--snapshot-every=${SNAPSHOT_EVERY:-100000}", --member=node1:7100, --member=node2:7100, --member=node3:7100]
+    command: [--id=2, --data-dir=/data, --client-port=7000, "--snapshot-every=${SNAPSHOT_EVERY:-100000}", "--election-ticks=${ELECTION_TICKS:-50}", --member=node1:7100, --member=node2:7100, --member=node3:7100]
     ports: ["7002:7000"]
     volumes: [node2:/data]
   node3:
     <<: *node
     hostname: node3
-    command: [--id=3, --data-dir=/data, --client-port=7000, "--snapshot-every=${SNAPSHOT_EVERY:-100000}", --member=node1:7100, --member=node2:7100, --member=node3:7100]
+    command: [--id=3, --data-dir=/data, --client-port=7000, "--snapshot-every=${SNAPSHOT_EVERY:-100000}", "--election-ticks=${ELECTION_TICKS:-50}", --member=node1:7100, --member=node2:7100, --member=node3:7100]
     ports: ["7003:7000"]
     volumes: [node3:/data]
 
