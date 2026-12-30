@@ -84,10 +84,13 @@ class LocalCluster {
     config.data_dir = dirs_[id - 1].path();
     config.listen_host = "127.0.0.1";
     config.tick = std::chrono::milliseconds(5);
-    config.publish_hash = true;
+    // A node alone has nobody to agree with, and hashing a large book after each command takes far
+    // longer than the command. Nor can it lose its place, so it need not wait long to take it.
+    const bool alone = members_.size() == 1;
+    config.publish_hash = !alone;
     // Half a second without a heartbeat. A busy machine pauses threads for longer than the default
     // 50 ms, and what a test sent to a leader that lost its place is dropped.
-    config.raft.election_ticks = 100;
+    config.raft.election_ticks = alone ? 10 : 100;
     auto& sink = outcomes_[id - 1];
     gateways_[id - 1] = std::make_unique<gateway::Gateway>("127.0.0.1", client_ports_[id - 1]);
     nodes_[id - 1] = std::make_unique<Node>(
@@ -161,12 +164,6 @@ class LocalCluster {
   }
 
  private:
-  // In memory, where a sync is free: a sync slower than an election timeout costs the leader its
-  // quorum, and these tests need one leader to stay. tests/io covers real disks.
-  struct MemoryDir : io::TempDir {
-    MemoryDir() : TempDir("/dev/shm") {}
-  };
-
   struct Sink {
     std::mutex mutex;
     std::vector<Recorded> recorded;
@@ -176,7 +173,9 @@ class LocalCluster {
   NodeConfig base_;
   std::vector<io::PeerAddress> members_;
   std::vector<std::uint16_t> client_ports_;
-  std::vector<MemoryDir> dirs_;
+  // A sync slower than an election timeout costs the leader its quorum, and these tests need one
+  // leader to stay. tests/io covers real disks.
+  std::vector<io::MemoryDir> dirs_;
   std::vector<Sink> outcomes_;
   std::vector<std::unique_ptr<gateway::Gateway>> gateways_;
   std::vector<std::unique_ptr<Node>> nodes_;

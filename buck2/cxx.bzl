@@ -105,7 +105,7 @@ def _gtest_impl(ctx: AnalysisContext) -> list[Provider]:
         ctx.actions.run(
             ["sh", "-c", '"$1" > "$2" 2>&1 || { cat "$2" >&2; exit 1; }', "--", binary, log.as_output()],
             category = "gtest",
-            env = {"RME_TOOLCHAIN_ID": ctx.attrs._toolchain_id},
+            env = {"RME_TOOLCHAIN_ID": ctx.attrs._toolchain_id} | ctx.attrs.env,
             allow_cache_upload = True,
         )
         command = ["cat", log]
@@ -121,7 +121,7 @@ def _gtest_impl(ctx: AnalysisContext) -> list[Provider]:
                 remote_cache_enabled = _REUSE_PASSES,
                 remote_enabled = False,
             ),
-            env = {"RME_TOOLCHAIN_ID": ctx.attrs._toolchain_id},
+            env = {"RME_TOOLCHAIN_ID": ctx.attrs._toolchain_id} | ctx.attrs.env,
             labels = ctx.attrs.labels,
             run_from_project_root = True,
             supports_test_execution_caching = _REUSE_PASSES and not ctx.attrs.deterministic,
@@ -133,17 +133,20 @@ _gtest = rule(
     attrs = {
         "binary": attrs.dep(providers = [RunInfo]),
         "deterministic": attrs.bool(),
+        "env": attrs.dict(attrs.string(), attrs.string()),
         "labels": attrs.list(attrs.string()),
         "_toolchain_id": TOOLCHAIN_ID,
     },
 )
 
-def rme_cxx_tests(srcs, deps, deterministic, **kwargs):
+def rme_cxx_tests(srcs, deps, deterministic, shards = {}, **kwargs):
     """One gtest binary per source file, so an edit reruns only the files it can affect.
 
     deterministic: the result depends on nothing but the binary, so a pass may come from the cache.
     Tests that touch real sockets, disks, threads or clocks run every time, except in a pull request
     that did not change what they run.
+
+    shards: by name, how many targets share out the tests of a file that would keep the others waiting.
     """
     for src in srcs:
         name = src.removesuffix(".cpp")
@@ -154,9 +157,12 @@ def rme_cxx_tests(srcs, deps, deterministic, **kwargs):
             compiler_flags = _WARNINGS + _TEST_PCH,
             **kwargs
         )
-        _gtest(
-            name = name,
-            binary = ":{}_bin".format(name),
-            deterministic = deterministic,
-            labels = ["deterministic" if deterministic else "real_io"],
-        )
+        count = shards.get(name, 1)
+        for shard in range(count):
+            _gtest(
+                name = name if count == 1 else "{}_{}".format(name, shard),
+                binary = ":{}_bin".format(name),
+                deterministic = deterministic,
+                env = {} if count == 1 else {"GTEST_SHARD_INDEX": str(shard), "GTEST_TOTAL_SHARDS": str(count)},
+                labels = ["deterministic" if deterministic else "real_io"],
+            )

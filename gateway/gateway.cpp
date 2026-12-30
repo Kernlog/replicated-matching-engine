@@ -68,15 +68,15 @@ std::size_t files_for_clients() {
 
 // The kernel closes the connection if the client takes nothing or its host is gone. Without this
 // it would wait for a quarter of an hour, or for ever if nothing was being sent.
-void drop_when_silent(asio::ip::tcp::socket& socket) {
+void drop_when_silent(asio::ip::tcp::socket& socket, std::chrono::seconds timeout) {
   const auto set = [&](int level, int name, int value) {
     ::setsockopt(socket.native_handle(), level, name, &value, sizeof value);
   };
-  constexpr int kSeconds = Gateway::kSilentTimeout.count();
+  const auto seconds = static_cast<int>(timeout.count());
   set(SOL_SOCKET, SO_KEEPALIVE, 1);
-  set(IPPROTO_TCP, TCP_KEEPIDLE, kSeconds / 3);
-  set(IPPROTO_TCP, TCP_KEEPINTVL, kSeconds / 3);
-  set(IPPROTO_TCP, TCP_USER_TIMEOUT, kSeconds * 1000);
+  set(IPPROTO_TCP, TCP_KEEPIDLE, seconds / 3);
+  set(IPPROTO_TCP, TCP_KEEPINTVL, seconds / 3);
+  set(IPPROTO_TCP, TCP_USER_TIMEOUT, seconds * 1000);
 }
 
 // True if nobody had the route before.
@@ -284,7 +284,7 @@ asio::awaitable<void> Gateway::accept() {
     }
     asio::error_code ignored;
     socket.set_option(asio::ip::tcp::no_delay(true), ignored);
-    drop_when_silent(socket);
+    drop_when_silent(socket, limits_.silent_timeout);
     clients_.fetch_add(1, std::memory_order_relaxed);
     auto connection = std::make_shared<Connection>(std::move(socket));
     open_.insert(connection.get());
