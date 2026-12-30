@@ -141,6 +141,19 @@ TEST(CheckerTest, CommandTakingEffectTwice) {
   expect_violation(checker, "exactly-once");
 }
 
+TEST(CheckerTest, SecondEffectIsFoundInASessionWithSeqsMissingOrLate) {
+  for (const std::uint64_t again : {2U, 5U, 9U}) {
+    Checker checker(3);
+    for (const std::uint64_t seq : {9U, 2U, 5U}) {
+      checker.on_outcomes(Index(seq), std::vector{applied(7, seq)});
+      checker.on_outcomes(Index(seq), std::vector{applied(8, seq)});
+    }
+    EXPECT_TRUE(checker.ok());
+    checker.on_outcomes(Index(20), std::vector{applied(7, again)});
+    expect_violation(checker, "exactly-once: session 7 seq " + std::to_string(again));
+  }
+}
+
 TEST(CheckerTest, DuplicatesAreNotSecondEffects) {
   Checker checker(3);
   checker.on_outcomes(Index(4), std::vector{applied(7, 1)});

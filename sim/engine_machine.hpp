@@ -11,7 +11,8 @@
 namespace rme::sim {
 
 // The replicated state machine: every entry is a batch of client records applied to the replica
-// (book plus sessions). Outcomes of the latest entry stay readable for the client model.
+// (book plus sessions). Outcomes of the latest entry stay readable for the client model, without
+// their events.
 class EngineMachine {
  public:
   explicit EngineMachine(engine::ReplicaConfig config = replica_config());

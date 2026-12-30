@@ -65,6 +65,8 @@ class Checker {
     bool hashed = false;
   };
 
+  using Effect = std::pair<std::uint64_t, consensus::Index>;
+
   void fail(std::string what);
 
   std::map<consensus::Term, consensus::NodeId> leaders_;
@@ -74,7 +76,8 @@ class Checker {
   // Term and commit index at which each node left recovery in its current run.
   std::vector<std::optional<std::pair<consensus::Term, consensus::Index>>> recovered_at_;
   std::vector<std::string> violations_;
-  std::map<std::pair<std::uint64_t, std::uint64_t>, consensus::Index> took_effect_;
+  // The seqs of each session that took effect, in order, and where.
+  std::map<std::uint64_t, std::vector<Effect>> took_effect_;
 };
 
 [[nodiscard]] std::uint64_t entry_digest(const consensus::Entry& entry);
