@@ -151,6 +151,7 @@ that of the only other node left. If the disks of two nodes stall for longer tha
 elections repeat until the disks are fast again. No acked command is lost, and the cluster goes on by
 itself: after 8 forced stalls it took commands again on the first try. Where disks stall more often,
 `--election-ticks` waits longer, 10 ms for each tick, and a dead leader is replaced that much later.
+`compose.yaml` sets 50, because its three nodes share a disk.
 
 ## Losing a disk
 
