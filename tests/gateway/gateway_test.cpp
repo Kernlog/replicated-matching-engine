@@ -1093,7 +1093,7 @@ TEST(GatewayLimits, AsksTheKernelToProbeIdleClients) {
     socklen_t size = sizeof value;
     return ::getsockopt(fd, level, name, &value, &size) == 0 ? value : -1;
   };
-  constexpr int kSeconds = Gateway::kSilentTimeout.count();
+  constexpr int kSeconds = GatewayLimits{}.silent_timeout.count();
   EXPECT_EQ(option(SOL_SOCKET, SO_KEEPALIVE), 1);
   EXPECT_EQ(option(IPPROTO_TCP, TCP_USER_TIMEOUT), kSeconds * 1000);
   // A probe has to go unanswered before the timeout can close the connection.
@@ -1102,7 +1102,7 @@ TEST(GatewayLimits, AsksTheKernelToProbeIdleClients) {
 }
 
 TEST(GatewayLimits, ClosesAConnectionWhoseClientTakesNothing) {
-  Limited limited(GatewayLimits{});
+  Limited limited(GatewayLimits{.silent_timeout = std::chrono::seconds(3)});
   Wire honest(limited.gateway.port());
   const std::uint64_t session = honest.open_session(1);
   Wire deaf(limited.gateway.port());
@@ -1110,7 +1110,7 @@ TEST(GatewayLimits, ClosesAConnectionWhoseClientTakesNothing) {
   const std::jthread sender([&] { deaf.submit_all(flood); });
   EXPECT_TRUE(LocalCluster::eventually([&] { return limited.gateway.paused() == 1; }));
   EXPECT_TRUE(LocalCluster::eventually([&] { return limited.gateway.clients() == 1; },
-                                       3 * Gateway::kSilentTimeout));
+                                       std::chrono::seconds(45)));
   EXPECT_TRUE(answers(honest, session, 1));
   deaf.hang_up();
 }
