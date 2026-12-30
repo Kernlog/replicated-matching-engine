@@ -2,6 +2,3 @@
 y 5251f31 yield.patch
 yquiet 5251f31 yield.patch quiet.patch
 yp 5251f31 yield.patch probes.patch
-ys 5251f31 yield.patch slow.patch
-yshold 5251f31 yield.patch slow.patch hold.patch
-ysp 5251f31 yield.patch slow.patch probes.patch

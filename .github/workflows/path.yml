@@ -29,7 +29,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        job: [stages, tail, limits, slow]
+        job: [tail, rate, limits, cpu]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8

@@ -146,7 +146,9 @@ def main():
         second = sample(pids, load.pid, home)
         text, errors = load.communicate(timeout=args.seconds + 40)
         for other in loads[1:]:
-            other.communicate(timeout=60)
+            more = other.communicate(timeout=60)
+            errors += more[1]
+            text += " " + re.sub(r"(\w[\w.]*)=", r"other_\1=", more[0])
         dropped = sum(read(home / f"node{i}.log").count("leader") for i in range(1, args.nodes + 1))
         report(args, first, second, pids, load.pid, leader, follower, base, text, errors, dropped)
     finally:
@@ -180,9 +182,10 @@ def report(args, a, b, pids, load, leader, follower, base, text, errors, electio
     total = [y - x for x, y in zip(a["cpu"], b["cpu"])]
     out["machine_busy"] = round(1 - (total[3] + total[4]) / sum(total), 3)
     rows = {}
-    for who, pid in (("leader", pids[leader - 1]), ("follower", pids[follower - 1]), ("loadgen", load)):
-        if who == "follower" and args.nodes == 1:
-            continue
+    shown = [("leader", pids[leader - 1]), ("loadgen", load)]
+    if args.nodes > 1:
+        shown.append(("follower", pids[follower - 1]))
+    for who, pid in shown:
         for tid, now in sorted(b["threads"][pid].items()):
             was = a["threads"][pid].get(tid)
             if not was:
