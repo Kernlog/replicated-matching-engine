@@ -218,3 +218,10 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Root cause: past the limit, the gateway closed whoever was served next, not whoever held the room
 - Fix: it closes the client that takes its replies slowest, by what has left the kernel for it since they were sent, until the rest is within the limit, and never the one being served
 - Regression: `GatewayLimits.AClientThatReadsGetsALargeResultWhileOthersHoldTheLimit`, `GatewayLimits.AClientOnASlowLinkOutlastsThoseThatTakeNothing`
+
+## B-033: a gateway cannot stop while its node takes no commands
+- Found by: holding back the disk of a single node in a test
+- Symptom: with the disk held and 12,000 commands sent, `Gateway::stop` had not returned after 5 seconds (3 of 3), and does not before the disk is back
+- Root cause: a node that cannot commit leaves the ring of commands full. The gateway's thread waits for room in it and does not see that it is being stopped, and `stop` waits for that thread
+- Fix: while it waits for room, the thread checks whether it is to stop. The command it holds is dropped with its connection, and the client resends it. A node itself still waits for its disk, so a process whose disk hangs has to be killed
+- Regression: `Gateway.StopsWhileTheNodeHasNoRoomForCommands`

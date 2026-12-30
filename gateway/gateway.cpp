@@ -486,7 +486,11 @@ void Gateway::on_submit(const std::shared_ptr<Connection>& connection,
     return;
   }
   connection->in_flight.emplace_back(command->client, command->seq);
-  node_->submit({body.begin(), body.end()});
+  // There is no room for as long as the node cannot commit, which must not keep stop() waiting.
+  std::vector<std::byte> record(body.begin(), body.end());
+  while (!node_->try_submit(record) && !io_.stopped()) {
+    cpu_relax();
+  }
 }
 
 void Gateway::drain() {
