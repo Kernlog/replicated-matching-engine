@@ -33,7 +33,7 @@ jobs:
       # A pull request that touches neither code nor a toolchain would build what main built.
       - id: what
         run: |
-          unread='^docs/|\.md$|^LICENSE$|^spec/|^chaos/.*\.(go|py|sh)$|^tools/(bench|build|sbom|sim|stress)[^/]*\.py$'
+          unread='^docs/|\.md$|^LICENSE$|^spec/|^chaos/.*\.(go|py|sh)$|^tools/(bench|sbom|sim|stress)[^/]*\.py$'
           unread+='|^tools/[^/]*\.(bxl|sh)$|^Dockerfile$|^compose\.yaml$|^\.github/(actions/(buck2|candidate)/|workflows/)'
           build=true
           if [ "$GITHUB_EVENT_NAME" = pull_request ] && ! git diff --name-only HEAD^1 HEAD | grep -vE "$unread" |
