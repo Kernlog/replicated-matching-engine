@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdint>
 #include <ctime>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -459,6 +460,11 @@ class Reader {
     const std::scoped_lock lock(mutex_);
     return answered_.size();
   }
+  [[nodiscard]] std::size_t answered(std::uint64_t client) {
+    const std::scoped_lock lock(mutex_);
+    return static_cast<std::size_t>(
+        std::ranges::count(answered_, client, &std::pair<std::uint64_t, std::uint64_t>::first));
+  }
 
  private:
   void run(Wire& wire) {
@@ -699,9 +705,10 @@ TEST_F(GatewayBacklog, GoesOnAfterLostAcks) {
   Reader reader(wire);
   const std::vector<codec::ClientRecordBytes> more = cancels(kept, kMore);
   const std::jthread sender([&] { wire.submit_all(more); });
-  EXPECT_TRUE(LocalCluster::eventually([&] { return reader.answered() == kMore; },
+  // A few acks for the other session may have come before the disk was held.
+  EXPECT_TRUE(LocalCluster::eventually([&] { return reader.answered(kept) == kMore; },
                                        std::chrono::seconds(60)))
-      << reader.answered();
+      << reader.answered(kept);
   wire.hang_up();
 }
 
@@ -1168,12 +1175,15 @@ TEST_F(GatewaySnapshots, OneLargerThanTheLimitReachesAllThatWait) {
   while (clients.size() < 5) {
     clients.push_back(std::make_unique<Wire>(port()));
   }
-  // The next build waits for the core to have rested, and by then all have asked.
+  // The next build waits for the core to have rested, and by then all have asked. The first has to
+  // have taken its snapshot by then too, or it is closed to make room.
   first.ask_snapshot();
+  std::future<FeedSnapshot> taken =
+      std::async(std::launch::async, [&] { return first.next_snapshot(); });
   for (const auto& client : clients) {
     client->ask_snapshot();
   }
-  EXPECT_EQ(first.next_snapshot().image, image);
+  EXPECT_EQ(taken.get().image, image);
   for (const auto& client : clients) {
     EXPECT_EQ(client->next_snapshot().image, image);
   }
