@@ -89,8 +89,9 @@ group says whether it is `deterministic`:
 
 - `True`: the result depends only on the binary (engine, codec, consensus, simulator). The run is a
   build action, so a pass may come from the cache; a failure is never cached.
-- `False`: it uses real sockets, disks, threads or clocks. It runs every time, and CI runs these one
-  at a time, since a starved disk or CPU makes their timeouts fire.
+- `False`: it uses real sockets, disks, threads or clocks. It runs every time, four
+  at once in CI and under `ctest`, so a busy machine must not fail it: no test may rely on a timeout
+  that a starved disk or CPU can reach.
 
 A pull request in CI does not run a `False` test again if it left the test's binary, the files the
 rule declares and the toolchain as they were on `main`: `tools/record_passes.py` puts each pass of
