@@ -151,18 +151,14 @@ void Node::run(const std::stop_token& stop) {
       busy = serve_snapshot(now) || busy;
     }
     if (now >= next_tick) {
-      raft_.tick();
-      if (readies_.tick(raft_)) {
-        spdlog::warn("node {} gave up the lead: its disk has stalled", config_.id.value());
-      }
+      tick();
       next_tick = std::max(next_tick + config_.tick, now);
       report_refused_matches(now);
       busy = true;
     }
     // Under load a disk that hangs soon has no room for another write. Raft then keeps what it has
     // to say, heartbeats too, but still ticks and listens, so it learns that it no longer leads.
-    const bool room = !storage_thread().full();
-    if (room && raft_.has_ready()) {
+    if (raft_.has_ready() && !storage_thread().full()) {
       readies_.take(raft_, disk, wire);
       busy = true;
     }
@@ -172,9 +168,7 @@ void Node::run(const std::stop_token& stop) {
                        {.entries = config_.snapshot_every, .bytes = config_.snapshot_every_bytes},
                        [this] { return replica_.snapshot(); });
     }
-    if (room) {
-      finish_recovery();
-    }
+    finish_recovery();
     if (sent_) {
       transport_.flush();
       sent_ = false;
@@ -189,6 +183,13 @@ void Node::run(const std::stop_token& stop) {
     } else {
       std::this_thread::sleep_for(kIdleSleep);
     }
+  }
+}
+
+void Node::tick() {
+  raft_.tick();
+  if (readies_.tick(raft_)) {
+    spdlog::warn("node {} gave up the lead: its disk has stalled", config_.id.value());
   }
 }
 
@@ -231,7 +232,7 @@ io::StorageThread& Node::storage_thread() noexcept {
 
 // The LOST_STATE marker goes only once the state that ended recovery is durable.
 void Node::finish_recovery() {
-  if (!recovering_ || !readies_.recovery_durable(raft_, Disk{this})) {
+  if (!recovering_ || !readies_.recovery_durable(Disk{this})) {
     return;
   }
   std::filesystem::remove(lost_marker(config_));

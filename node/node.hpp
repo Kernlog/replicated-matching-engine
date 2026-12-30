@@ -123,6 +123,7 @@ class Node {
   };
 
   void run(const std::stop_token& stop);
+  void tick();
   bool propose_commands();
   bool serve_snapshot(std::chrono::steady_clock::time_point begun);
   void finish_recovery();

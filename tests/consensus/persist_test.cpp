@@ -284,6 +284,32 @@ TEST(ReadyQueueTest, UnsentFollowerHoldsAByteCutBackOneIntervalAtMost) {
   }
 }
 
+// The core may leave a Ready with Raft for as long as the disk has no room for it.
+TEST(ReadyQueueTest, RecoveryIsNotDurableBeforeWhatEndedItWasTakenAndSynced) {
+  constexpr Incarnation kRun(7);
+  Raft raft(RaftConfig{.id = NodeId(1),
+                       .members = {NodeId(1), NodeId(2), NodeId(3)},
+                       .lost_state = true,
+                       .incarnation = kRun});
+  ManualStorage storage;
+  Recorder recorder;
+  ReadyQueue queue;
+  for (const std::uint32_t peer : {2U, 3U}) {
+    raft.step({NodeId(peer), NodeId(1), Term(5), VoteResponse{false, true, kRun}});
+  }
+  queue.take(raft, storage, recorder);
+  storage.durable = storage.writes.size();
+  EXPECT_FALSE(queue.recovery_durable(storage));
+  const std::vector<Entry> one = {Entry{Term(5), Index(1), EntryType::kNoop, {}}};
+  raft.step({NodeId(2), NodeId(1), Term(5), AppendRequest{Index(0), Term(0), one, Index(1), kRun}});
+  ASSERT_FALSE(raft.recovering());
+  EXPECT_FALSE(queue.recovery_durable(storage));
+  queue.take(raft, storage, recorder);
+  EXPECT_FALSE(queue.recovery_durable(storage));
+  storage.durable = storage.writes.size();
+  EXPECT_TRUE(queue.recovery_durable(storage));
+}
+
 // The write of entries another leader replaced meanwhile completes after this node leads again.
 TEST(ReadyQueueTest, ReplacedEntriesDoNotCountTowardTheLeadersOwnMatch) {
   Raft raft = leader_of_three();

@@ -311,8 +311,7 @@ void Cluster::process(std::size_t i) {
   Wire wire{&network_, &storage.disk(), &checker_, &raft};
   Applier applier{&machines_[i], &storage.disk(), &checker_,
                   &clients_,     raft.id(),       raft.role() == consensus::Role::kLeader};
-  const bool room = has_room(i);
-  if (room && raft.has_ready()) {
+  if (has_room(i) && raft.has_ready()) {
     queues_[i].take(raft, storage, wire);
   }
   if (!sync(i)) {
@@ -330,7 +329,7 @@ void Cluster::process(std::size_t i) {
     progressed_at_[i] = queue_.now();
   }
   observe(i);
-  if (lost_[i] && room && queues_[i].recovery_durable(raft, storage)) {
+  if (lost_[i] && queues_[i].recovery_durable(storage)) {
     lost_[i] = false;
     if (network_.partitioned()) {
       note(Situation::kRecoveredDuringPartition);

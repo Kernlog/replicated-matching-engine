@@ -762,7 +762,7 @@ TEST(Gateway, RedirectsWhileTheLeadersDiskHangsUnderLoad) {
   auto& disk = held.at(stalled - 1);
   disk.store(true);
   std::atomic<bool> redirected{false};
-  std::jthread reads([&] {
+  const std::jthread reads([&] {
     try {
       while (wire.next_frame().first != static_cast<std::uint16_t>(FrameType::kRedirect)) {
       }

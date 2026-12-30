@@ -63,6 +63,9 @@ class ReadyQueue {
       }
       storage.submit(Write{++seq_, ready.hard_state, ready.snapshot, std::move(ready.entries)});
     }
+    if (!raft.recovering() && !recovery_seq_) {
+      recovery_seq_ = seq_;
+    }
     held.seq = seq_;
     held.snapshot = std::move(ready.snapshot);
     held.committed = std::move(ready.committed);
@@ -136,15 +139,11 @@ class ReadyQueue {
   }
 
   // Raft leaves recovery as soon as it has stepped the entries and the vote that complete it, which
-  // may still be queued for the disk. A crash before they are durable must still find the node
-  // marked as recovering. Call after every take, and not while Raft has a Ready that waits for one.
+  // may still wait to be taken or be queued for the disk. A crash before they are durable must
+  // still find the node marked as recovering.
   template <AsyncStorage S>
-  bool recovery_durable(const Raft& raft, const S& storage) {
-    if (raft.recovering()) {
-      return false;
-    }
-    recovery_seq_ = recovery_seq_.value_or(seq_);
-    return storage.synced() >= *recovery_seq_;
+  [[nodiscard]] bool recovery_durable(const S& storage) const {
+    return recovery_seq_ && storage.synced() >= *recovery_seq_;
   }
 
   // Size of the entries applied since the last cut.
@@ -166,7 +165,7 @@ class ReadyQueue {
   std::uint64_t seq_ = 0;
   std::uint64_t bytes_ = 0;
   std::uint32_t stalled_ticks_ = 0;
-  // The last write recovery depended on, once Raft has left it.
+  // The last write recovery depended on, once what ended it was taken.
   std::optional<std::uint64_t> recovery_seq_;
 };
 
