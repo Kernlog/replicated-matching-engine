@@ -13,6 +13,8 @@ tools/buck2 tidy                                          # clang-tidy on every 
 
 `release` is optimized without link-time optimization, which keeps a small edit to about a second
 instead of most of a minute. `lto` adds it, for binaries that ship or are benchmarked; CI tests both.
+Outside `lto`, third-party code that nothing waits for, such as option parsing, is not optimized, and each
+library is compiled as one file.
 The image and every [release](release.md) are `lto`, built without the cache on the toolchain the
 `Dockerfile` pins.
 

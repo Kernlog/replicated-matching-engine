@@ -52,7 +52,6 @@ github_archive(
     name = "fmt.src",
     files = [
         "src/format.cc",
-        "src/os.cc",
     ],
     prefix = "fmt-12.2.1",
     ref = "12.2.1",
@@ -95,11 +94,8 @@ github_archive(
     name = "spdlog.src",
     files = [
         "src/async.cpp",
-        "src/cfg.cpp",
         "src/color_sinks.cpp",
-        "src/file_sinks.cpp",
         "src/spdlog.cpp",
-        "src/stdout_sinks.cpp",
     ],
     prefix = "spdlog-1.17.0",
     ref = "v1.17.0",
@@ -109,6 +105,7 @@ github_archive(
 
 third_party_library(
     name = "asio",
+    fast = True,
     archive = "asio.src",
     defines = [
         "ASIO_STANDALONE",
@@ -169,7 +166,6 @@ third_party_library(
     archive = "fmt.src",
     srcs = [
         "src/format.cc",
-        "src/os.cc",
     ],
 )
 
@@ -214,6 +210,7 @@ third_party_library(
 
 third_party_library(
     name = "hdr_histogram",
+    fast = True,
     archive = "hdr_histogram.src",
     private_include = [
         "src",
@@ -242,10 +239,7 @@ third_party_library(
     ],
     srcs = [
         "src/async.cpp",
-        "src/cfg.cpp",
         "src/color_sinks.cpp",
-        "src/file_sinks.cpp",
         "src/spdlog.cpp",
-        "src/stdout_sinks.cpp",
     ],
 )
