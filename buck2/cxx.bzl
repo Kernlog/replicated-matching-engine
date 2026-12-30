@@ -89,7 +89,7 @@ def _gtest_impl(ctx: AnalysisContext) -> list[Provider]:
         ctx.actions.run(
             ["sh", "-c", '"$1" > "$2" 2>&1 || { cat "$2" >&2; exit 1; }', "--", binary, log.as_output()],
             category = "gtest",
-            env = {"RME_TOOLCHAIN_ID": ctx.attrs._toolchain_id},
+            env = {"RME_TOOLCHAIN_ID": ctx.attrs._toolchain_id} | ctx.attrs.env,
             allow_cache_upload = True,
         )
         command = ["cat", log]
