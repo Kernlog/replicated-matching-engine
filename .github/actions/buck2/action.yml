@@ -10,6 +10,9 @@ runs:
     # No packages: the runner's image has all that tools/llvm.py lists, and the package server can take
     # half an hour. The image's C and C++ libraries are part of the cache's keys, so a new image that
     # brings others builds everything once.
+    # The compiler comes while the caches do. tools/buck2 waits for it, and tries again if this fails.
+    - shell: bash
+      run: nohup tools/llvm.py > "$RUNNER_TEMP/llvm.log" 2>&1 &
     - uses: actions/cache@v6
       with:
         path: ~/.cache/rme-buck2

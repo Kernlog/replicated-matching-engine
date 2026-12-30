@@ -91,6 +91,13 @@ group says whether it is `deterministic`:
 - `False`: it uses real sockets, disks, threads or clocks. It runs every time, and CI runs these one
   at a time, since a starved disk or CPU makes their timeouts fire.
 
+A pull request in CI does not run a `False` test again if it left the test's binary, the files the
+rule declares and the toolchain as they were on `main`: `tools/record_passes.py` puts each pass of
+`main` into the cache, since Buck2 looks test runs up there but never uploads one. A failure is never
+recorded, and `main` itself runs every test every time. A key does not cover the kernel, the machine
+or its load, and no pull request changes those. A file a test reads must be declared, or a change to
+it goes unnoticed.
+
 Tests do not see your environment. To replay a seed, run the binary:
 `RME_SEED=7 tools/buck2 run //tests/engine:differential_test_bin`.
 
