@@ -17,6 +17,9 @@ using consensus::EntryType;
 using consensus::Index;
 using consensus::Term;
 
+// The default is 64 MB, and every open reads all of it.
+constexpr WalOptions kSmall{.segment_bytes = std::uint64_t{1} << 16U};
+
 Entry entry(std::uint64_t term, std::uint64_t index, std::size_t size = 11) {
   std::vector<std::byte> data(size);
   for (std::size_t i = 0; i < size; ++i) {
@@ -67,7 +70,7 @@ TEST(Wal, PreallocatesSegmentsToTheirFullSize) {
 TEST(Wal, LowerIndexReplacesTheSuffix) {
   const TempDir dir;
   {
-    Wal wal(dir.path());
+    Wal wal(dir.path(), kSmall);
     wal.append(run(1, 1, 10));
     wal.append(run(2, 6, 8));
     wal.sync();
@@ -76,27 +79,27 @@ TEST(Wal, LowerIndexReplacesTheSuffix) {
   for (Entry& e : run(2, 6, 8)) {
     expected.push_back(std::move(e));
   }
-  Wal wal(dir.path());
+  Wal wal(dir.path(), kSmall);
   EXPECT_EQ(wal.take_entries(), expected);
 }
 
 TEST(Wal, SnapshotMarkKeepsTheSuffixOnlyWhenTheTermMatches) {
   const TempDir dir;
   {
-    Wal wal(dir.path());
+    Wal wal(dir.path(), kSmall);
     wal.append(run(3, 1, 20));
     wal.mark_snapshot(Index(12), Term(3));
     wal.sync();
   }
   {
-    Wal wal(dir.path());
+    Wal wal(dir.path(), kSmall);
     EXPECT_EQ(wal.mark_index(), Index(12));
     EXPECT_EQ(wal.take_entries(), run(3, 13, 20));
     wal.mark_snapshot(Index(30), Term(4));
     wal.append(run(4, 31, 32));
     wal.sync();
   }
-  Wal wal(dir.path());
+  Wal wal(dir.path(), kSmall);
   EXPECT_EQ(wal.mark_index(), Index(30));
   EXPECT_EQ(wal.mark_term(), Term(4));
   EXPECT_EQ(wal.take_entries(), run(4, 31, 32));
@@ -120,16 +123,16 @@ TEST(Wal, RollsSegmentsAndReplaysAcrossThem) {
 TEST(Wal, ContinuesTheLastSegmentAfterReopen) {
   const TempDir dir;
   {
-    Wal wal(dir.path());
+    Wal wal(dir.path(), kSmall);
     wal.append(run(1, 1, 3));
     wal.sync();
   }
   {
-    Wal wal(dir.path());
+    Wal wal(dir.path(), kSmall);
     wal.append(run(1, 4, 6));
     wal.sync();
   }
-  Wal wal(dir.path());
+  Wal wal(dir.path(), kSmall);
   EXPECT_EQ(segment_count(dir.path()), 1U);
   EXPECT_EQ(wal.take_entries(), run(1, 1, 6));
 }
@@ -137,12 +140,12 @@ TEST(Wal, ContinuesTheLastSegmentAfterReopen) {
 TEST(Wal, RejectsAGapInIndices) {
   const TempDir dir;
   {
-    Wal wal(dir.path());
+    Wal wal(dir.path(), kSmall);
     wal.append(run(1, 1, 3));
     wal.append(run(1, 5, 5));
     wal.sync();
   }
-  EXPECT_THROW(Wal{dir.path()}, std::runtime_error);
+  EXPECT_THROW(Wal(dir.path(), kSmall), std::runtime_error);
 }
 
 TEST(Wal, ReleasesSegmentsWhollyBehindTheSnapshotMark) {
@@ -167,7 +170,7 @@ TEST(Wal, ReleasesSegmentsWhollyBehindTheSnapshotMark) {
 // must keep that entry even when it is the last one in its segment.
 TEST(Wal, ReleaseKeepsTheEntryAtTheMarkWhereverItFalls) {
   for (std::uint64_t mark = 180; mark <= 260; ++mark) {
-    const TempDir dir;
+    const MemoryDir dir;
     const WalOptions options{.segment_bytes = 4096};
     {
       Wal wal(dir.path(), options);
