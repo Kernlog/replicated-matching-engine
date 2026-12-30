@@ -73,7 +73,7 @@ class Lives {
   // Returns what went wrong, or nothing.
   std::string live() {
     const WalOptions options{.segment_bytes = std::uint64_t{1024} << rng_.below(3)};
-    const TempDir root;
+    const MemoryDir root;
     disk_.write_to(root.path());
     std::unique_ptr<DiskStorage> storage;
     std::string refusal;

@@ -13,6 +13,8 @@ tools/buck2 tidy                                          # clang-tidy on every 
 
 `release` is optimized without link-time optimization, which keeps a small edit to about a second
 instead of most of a minute. `lto` adds it, for binaries that ship or are benchmarked; CI tests both.
+Outside `lto`, third-party code that nothing waits for, such as option parsing, is not optimized, and each
+library is compiled as one file.
 The image and every [release](release.md) are `lto`, built without the cache on the toolchain the
 `Dockerfile` pins.
 
@@ -27,10 +29,13 @@ simulator, and skips what uses Linux system calls.
 |---|---|
 | `buck2/toolchains/BUCK` | the compiler, and the flags of each mode |
 | `buck2/BUCK` | the modes (`release`, `lto`, `asan`, `tsan`, `fuzz`) and where actions run |
-| `buck2/cxx.bzl` | `rme_cxx_library`, `rme_cxx_binary`, `rme_cxx_tests`: our warnings and cache policy |
+| `buck2/cxx.bzl` | `rme_cxx_library`, `rme_cxx_binary`, `rme_cxx_tests`: our warnings, precompiled headers and cache policy |
 | `tools/tidy.bxl` | the clang-tidy action of each source file |
 | `third_party/BUCK` | the releases vcpkg's baseline uses, pinned by content, without its patches |
 | `*/BUCK` | targets; a header is visible only to targets that depend on the one that owns it |
+
+The headers of gtest and asio are precompiled for the targets that name them as `pch`.
+That can hide a missing include, so clang-tidy and CMake build without. So does `lto`, except for tests.
 
 ## The compiler
 
@@ -94,8 +99,9 @@ group says whether it is `deterministic`:
 
 - `True`: the result depends only on the binary (engine, codec, consensus, simulator). The run is a
   build action, so a pass may come from the cache; a failure is never cached.
-- `False`: it uses real sockets, disks, threads or clocks. It runs every time, and CI runs these one
-  at a time, since a starved disk or CPU makes their timeouts fire.
+- `False`: it uses real sockets, disks, threads or clocks. It runs every time, four
+  at once in CI and under `ctest`, so a busy machine must not fail it: no test may rely on a timeout
+  that a starved disk or CPU can reach.
 
 A pull request in CI does not run a `False` test again if it left the test's binary, the files the
 rule declares and the toolchain as they were on `main`: `tools/record_passes.py` puts each pass of

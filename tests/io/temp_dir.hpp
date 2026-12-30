@@ -25,4 +25,10 @@ class TempDir {
   std::filesystem::path path_;
 };
 
+// For tests that a real disk could only slow down: they decide themselves what a crash keeps, or
+// are not about storage. A sync is free here, and so are thousands of small files.
+struct MemoryDir : TempDir {
+  MemoryDir() : TempDir("/dev/shm") {}
+};
+
 }  // namespace rme::io
