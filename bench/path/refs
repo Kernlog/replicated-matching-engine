@@ -1,8 +1,4 @@
 # name, commit, patches from this folder to put on it
 main 5251f31
-quiet 5251f31 quiet.patch
 y 5251f31 yield.patch
 yp 5251f31 yield.patch probes.patch
-yhold 5251f31 yield.patch hold.patch
-s 5251f31 slow.patch
-shold 5251f31 slow.patch hold.patch

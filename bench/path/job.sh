@@ -61,6 +61,18 @@ END
     for round in 1 2 3 4 5; do for rate in 1000 5000; do for label in y yhold; do
       run "$bin/$label" $rate --seconds 5 --data-root "$HOME/data" --flags "--election-ticks 100"
     done; done; done ;;
+  floor) g++ -std=c++20 -O2 -pthread -o /tmp/floor "$here/floor.cpp" || exit 1
+    for round in 1 2 3 4 5; do
+      for how in block spin; do /tmp/floor /dev/shm $how | tee -a "$out/floor.txt"; done
+      label=y run "$bin/y" 10000 --seconds 4
+      label=y-2-nodes run "$bin/y" 10000 --seconds 4 --nodes 2
+    done ;;
+  settings) for round in 1 2 3 4; do for rate in 500 10000; do
+      label=default run "$bin/main" $rate --seconds 4 --nodes 2
+      label=busy-poll run "$bin/main" $rate --seconds 4 --nodes 2 --flags --busy-poll
+    done; for bytes in 48 3072 65536; do for rate in 10000 100000; do
+      label=entry-$bytes run "$bin/y" $rate --seconds 4 --nodes 2 --flags "--max-entry-bytes $bytes"
+    done; done; done ;;
   cpu) for round in 1 2 3 4 5 6; do for label in y yquiet; do
       run "$bin/$label" 50000 --seconds 4 --nodes 2 --preload "$bin/names.so"
     done; done
