@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One measurement. usage: job.sh <bin-dir> <out-dir> cost|stages|cpu|ab|disk
+# One measurement. usage: job.sh <bin-dir> <out-dir> cost|stages|tail|limits|slow|cpu
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd) bin=$1 out=$2
 mkdir -p "$out"
@@ -22,24 +22,27 @@ case $3 in
     done; done; done ;;
   stages)
     for round in 1 2 3; do for rate in 10000 50000 100000; do stages yp $rate yp-$rate-$round; done; done
-    for rate in 10000 50000 100000; do
-      stages yqp $rate yqp-$rate-1
-      stages yp $rate sched-yp-$rate --perf sched --perf-out /tmp/sched.data
-    done ;;
-  cpu) for rate in 100000 300000; do for label in main quiet; do
+    for rate in 10000 50000 100000; do stages yp $rate sched-yp-$rate --perf sched --perf-out /tmp/sched.data; done
+    head -50 /tmp/sched.txt > "$out/sched-sample.txt" ;;
+  tail)
+    for round in 1 2 3; do for rate in 50000 100000; do for every in 100000 0; do
+      stages yp $rate tail-$rate-every$every-$round --seconds 10 --flags "--snapshot-every $every"
+      stages yp $rate tail-one-$rate-every$every-$round --seconds 6 --flags "--snapshot-every $every --max-entry-bytes 48"
+    done; done; done ;;
+  limits) for round in 1 2; do for nodes in 1 3; do for loads in 1 2; do for rate in 100000 200000 300000 400000 600000; do
+      label=y-$nodes-nodes-$loads-loads
+      run "$bin/y" $rate --seconds 4 --nodes $nodes --loads $loads --preload "$bin/names.so"
+    done; done; done; done ;;
+  slow) export RME_SYNC_US=2000
+    for round in 1 2 3 4; do for rate in 5000 20000; do for label in ys yshold; do
+      run "$bin/$label" $rate --seconds 4 --preload "$bin/names.so"
+    done; done; done
+    for rate in 5000 20000; do stages ysp $rate slow-$rate; done ;;
+  cpu) for rate in 10000 100000; do for label in y yquiet; do
       run "$bin/$label" $rate --seconds 9 --preload "$bin/names.so" --perf cpu --perf-out /tmp/cpu.data
-      for sort in comm,dso comm,dso,symbol; do
-        sudo perf report -i /tmp/cpu.data --stdio --percent-limit 0.1 --sort pid,$sort > "$out/$sort-$label-$rate.txt" 2>/dev/null
-      done
+      sudo perf report -i /tmp/cpu.data --stdio --percent-limit 0.05 --sort pid,comm,dso,symbol > "$out/functions-$label-$rate.txt" 2>/dev/null
       run "$bin/$label" $rate --seconds 9 --preload "$bin/names.so" --perf calls --perf-out "$out/calls-$label-$rate.txt"
       run "$bin/$label" $rate --seconds 5 --preload "$bin/counts.so"
     done; done ;;
-  ab) for round in 1 2 3 4; do for rate in 10000 100000; do for label in main quiet y yquiet yhold ywide; do
-      run "$bin/$label" $rate --seconds 4 --preload "$bin/names.so"
-    done; done; done ;;
-  disk) mkdir -p "$HOME/data"; df "$HOME/data"; lsblk
-    for round in 1 2 3; do for rate in 1000 5000; do for label in y yhold; do
-      run "$bin/$label" $rate --seconds 6 --data-root "$HOME/data" --preload "$bin/names.so"
-    done; stages yp $rate disk-$rate-$round --data-root "$HOME/data"; done; done ;;
 esac
 sudo chown -R "$USER" "$out"

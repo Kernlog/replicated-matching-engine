@@ -83,6 +83,7 @@ def main():
     parser.add_argument("--seconds", type=float, default=8)
     parser.add_argument("--nodes", type=int, default=3)
     parser.add_argument("--connections", type=int, default=4)
+    parser.add_argument("--loads", type=int, default=1, help="load generators to split the rate over")
     parser.add_argument("--flags", default="", help="more flags for every node")
     parser.add_argument("--data-root", default="/dev/shm")
     parser.add_argument("--preload")
@@ -103,7 +104,7 @@ def main():
         pathlib.Path(args.probe).mkdir(parents=True)
         env["RME_PROBE"] = args.probe
     nodes = []
-    load = None
+    loads = []
     perf = None
     try:
         for i in range(1, args.nodes + 1):
@@ -113,10 +114,14 @@ def main():
                  "--client-port", str(base + 10 + i), *members, *args.flags.split()], env=env, stdout=log, stderr=log))
         time.sleep(2)
         gateways = [w for i in range(1, args.nodes + 1) for w in ("--member", f"127.0.0.1:{base + 10 + i}")]
-        load = subprocess.Popen([args.bin / "loadgen", *gateways, "--rate", str(args.rate), "--seconds", str(args.seconds),
-                                 "--warmup", str(WARMUP), "--connections", str(args.connections)],
+        command = [args.bin / "loadgen", *gateways, "--rate", str(args.rate // args.loads), "--seconds", str(args.seconds),
+                                 "--warmup", str(WARMUP), "--connections", str(args.connections)]
+        for _ in range(args.loads):
+            loads.append(subprocess.Popen(command,
                                 env={k: v for k, v in env.items() if k != "LD_PRELOAD"},
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+            time.sleep(0.3)
+        load = loads[0]
         time.sleep(WARMUP + 0.5)
         pids = [n.pid for n in nodes]
         first = sample(pids, load.pid, home)
@@ -140,11 +145,14 @@ def main():
             time.sleep(max(0.5, args.seconds - 1))
         second = sample(pids, load.pid, home)
         text, errors = load.communicate(timeout=args.seconds + 40)
+        for other in loads[1:]:
+            other.communicate(timeout=60)
         dropped = sum(read(home / f"node{i}.log").count("leader") for i in range(1, args.nodes + 1))
         report(args, first, second, pids, load.pid, leader, follower, base, text, errors, dropped)
     finally:
-        if load and load.poll() is None:
-            load.kill()
+        for load in loads:
+            if load.poll() is None:
+                load.kill()
         for node in nodes:
             node.send_signal(signal.SIGTERM)
         for node in nodes:

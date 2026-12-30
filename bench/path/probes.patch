@@ -168,7 +168,7 @@ index 0000000..a17bbbd
 +    if (dir == nullptr) {
 +      return;
 +    }
-+    const std::size_t bytes = std::size_t{96} << 20U;
++    const std::size_t bytes = std::size_t{192} << 20U;
 +    const std::string path = std::string(dir) + "/" + std::to_string(::getpid()) + "-" +
 +                             std::to_string(::gettid()) + ".bin";
 +    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
@@ -400,7 +400,7 @@ index 78480db..1b65d48 100644
      ++stats_.segments_removed;
    }
 diff --git a/node/node.cpp b/node/node.cpp
-index 7db48a4..772207d 100644
+index 7db48a4..63708b4 100644
 --- a/node/node.cpp
 +++ b/node/node.cpp
 @@ -8,6 +8,7 @@
@@ -489,17 +489,33 @@ index 7db48a4..772207d 100644
        std::this_thread::sleep_for(kIdleSleep);
      }
    }
-@@ -212,8 +245,10 @@ bool Node::propose_commands() {
+@@ -212,8 +245,14 @@ bool Node::propose_commands() {
      }
      any = true;
      if (!raft_.propose(*deferred_) && raft_.role() == consensus::Role::kLeader) {
-+      probe::mark(probe::kRefuse, 0);
++      if (!refused_) {
++        probe::mark(probe::kRefuse, 0);
++      }
++      refused_ = true;
        return any;
      }
++    refused_ = false;
 +    probe::mark_record(probe::kPropose, *deferred_);
      deferred_.reset();
    }
  }
+diff --git a/node/node.hpp b/node/node.hpp
+index e95a4a8..f180fc7 100644
+--- a/node/node.hpp
++++ b/node/node.hpp
+@@ -153,6 +153,7 @@ class Node {
+   // recovery depended on is durable.
+   bool recovering_ = false;
+   bool sent_ = false;
++  bool refused_ = false;
+   std::chrono::steady_clock::time_point next_snapshot_;
+   std::uint64_t reported_refusals_ = 0;
+   std::chrono::steady_clock::time_point next_report_;
 diff --git a/tools/loadgen.cpp b/tools/loadgen.cpp
 index 9d9a985..28bd36d 100644
 --- a/tools/loadgen.cpp

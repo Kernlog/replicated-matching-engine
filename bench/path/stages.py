@@ -78,8 +78,7 @@ STAGES = [
     ("wait for the leader's own disk", "l_step", "commit", "L.core"),
     ("commit to Ready", "commit", "taken", "L.core"),
     ("held for later writes to be durable", "taken", "release", "L.storage"),
-    ("applied, ack handed to gateway", "release", "applied", "L.core"),
-    ("gateway takes the ack", "applied", "ack_pop", "L.gateway"),
+    ("applied, gateway woken, takes the ack", "release", "ack_pop", "L.gateway"),
     ("gateway write, wire, client has it", "ack_pop", "client_ack", "client"),
 ]
 
@@ -177,9 +176,23 @@ def counts(T, leader, paths, index):
                                   ("copy the image, hand it over", "erased", "compact_end"), ("segment change", "roll", "roll_end"),
                                   ("segment removal", "drop_segment", "drop_segment_end")):
             i = intervals(node, begin, end)
+            i = i[(i[:, 0] >= low) & (i[:, 1] <= high)]
             if len(i):
                 d = (i[:, 1] - i[:, 0]) / 1e3
                 print(f"    {title}: {len(d)} times, median {np.median(d):.0f} us, longest {d.max():.0f} us")
+
+
+def costs(T, leader, paths):
+    """each command's latency against what overlapped it, whatever its longest stage was"""
+    total = T["client_ack"] - T["intended"]
+    limit = np.percentile(total, 99.9)
+    for name, node in [("leader", leader)] + [(f"follower {i + 1}", p["node"]) for i, p in enumerate(paths)]:
+        for what, begin, end in (("compaction", "image", "compact_end"), ("segment change", "roll", "roll_end")):
+            for t0, t1 in intervals(node, begin, end):
+                hit = (T["client_ack"] > t0) & (T["intended"] < t1)
+                if hit.any():
+                    print(f"  {name} {what} of {(t1 - t0) / 1e3:.0f} us: {int(hit.sum())} commands met it, slowest "
+                          f"{total[hit].max() / 1e3:.0f} us, {int((total[hit] >= limit).sum())} of the {int((total >= limit).sum())} over p99.9")
 
 
 def tail(T, which, leader, paths, sched, quantile=99.9):
@@ -239,8 +252,8 @@ class Sched:
 
     def __init__(self, path):
         import re
-        switch = re.compile(r"\s(\d+\.\d+):\s+sched:sched_switch:.*?prev_pid=(\d+).*?prev_state=(\S+).*?next_pid=(\d+)")
-        wake = re.compile(r"\s(\d+\.\d+):\s+sched:sched_wakeup:.*?\bpid=(\d+)")
+        switch = re.compile(r"\s(\d+\.\d+):\s+sched:sched_switch:\s.*?:(\d+) \[\d+\] (\S+) ==> .*:(\d+) \[\d+\]")
+        wake = re.compile(r"\s(\d+\.\d+):\s+sched:sched_wakeup:\s.*:(\d+) \[\d+\]")
         self.lines = {}
         for line in open(path, errors="replace"):
             if found := switch.search(line):
@@ -295,8 +308,9 @@ def main():
     T, which, index, leader, paths, _ = chain(load(args.directory), args.skip)
     table(T)
     counts(T, leader, paths, index)
+    costs(T, leader, paths)
     sched = Sched(args.sched) if args.sched else None
-    if sched:
+    if sched and sched.lines:
         low, high = min(x[0, 0] for x in sched.lines.values()), max(x[-1, 0] for x in sched.lines.values())
         inside = (T["intended"] > low) & (T["client_ack"] < high)
         T, which = {k: v[inside] for k, v in T.items()}, which[inside]

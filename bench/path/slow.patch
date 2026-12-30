@@ -1,0 +1,23 @@
+diff --git a/io/fs.cpp b/io/fs.cpp
+index a5a2d55..a7f80be 100644
+--- a/io/fs.cpp
++++ b/io/fs.cpp
+@@ -6,6 +6,7 @@
+ #include <algorithm>
+ #include <cerrno>
+ #include <climits>
++#include <cstdlib>
+ #include <span>
+ #include <system_error>
+ 
+@@ -32,6 +33,10 @@ void sync_data(int fd) {
+   if (::fdatasync(fd) != 0) {
+     throw_errno("fdatasync");
+   }
++  static const char* const delay = std::getenv("RME_SYNC_US");
++  if (delay != nullptr) {
++    ::usleep(static_cast<useconds_t>(std::atoi(delay)));
++  }
+ #endif
+ }
+ 
