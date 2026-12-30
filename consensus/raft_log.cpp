@@ -135,6 +135,8 @@ void RaftLog::truncate_after(Index index) {
 
 void RaftLog::drop_to(Index index) {
   const auto kept = entries_.begin() + static_cast<std::ptrdiff_t>(offset(index) + 1);
+  dropped_.clear();
+  dropped_.reserve(entries_.capacity());
   dropped_.assign(std::make_move_iterator(kept), std::make_move_iterator(entries_.end()));
   entries_.erase(kept, entries_.end());
   entries_.swap(dropped_);
