@@ -150,7 +150,8 @@ def rme_script_test(name, **kwargs):
     native.sh_test(
         name = name,
         env = {"RME_TOOLCHAIN_ID": read_config("rme", "toolchain_id", "")},
-        labels = ["real_io"],
+        # Relative paths, or Buck2 takes the run for one that only fits this machine and never looks it up.
+        labels = ["buck2_run_from_project_root", "real_io"],
         supports_test_execution_caching = _REUSE_PASSES,
         test = name + ".sh",
         **kwargs
