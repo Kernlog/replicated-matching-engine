@@ -2,6 +2,7 @@ load("//buck2:cxx.bzl", "rme_cxx_library")
 
 rme_cxx_library(
     name = "gateway",
+    pch = "//third_party:asio_pch",
     srcs = glob(["*.cpp"]),
     exported_headers = glob(["*.hpp"]),
     deps = ["//third_party:spdlog"],

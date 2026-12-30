@@ -13,6 +13,7 @@ rme_cxx_binary(
 
 rme_cxx_binary(
     name = "chaos_client",
+    pch = "//third_party:asio_pch",
     srcs = ["chaos_client.cpp"],
     deps = [
         "//core:core",
@@ -33,6 +34,7 @@ rme_cxx_binary(
 
 rme_cxx_binary(
     name = "loadgen",
+    pch = "//third_party:asio_pch",
     srcs = ["loadgen.cpp"],
     deps = [
         "//gateway:gateway",

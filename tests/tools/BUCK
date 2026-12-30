@@ -3,6 +3,7 @@ load("//buck2:cxx.bzl", "rme_cxx_tests")
 rme_cxx_tests(
     srcs = glob(["*_test.cpp"]),
     deterministic = False,
+    pch = "//tests:asio_test_pch",
     preprocessor_flags = [
         '-DRME_AUDIT_PATH="$(location //tools:audit)"',
         '-DRME_LOADGEN_PATH="$(location //tools:loadgen)"',

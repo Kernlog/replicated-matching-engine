@@ -2,6 +2,7 @@ load("//buck2:cxx.bzl", "LINUX_ONLY", "rme_cxx_library")
 
 rme_cxx_library(
     name = "io",
+    pch = "//third_party:asio_pch",
     srcs = glob(["*.cpp"]),
     target_compatible_with = LINUX_ONLY,
     exported_headers = glob(["*.hpp"]),

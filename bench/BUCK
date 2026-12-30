@@ -15,6 +15,7 @@ rme_cxx_binary(
 
 rme_cxx_binary(
     name = "io_bench",
+    pch = "//third_party:asio_pch",
     srcs = ["io_bench.cpp"],
     deps = [
         "//consensus:consensus",

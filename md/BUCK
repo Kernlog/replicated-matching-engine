@@ -19,6 +19,7 @@ rme_cxx_library(
 
 rme_cxx_library(
     name = "subscriber",
+    pch = "//third_party:asio_pch",
     srcs = ["subscriber.cpp"],
     exported_headers = ["subscriber.hpp"],
     exported_deps = [

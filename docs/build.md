@@ -27,10 +27,13 @@ simulator, and skips what uses Linux system calls.
 |---|---|
 | `buck2/toolchains/BUCK` | the compiler, and the flags of each mode |
 | `buck2/BUCK` | the modes (`release`, `lto`, `asan`, `tsan`, `fuzz`) and where actions run |
-| `buck2/cxx.bzl` | `rme_cxx_library`, `rme_cxx_binary`, `rme_cxx_tests`: our warnings and cache policy |
+| `buck2/cxx.bzl` | `rme_cxx_library`, `rme_cxx_binary`, `rme_cxx_tests`: our warnings, precompiled headers and cache policy |
 | `tools/tidy.bxl` | the clang-tidy action of each source file |
 | `third_party/BUCK` | the releases vcpkg's baseline uses, pinned by content, without its patches |
 | `*/BUCK` | targets; a header is visible only to targets that depend on the one that owns it |
+
+The headers of gtest and asio are precompiled for the targets that name them as `pch`.
+That can hide a missing include, so clang-tidy and CMake build without. So does `lto`, except for tests.
 
 ## The compiler
 

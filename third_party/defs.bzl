@@ -1,3 +1,20 @@
+# Those our code includes. They bring in <chrono>, which is as slow to parse as they are.
+ASIO_HEADERS = [
+    "asio/as_tuple.hpp",
+    "asio/awaitable.hpp",
+    "asio/buffer.hpp",
+    "asio/co_spawn.hpp",
+    "asio/connect.hpp",
+    "asio/detached.hpp",
+    "asio/io_context.hpp",
+    "asio/ip/tcp.hpp",
+    "asio/post.hpp",
+    "asio/read.hpp",
+    "asio/steady_timer.hpp",
+    "asio/use_awaitable.hpp",
+    "asio/write.hpp",
+]
+
 def github_archive(name, repo, ref, prefix, sha256, files = []):
     native.http_archive(
         name = name,
