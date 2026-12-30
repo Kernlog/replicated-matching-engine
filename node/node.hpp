@@ -93,6 +93,8 @@ class Node {
 
   // From one client-facing thread: a command record for the leader to replicate.
   void submit(std::vector<std::byte> command) noexcept;
+  // The same without waiting for room: false, with the command left as it was, if there is none.
+  bool try_submit(std::vector<std::byte>& command) noexcept;
 
   // From the client-facing thread: done runs on the core thread with the replica image, between
   // two applies, so whatever the core publishes alongside is consistent with it. The image is no
