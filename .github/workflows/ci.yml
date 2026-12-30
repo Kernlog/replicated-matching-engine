@@ -21,30 +21,49 @@ jobs:
     name: build-test (gcc)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      built: ${{ steps.what.outputs.build }}
     env:
       CXX: g++-13
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
+        with:
+          fetch-depth: 2
+      # A pull request that leaves alone everything CMake reads would build what main built.
+      - id: what
+        run: |
+          unread='^docs/|\.md$|^LICENSE$|(^|/)BUCK$|^buck2/|^third_party/|^\.buckconfig$|^spec/|^chaos/.*\.(go|py|sh)$'
+          unread+='|^tools/(buck2$|.*\.(bxl|py|sh)$)|^Dockerfile$|^compose\.yaml$|^\.github/(actions/(buck2|candidate)/|workflows/)'
+          build=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && ! git diff --name-only HEAD^1 HEAD | grep -vE "$unread" |
+            grep -q . && ! git diff --name-only HEAD^1 HEAD | grep -qx .github/workflows/ci.yml; then build=false; fi
+          echo "build=$build" | tee -a "$GITHUB_OUTPUT"
+      - if: steps.what.outputs.build == 'true'
+        uses: ./.github/actions/setup
         with:
           cache-key: gcc-release
-      - run: cmake --preset release
-      - run: cmake --build --preset release
-      - run: ctest --preset release
-      - name: replay 10M commands
+      # Not optimized at link time: this binary does not ship, and linking the tests took half a minute.
+      - if: steps.what.outputs.build == 'true'
+        run: cmake --preset release -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF && cmake --build --preset release
+      - if: steps.what.outputs.build == 'true'
+        run: ctest --preset release
+      - if: steps.what.outputs.build == 'true'
+        name: replay 10M commands
         shell: bash
         run: |
           log="$RUNNER_TEMP/replay.log"
           build/release/tools/gen_log 1 10000000 "$log"
           { sha256sum "$log" | cut -d' ' -f1; build/release/tools/replay "$log"; } | tee replay-gcc.txt
-      - uses: actions/upload-artifact@v7
+      - if: steps.what.outputs.build == 'true'
+        uses: actions/upload-artifact@v7
         with:
           name: replay-gcc
           path: replay-gcc.txt
 
   replay-gate:
     needs: [build-test, buck2]
+    if: needs.build-test.outputs.built == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
