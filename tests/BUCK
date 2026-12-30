@@ -1,9 +1,20 @@
 load("//buck2:cxx.bzl", "rme_pch")
+load("//third_party:defs.bzl", "ASIO_HEADERS")
 
-# Only what third parties ship: a change to anything in here recompiles every test.
 rme_pch(
     name = "test_pch",
-    src = "test_pch.hpp",
+    headers = ["gtest/gtest.h"],
     deps = ["//third_party:gtest"],
+    visibility = ["PUBLIC"],
+)
+
+# For tests of code that uses //third_party:asio_pch.
+rme_pch(
+    name = "asio_test_pch",
+    headers = ["gtest/gtest.h"] + ASIO_HEADERS,
+    deps = [
+        "//third_party:asio",
+        "//third_party:gtest",
+    ],
     visibility = ["PUBLIC"],
 )

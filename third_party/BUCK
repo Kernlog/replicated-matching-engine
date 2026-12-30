@@ -1,4 +1,5 @@
-load(":defs.bzl", "github_archive", "third_party_library")
+load("//buck2:cxx.bzl", "rme_pch")
+load(":defs.bzl", "ASIO_HEADERS", "github_archive", "third_party_library")
 
 # The releases vcpkg.json's baseline uses, pinned by content, without vcpkg's own patches.
 github_archive(
@@ -242,4 +243,11 @@ third_party_library(
         "src/color_sinks.cpp",
         "src/spdlog.cpp",
     ],
+)
+
+rme_pch(
+    name = "asio_pch",
+    headers = ASIO_HEADERS,
+    deps = [":asio"],
+    visibility = ["PUBLIC"],
 )
