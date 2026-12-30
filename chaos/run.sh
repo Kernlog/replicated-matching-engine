@@ -8,6 +8,7 @@ faults=${FAULTS:-kill,partition,latency,pause}
 seconds=${SECONDS_PER_RUN:-60}
 seed=${SEED:-1}
 export SNAPSHOT_EVERY=${SNAPSHOT_EVERY:-0}
+export ELECTION_TICKS=${ELECTION_TICKS:-10}
 out=${OUT:-chaos/runs/$faults-snap$SNAPSHOT_EVERY-$seed}
 client=${CLIENT:-build/release/tools/chaos_client}
 mkdir -p "$out"

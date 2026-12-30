@@ -263,6 +263,10 @@ int run(const std::vector<rme::gateway::Endpoint>& endpoints, double rate, doubl
             << " acked=" << acked << " applied=" << applied << " p50_us=" << us(50)
             << " p99_us=" << us(99) << " p99.9_us=" << us(99.9) << " p99.99_us=" << us(99.99)
             << " max_us=" << static_cast<double>(hdr_max(merged.get())) / 1000.0 << '\n';
+  if (acked < sent) {
+    std::cerr << "loadgen: " << sent - acked
+              << " commands got no ack: the leader changed, or the cluster fell behind\n";
+  }
   if (!out.empty()) {
     const std::unique_ptr<FILE, FileCloser> file(std::fopen(out.c_str(), "w"));
     if (file) {
