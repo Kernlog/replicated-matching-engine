@@ -67,12 +67,10 @@ END
       label=y run "$bin/y" 10000 --seconds 4
       label=y-2-nodes run "$bin/y" 10000 --seconds 4 --nodes 2
     done ;;
-  settings) for round in 1 2 3 4; do for rate in 500 10000; do
-      label=default run "$bin/main" $rate --seconds 4 --nodes 2
-      label=busy-poll run "$bin/main" $rate --seconds 4 --nodes 2 --flags --busy-poll
-    done; for bytes in 48 3072 65536; do for rate in 10000 100000; do
-      label=entry-$bytes run "$bin/y" $rate --seconds 4 --nodes 2 --flags "--max-entry-bytes $bytes"
-    done; done; done ;;
+  settings) for round in 1 2 3 4 5; do for rate in 100 500 2000 10000; do
+      label=sleeps run "$bin/y" $rate --seconds 5 --nodes 2
+      label=busy-poll run "$bin/y" $rate --seconds 5 --nodes 2 --flags=--busy-poll
+    done; done ;;
   cpu) for round in 1 2 3 4 5 6; do for label in y yquiet; do
       run "$bin/$label" 50000 --seconds 4 --nodes 2 --preload "$bin/names.so"
     done; done
