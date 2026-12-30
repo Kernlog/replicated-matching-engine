@@ -62,4 +62,4 @@ jobs:
             echo
             head -c 60000 report.md
           } > body.md
-          gh issue create --repo "$GITHUB_REPOSITORY" --title "stress: a real-IO test is flaky ($(date -u +%F))" --body-file body.md
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "stress: a real-IO test failed or never ran ($(date -u +%F))" --body-file body.md
