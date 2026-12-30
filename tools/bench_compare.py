@@ -3,7 +3,8 @@
 
 usage: bench_compare.py BASE_SHA HEAD_SHA BASE_DIR HEAD_DIR
 
-Each DIR holds benchmark JSON files and optionally sizes.json ({"name": bytes}).
+Each DIR holds benchmark JSON files and optionally sizes.json ({"name": bytes}). Benchmarks whose
+binaries are the same on both sides are left out by the caller; both are empty if all are.
 """
 import json
 import pathlib
@@ -81,6 +82,10 @@ def change_cell(metric, bases, heads):
 def main():
     base_sha, head_sha, base_dir, head_dir = sys.argv[1:5]
     base, head = metrics(base_dir), metrics(head_dir)
+    if not base and not head:
+        print(f"{MARKER}\n### Benchmarks\n\nThe benchmark binaries of `{head_sha[:7]}` are those of"
+              f" `{base_sha[:7]}`, byte for byte. There is nothing to measure.")
+        return
     lines = [
         MARKER,
         f"### Benchmarks: base `{base_sha[:7]}` vs head `{head_sha[:7]}`",
@@ -99,6 +104,7 @@ def main():
         lines.append(f"| `{name}` | {label(metric)} | " + " | ".join(cells) + " |")
     lines += [
         "",
+        "Benchmarks whose binary did not change are left out.",
         f"Medians of alternated base/head runs on pinned cores of a shared GitHub runner;"
         f" a change is named only past {NOISE:.0f}% and when no base run overlaps a head run. Latency includes one `steady_clock` read per"
         f" command. Raw JSON is attached to the run as the `bench-results` artifact.",
