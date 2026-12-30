@@ -40,6 +40,9 @@ using consensus::NodeId;
 using consensus::Snapshot;
 using consensus::Term;
 
+// The default is 64 MB, and every open reads all of it.
+constexpr WalOptions kSmall{.segment_bytes = std::uint64_t{1} << 16U};
+
 void expect_same(const Durable& disk, const MemoryStorage& memory) {
   EXPECT_EQ(disk.state, memory.state());
   EXPECT_EQ(disk.snapshot, memory.snapshot());
@@ -83,7 +86,7 @@ TEST(DiskStorage, SyncWithoutChangesWritesNothing) {
 void expect_either(const std::vector<Disk>& points, const MemoryStorage& before,
                    const MemoryStorage& after) {
   for (const Disk& point : points) {
-    const TempDir dir;
+    const MemoryDir dir;
     point.write_to(dir.path());
     for (int open = 0; open < 2; ++open) {
       DiskStorage disk(dir.path(), WalOptions{.segment_bytes = 8192});
@@ -99,7 +102,7 @@ TEST(DiskStorage, MatchesMemoryStorageAcrossRandomReopens) {
   const SkipSyncs skip;
   for (std::uint64_t seed = 1; seed <= 20; ++seed) {
     SCOPED_TRACE(seed);
-    const TempDir dir;
+    const MemoryDir dir;
     Rng rng(seed);
     MemoryStorage memory;
     std::optional<DiskStorage> disk(std::in_place, dir.path(), WalOptions{.segment_bytes = 8192});
@@ -241,7 +244,7 @@ std::unique_ptr<DiskStorage> open(const std::filesystem::path& root, WalOptions 
 }
 
 Durable reopened(const Disk& crashed, WalOptions options) {
-  const TempDir root;
+  const MemoryDir root;
   crashed.write_to(root.path());
   const std::unique_ptr<DiskStorage> disk = open(root.path(), options);
   return disk ? disk->take_recovered() : Durable{};
@@ -250,7 +253,7 @@ Durable reopened(const Disk& crashed, WalOptions options) {
 // Opens a crashed directory, crashing that open at each of its own write points too, then appends
 // to it. Whatever an open returned or a sync finished has to survive losing power right after.
 void expect_usable(const Disk& crashed, const SnapshotSync& sync, WalOptions options) {
-  const TempDir root;
+  const MemoryDir root;
   crashed.write_to(root.path());
   std::unique_ptr<DiskStorage> disk;
   const std::vector<Disk> opening =
@@ -375,7 +378,7 @@ TEST(DiskStorageCrash, SegmentRollsAnywhereAroundTheMark) {
     for (const std::uint64_t at : {8U, 12U, 40U}) {
       SCOPED_TRACE("tail " + std::to_string(size) + " snapshot " + std::to_string(at));
       const std::vector<Entry> log = concat(run(1, 1, 11), run(1, 12, 12, size));
-      const TempDir dir;
+      const MemoryDir dir;
       fill(dir.path(), log, options);
       const std::uint64_t next = std::max<std::uint64_t>(at, 12) + 1;
       const SnapshotSync sync{
@@ -692,7 +695,7 @@ TEST(DiskStorage, KeepsEntriesAfterAMarkWhoseOwnEntryWasReleased) {
       for (std::uint64_t second = first + 1; second <= last; ++second) {
         SCOPED_TRACE(std::to_string(last) + " entries, snapshots at " + std::to_string(first) +
                      " and " + std::to_string(second));
-        const TempDir dir;
+        const MemoryDir dir;
         {
           DiskStorage disk(dir.path(), options);
           disk.save(kState);
@@ -802,13 +805,13 @@ TEST(DiskStorage, RefusesALogThatStartsAfterItsSnapshotMark) {
 TEST(DiskStorage, RefusesADirectoryThatLostItsWholeLog) {
   const TempDir dir;
   {
-    DiskStorage disk(dir.path());
+    DiskStorage disk(dir.path(), kSmall);
     disk.save(HardState{.term = Term(2), .vote = {}});
     disk.append(run(2, 1, 3));
     disk.sync();
   }
   std::filesystem::remove_all(dir.path() / "wal");
-  expect_refused(dir.path(), {});
+  expect_refused(dir.path(), kSmall);
 }
 
 // A node that lost its newer hard state, or got an old one back, may have voted in a term it no
@@ -819,7 +822,7 @@ TEST(DiskStorage, RefusesAHardStateOlderThanTheLog) {
   const std::filesystem::path old = dir.path() / "old_state";
   const HardState vote{.term = Term(5), .vote = NodeId(2)};
   {
-    DiskStorage disk(dir.path());
+    DiskStorage disk(dir.path(), kSmall);
     disk.save(HardState{.term = Term(4), .vote = NodeId(1)});
     disk.append(run(4, 1, 3));
     disk.sync();
@@ -828,11 +831,11 @@ TEST(DiskStorage, RefusesAHardStateOlderThanTheLog) {
     disk.append(run(5, 4, 4));
     disk.sync();
   }
-  EXPECT_EQ(DiskStorage(dir.path()).take_recovered().state, vote);
+  EXPECT_EQ(DiskStorage(dir.path(), kSmall).take_recovered().state, vote);
   std::filesystem::rename(old, file);
-  expect_refused(dir.path(), {}, "hard_state is at term 4 but the log reached term 5");
+  expect_refused(dir.path(), kSmall, "hard_state is at term 4 but the log reached term 5");
   std::filesystem::remove(file);
-  expect_refused(dir.path(), {}, "hard_state is at term 0 but the log reached term 5");
+  expect_refused(dir.path(), kSmall, "hard_state is at term 0 but the log reached term 5");
 }
 
 // The newest term may be left only in a snapshot, its mark, or an entry that was replaced since.
@@ -841,7 +844,7 @@ TEST(DiskStorage, RefusesAHardStateOlderThanWhatTheLogDropped) {
     SCOPED_TRACE(compacted);
     const TempDir dir;
     {
-      DiskStorage disk(dir.path());
+      DiskStorage disk(dir.path(), kSmall);
       disk.save(HardState{.term = Term(5), .vote = NodeId(2)});
       disk.append(run(4, 1, 3));
       disk.append(run(5, 3, 3));
@@ -854,22 +857,23 @@ TEST(DiskStorage, RefusesAHardStateOlderThanWhatTheLogDropped) {
       disk.sync();
     }
     std::filesystem::remove(dir.path() / "hard_state");
-    expect_refused(dir.path(), {}, "hard_state is at term 0 but the log reached term 5");
+    expect_refused(dir.path(), kSmall, "hard_state is at term 0 but the log reached term 5");
   }
 }
 
 TEST(DiskStorage, RefusesAHardStateOlderThanAnUnmarkedSnapshot) {
   const TempDir dir;
-  fill(dir.path(), run(4, 1, 3), {});
+  fill(dir.path(), run(4, 1, 3), kSmall);
   const TempDir other;
   {
-    DiskStorage disk(other.path());
+    DiskStorage disk(other.path(), kSmall);
     disk.save(HardState{.term = Term(10), .vote = {}});
     disk.save_snapshot(snapshot_at(8, 10));
     disk.sync();
   }
   std::filesystem::copy_file(other.path() / "snapshot", dir.path() / "data" / "snapshot");
-  expect_refused(dir.path() / "data", {}, "hard_state is at term 9 but the log reached term 10");
+  expect_refused(dir.path() / "data", kSmall,
+                 "hard_state is at term 9 but the log reached term 10");
 }
 
 // A segment is synced whole before the next one exists, so no crash can take any part of it back.
@@ -1058,7 +1062,7 @@ void expect_in_use(const std::filesystem::path& dir) {
 TEST(DiskStorage, RefusesADirectoryThatIsOpen) {
   const TempDir dir;
   {
-    DiskStorage disk(dir.path());
+    DiskStorage disk(dir.path(), kSmall);
     disk.save(HardState{.term = Term(1), .vote = {}});
     disk.append(run(1, 1, 5));
     disk.sync();
@@ -1067,7 +1071,7 @@ TEST(DiskStorage, RefusesADirectoryThatIsOpen) {
     disk.sync();
     expect_in_use(dir.path());
   }
-  EXPECT_EQ(DiskStorage(dir.path()).take_recovered().log, run(1, 1, 9));
+  EXPECT_EQ(DiskStorage(dir.path(), kSmall).take_recovered().log, run(1, 1, 9));
 }
 
 TEST(DiskStorage, AKilledOwnerLeavesItsDirectoryFree) {
@@ -1076,7 +1080,7 @@ TEST(DiskStorage, AKilledOwnerLeavesItsDirectoryFree) {
   ASSERT_EQ(::pipe(ready.data()), 0);
   const pid_t owner = ::fork();
   if (owner == 0) {
-    const DiskStorage disk(dir.path());
+    const DiskStorage disk(dir.path(), kSmall);
     const char byte = 1;
     if (::write(ready[1], &byte, 1) == 1) {
       ::pause();
@@ -1091,7 +1095,7 @@ TEST(DiskStorage, AKilledOwnerLeavesItsDirectoryFree) {
   int status = 0;
   EXPECT_EQ(::waitpid(owner, &status, 0), owner);
   EXPECT_TRUE(WIFSIGNALED(status));
-  EXPECT_NO_THROW(DiskStorage{dir.path()});
+  EXPECT_NO_THROW(DiskStorage(dir.path(), kSmall));
   ::close(ready[0]);
   ::close(ready[1]);
 }
@@ -1107,12 +1111,12 @@ TEST(DiskStorage, OpensUnderAParentItMayNotRead) {
   using std::filesystem::perms;
   std::filesystem::permissions(parent.path(), perms::owner_exec);
   {
-    DiskStorage disk(dir);
+    DiskStorage disk(dir, kSmall);
     disk.save(kState);
     disk.append(run(1, 1, 3));
     disk.sync();
   }
-  EXPECT_EQ(DiskStorage(dir).take_recovered().log, run(1, 1, 3));
+  EXPECT_EQ(DiskStorage(dir, kSmall).take_recovered().log, run(1, 1, 3));
   std::filesystem::permissions(parent.path(), perms::owner_all);
 }
 
