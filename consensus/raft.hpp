@@ -62,8 +62,9 @@ class Raft {
   const Snapshot& compact(Index index, std::vector<std::byte> data);
   // False on a leader that still has to send some member the entry at index, or does not know yet.
   [[nodiscard]] bool sent_to_all(Index index) const noexcept;
-  // Steps down if the others can go on without this leader: a majority of them, itself left out,
-  // holds everything it committed. False if they cannot, or it does not lead.
+  // Steps down if the others can go on without this leader: enough for a majority without it have
+  // answered since the last quorum check, can vote and hold everything it committed. False if not,
+  // which may only mean that this check was just now, or if it does not lead.
   bool hand_over();
 
   [[nodiscard]] NodeId id() const noexcept { return config_.id; }

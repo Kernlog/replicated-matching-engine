@@ -130,7 +130,7 @@ void Raft::check_quorum() {
 
 bool Raft::hand_over() {
   const auto holders = std::ranges::count_if(progress_, [&](const Progress& peer) {
-    return peer.id != config_.id && !peer.recovering && peer.match >= commit_;
+    return peer.id != config_.id && peer.recent_active && !peer.recovering && peer.match >= commit_;
   });
   if (role_ != Role::kLeader || !is_quorum(static_cast<std::size_t>(holders))) {
     return false;

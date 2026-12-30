@@ -191,6 +191,8 @@ TEST(ClusterTest, ReplicasAgreeOnWhatTheyForgetAtTheirLimits) {
   EXPECT_GT(dropped, 100U);
 }
 
+// How often depends on the seeds. When a leader must hand over, and when not, is in
+// StalledDiskTest; this shows that it happens among real elections and breaks no invariant.
 TEST(ClusterTest, ALeaderWhoseDiskHangsHandsOver) {
   std::uint64_t handed_over = 0;
   for (std::uint64_t seed = 1; seed <= 10; ++seed) {

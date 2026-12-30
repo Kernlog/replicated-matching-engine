@@ -137,7 +137,7 @@ class ReadyQueue {
 
   // Raft leaves recovery as soon as it has stepped the entries and the vote that complete it, which
   // may still be queued for the disk. A crash before they are durable must still find the node
-  // marked as recovering. Call after every take.
+  // marked as recovering. Call after every take, and not while Raft has a Ready that waits for one.
   template <AsyncStorage S>
   bool recovery_durable(const Raft& raft, const S& storage) {
     if (raft.recovering()) {

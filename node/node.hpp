@@ -66,7 +66,9 @@ struct NodeStatus {
 
 // One replica: a network thread (Asio), a core thread that owns Raft and the engine, and a storage
 // thread that group-commits. The core never blocks on disk or network: it hands writes to the
-// storage thread and holds every message and apply that depends on them until they are durable.
+// storage thread while that has room and holds every message and apply that depends on them until
+// they are durable. The one exception is a node that lost its disk, which removes its marker, and
+// waits for that, once it has recovered.
 class Node {
  public:
   using OutcomeHandler = std::function<void(std::uint64_t index, const engine::LentOutcome&)>;

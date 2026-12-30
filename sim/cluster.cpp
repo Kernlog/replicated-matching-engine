@@ -311,7 +311,8 @@ void Cluster::process(std::size_t i) {
   Wire wire{&network_, &storage.disk(), &checker_, &raft};
   Applier applier{&machines_[i], &storage.disk(), &checker_,
                   &clients_,     raft.id(),       raft.role() == consensus::Role::kLeader};
-  if (raft.has_ready()) {
+  const bool room = has_room(i);
+  if (room && raft.has_ready()) {
     queues_[i].take(raft, storage, wire);
   }
   if (!sync(i)) {
@@ -329,24 +330,28 @@ void Cluster::process(std::size_t i) {
     progressed_at_[i] = queue_.now();
   }
   observe(i);
-  if (lost_[i] && queues_[i].recovery_durable(raft, storage)) {
+  if (lost_[i] && room && queues_[i].recovery_durable(raft, storage)) {
     lost_[i] = false;
     if (network_.partitioned()) {
       note(Situation::kRecoveredDuringPartition);
     }
     checker_.on_unmarked(raft.id(), storage.disk());
   }
-  if (queues_[i].compact(raft, storage, machines_[i].applied(),
-                         {.entries = config_.workload.snapshot_every,
-                          .bytes = config_.workload.snapshot_every_bytes},
-                         [&] {
-                           checker_.on_cut(raft, machines_[i].applied(),
-                                           queues_[i].applied_bytes());
-                           return machines_[i].snapshot();
-                         })) {
+  if (has_room(i) && queues_[i].compact(raft, storage, machines_[i].applied(),
+                                        {.entries = config_.workload.snapshot_every,
+                                         .bytes = config_.workload.snapshot_every_bytes},
+                                        [&] {
+                                          checker_.on_cut(raft, machines_[i].applied(),
+                                                          queues_[i].applied_bytes());
+                                          return machines_[i].snapshot();
+                                        })) {
     ++stats_.snapshots;
     sync(i);
   }
+}
+
+bool Cluster::has_room(std::size_t i) const {
+  return config_.storage.room == 0 || storages_[i].waiting() < config_.storage.room;
 }
 
 bool Cluster::sync(std::size_t i) {

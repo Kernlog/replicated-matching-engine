@@ -149,11 +149,16 @@ A command counts as committed once two of the three nodes have it on disk, so a 
 holds nothing up unless the third node is gone. One under the leader does, since it answers a command only
 once everything it wrote before is on its own disk. Its heartbeats do not wait for that, so the others
 would stay loyal for as long as the disk hangs. After 10 election timeouts in which its disk finishes
-nothing, 1 s by default, it hands over: it steps down if the others hold everything it has committed, so
-that they can go on without it. Clients then waited 1.2 s in all, however long the disk hung. A shorter
-stall costs them its own length, so handing over sooner would gain little and move the lead for a disk
-that is merely slow, as when it writes a snapshot of up to 38 MB. A node whose disk hangs cannot ask for
-votes, so it does not take the lead back until the disk answers. A single node never steps down.
+nothing, 1 s by default, it hands over: it steps down if the others answer and hold everything it has
+committed, so that they can go on without it. Clients then waited 1.2 s in all, however long the disk hung.
+Under load it goes sooner. Once 1,024 writes wait for the disk it takes on no more and sends nothing,
+heartbeats included, so the others elect a leader without being asked.
+
+A shorter stall costs clients its own length, so handing over sooner would gain little and move the lead for
+a disk that is merely slow, as when it writes a snapshot of up to 38 MB. By design, a disk that finishes
+something within every 10 timeouts keeps the lead, however slow that makes it. A node whose disk hangs
+cannot ask for votes, so it does not take the lead back until the disk answers. A single node never steps
+down.
 
 If the disks of two nodes stall for longer than an election takes, 100 to 200 ms by default, the leader
 hears nothing in time and steps down. Votes have to be on disk as well, so elections repeat until the

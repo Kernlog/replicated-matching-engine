@@ -560,7 +560,8 @@ TEST(StalledDiskTest, LeaderHandsOverToThoseWhoCommittedWithoutIt) {
   slow.propose();
   slow.acks({2, 3});
   const int ticks = slow.ticks_until_handed_over({2, 3}, kLongStall);
-  EXPECT_EQ(ticks, 10 * kElectionTicks);
+  // One more than that: a quorum check fell on the last tick and forgot who had answered.
+  EXPECT_EQ(ticks, 10 * kElectionTicks + 1);
   EXPECT_EQ(slow.raft.role(), Role::kFollower);
   EXPECT_EQ(slow.raft.term(), term);
   // The heartbeats of its last tick still go out. After them nothing does until its disk is back,
@@ -616,6 +617,24 @@ TEST(StalledDiskTest, LeaderStaysWhileItsVoteIsNeeded) {
     slow.acks({2});
   }
   EXPECT_EQ(slow.raft.role(), Role::kLeader);
+}
+
+// Both committed the entry, then one died, and the other cannot win alone.
+TEST(StalledDiskTest, LeaderStaysWhileTooFewOfTheOthersAreAlive) {
+  SlowLeader slow(3);
+  slow.propose();
+  slow.acks({2, 3});
+  EXPECT_EQ(slow.ticks_until_handed_over({2}, kLongStall), kLongStall);
+  EXPECT_EQ(slow.raft.role(), Role::kLeader);
+  EXPECT_LT(slow.ticks_until_handed_over({2, 3}, kLongStall), kElectionTicks);
+}
+
+TEST(StalledDiskTest, OneNodeDownOfFiveDoesNotKeepTheLeaderThere) {
+  SlowLeader slow(5);
+  slow.propose();
+  slow.acks({2, 3, 4});
+  EXPECT_LT(slow.ticks_until_handed_over({2, 3, 4}, kLongStall), 11 * kElectionTicks);
+  EXPECT_EQ(slow.raft.role(), Role::kFollower);
 }
 
 // They answer, but do not have the entry yet, so its disk is not what clients wait for.

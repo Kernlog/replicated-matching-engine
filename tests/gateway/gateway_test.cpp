@@ -748,6 +748,50 @@ TEST(Gateway, UnansweredCommandsDoNotKeepAClientFromItsRedirect) {
   EXPECT_EQ(wire.next_frame().first, static_cast<std::uint16_t>(FrameType::kRedirect));
 }
 
+// Every command is a write of its own, so the hung disk soon has no room for the next one. The
+// leader has to notice all the same that another took over, or its clients wait for the disk.
+TEST(Gateway, RedirectsWhileTheLeadersDiskHangsUnderLoad) {
+  std::array<std::atomic<bool>, 3> held{};
+  LocalCluster cluster(3, [&](std::uint32_t id, node::Node& node, Gateway&) {
+    node.before_sync([&disk = held.at(id - 1)] { disk.wait(true); });
+  });
+  ASSERT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
+  const std::uint32_t stalled = cluster.leader().value_or(1);
+  Wire wire(cluster.client_port(stalled));
+  const std::uint64_t session = wire.open_session(1);
+  auto& disk = held.at(stalled - 1);
+  disk.store(true);
+  std::atomic<bool> redirected{false};
+  std::jthread reads([&] {
+    try {
+      while (wire.next_frame().first != static_cast<std::uint16_t>(FrameType::kRedirect)) {
+      }
+      redirected.store(true);
+    } catch (const std::system_error&) {
+      return;
+    }
+  });
+  // Fewer than the node's ring of commands takes, so that none is left to block the gateway.
+  for (std::uint64_t seq = 1; !redirected && seq <= 8000; ++seq) {
+    wire.submit(command(session, seq, engine::Cancel{OrderId(1)}));
+    std::this_thread::sleep_for(std::chrono::microseconds(seq <= 6000 ? 100 : 10'000));
+  }
+  EXPECT_TRUE(redirected);
+  EXPECT_NE(cluster.node(stalled).status().role, consensus::Role::kLeader);
+  const auto other = [&] {
+    const std::optional<std::uint32_t> leader = cluster.leader();
+    return leader && *leader != stalled;
+  };
+  EXPECT_TRUE(LocalCluster::eventually(other, std::chrono::seconds(20)));
+  if (other()) {
+    Wire served(cluster.client_port(cluster.leader().value_or(1)));
+    EXPECT_NE(served.open_session(2), 0U);
+  }
+  disk.store(false);
+  disk.notify_all();
+  wire.hang_up();
+}
+
 TEST_F(GatewayBacklog, ClosesAConnectionThatAnnouncesAFrameNoClientSends) {
   Wire wire(cluster.client_port(1));
   std::vector<std::byte> frame;

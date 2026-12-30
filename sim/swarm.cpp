@@ -92,6 +92,7 @@ SimConfig swarm(std::uint64_t seed) {
     const std::uint64_t election = config.raft.election_ticks * config.tick_interval.value();
     config.storage.hang_one_in = static_cast<std::uint32_t>(100 + hang.below(2000));
     config.storage.max_hang = Time(std::min<std::uint64_t>(election * 40, 10'000));
+    config.storage.room = hang.chance(1, 2) ? 1 + hang.below(64) : 0;
   }
   return config;
 }
@@ -114,7 +115,8 @@ std::string describe(const SimConfig& config) {
          " stall=" + std::to_string(config.storage.stall) + "x" +
          std::to_string(config.storage.max_stall.value()) + " hang=1/" +
          std::to_string(config.storage.hang_one_in) + "x" +
-         std::to_string(config.storage.max_hang.value()) + " batch=1/" +
+         std::to_string(config.storage.max_hang.value()) +
+         " room=" + std::to_string(config.storage.room) + " batch=1/" +
          std::to_string(config.storage.batch_one_in) +
          " clients=" + std::to_string(config.workload.clients.count) +
          " snapshot_every=" + std::to_string(config.workload.snapshot_every) +

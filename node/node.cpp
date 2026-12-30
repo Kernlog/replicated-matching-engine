@@ -159,15 +159,22 @@ void Node::run(const std::stop_token& stop) {
       report_refused_matches(now);
       busy = true;
     }
-    if (raft_.has_ready()) {
+    // Under load a disk that hangs soon has no room for another write. Raft then keeps what it has
+    // to say, heartbeats too, but still ticks and listens, so it learns that it no longer leads.
+    const bool room = !storage_thread().full();
+    if (room && raft_.has_ready()) {
       readies_.take(raft_, disk, wire);
       busy = true;
     }
     busy = readies_.release(raft_, disk, wire, machine) || busy;
-    readies_.compact(raft_, disk, consensus::Index(replica_.applied_index()),
-                     {.entries = config_.snapshot_every, .bytes = config_.snapshot_every_bytes},
-                     [this] { return replica_.snapshot(); });
-    finish_recovery();
+    if (!storage_thread().full()) {
+      readies_.compact(raft_, disk, consensus::Index(replica_.applied_index()),
+                       {.entries = config_.snapshot_every, .bytes = config_.snapshot_every_bytes},
+                       [this] { return replica_.snapshot(); });
+    }
+    if (room) {
+      finish_recovery();
+    }
     if (sent_) {
       transport_.flush();
       sent_ = false;
