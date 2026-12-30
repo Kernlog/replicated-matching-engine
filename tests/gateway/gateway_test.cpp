@@ -725,8 +725,6 @@ TEST_F(GatewayBacklog, GoesOnAfterASnapshot) {
   wire.hang_up();
 }
 
-// A leader that loses its place never answers what it had taken, and the client has to hear where
-// to go instead.
 TEST(Gateway, StopsWhileTheNodeHasNoRoomForCommands) {
   std::atomic<bool> held{false};
   Gateway* gateway = nullptr;
@@ -762,6 +760,8 @@ TEST(Gateway, StopsWhileTheNodeHasNoRoomForCommands) {
   held.notify_all();
 }
 
+// A leader that loses its place never answers what it had taken, and the client has to hear where
+// to go instead.
 TEST(Gateway, UnansweredCommandsDoNotKeepAClientFromItsRedirect) {
   std::array<const Gateway*, 3> gateways{};
   node::NodeConfig config;
