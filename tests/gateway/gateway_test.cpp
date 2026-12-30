@@ -505,19 +505,22 @@ class Reader {
 
 struct GatewayBacklog : ::testing::Test {
   GatewayBacklog()
-      : cluster(1, [this](std::uint32_t, node::Node& node, Gateway& started) {
-          gateway = &started;
-          node.on_entry([this](const consensus::Entry& entry, std::uint64_t) {
-            applied.fetch_add(entry.data.size() / codec::kClientRecordSize);
-          });
-          node.before_sync([this] {
-            if (disk_held.load()) {
-              waiting.store(true);
-              disk_held.wait(true);
-              waiting.store(false);
-            }
-          });
-        }) {
+      : cluster(
+            1,
+            [this](std::uint32_t, node::Node& node, Gateway& started) {
+              gateway = &started;
+              node.on_entry([this](const consensus::Entry& entry, std::uint64_t) {
+                applied.fetch_add(entry.data.size() / codec::kClientRecordSize);
+              });
+              node.before_sync([this] {
+                if (disk_held.load()) {
+                  waiting.store(true);
+                  disk_held.wait(true);
+                  waiting.store(false);
+                }
+              });
+            },
+            roomy()) {
     EXPECT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
   }
   void TearDown() override { release_disk(); }
@@ -548,6 +551,15 @@ struct GatewayBacklog : ::testing::Test {
   static codec::ClientRecordBytes buy(std::uint64_t session, std::uint64_t seq, std::uint64_t id) {
     return command(session, seq,
                    engine::MarketOrder{OrderId(1'000'000 + id), Side::kBuy, Qty(kFills)});
+  }
+
+  // While the disk is held nothing commits, and a core that keeps up makes an entry of each
+  // command. It takes 1,000 beyond what waits in its ring; the disk's queue would block it at
+  // 1,024.
+  static node::NodeConfig roomy() {
+    node::NodeConfig config;
+    config.raft.max_uncommitted_entries = 1000;
+    return config;
   }
 
   // What a node with a held disk surely takes in: the ring to its core has 8,192 slots.
