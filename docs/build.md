@@ -1,7 +1,7 @@
 # Building
 
-Buck2 builds and tests the project; CMake stays as a second, independent build. Every pull request has to
-pass it with gcc, and `cross-check.yml` runs the rest of it once a day.
+Buck2 builds and tests the project; CMake stays as a second, independent build. Every pull request that
+changes code or a toolchain has to pass it with gcc, and `cross-check.yml` runs the rest of it once a day.
 
 ```sh
 tools/buck2 build //...                                   # everything this platform supports
@@ -73,7 +73,8 @@ bazel-remote --dir ~/.cache/rme-build-cache --max_size 5 --grpc_address 127.0.0.
 - **A missing cache costs nothing.** Buck2 waits forever for a server that does not answer, so
   `tools/buck2` greets it first and builds without a cache if it stays silent. If the server dies
   during a build, interrupt it and set `RME_CACHE=off`.
-- **Only `main` writes in CI.** Pull requests read what `main` built.
+- **Only `main` writes in CI.** Pull requests read what `main` built. Every job downloads the whole
+  cache, so `main` starts over with an empty one when it is over 500 MB, most of it from older commits.
 - **Keys are checked every night, in every mode.** `tools/check_reproducible.sh MODE` builds `//...`
   here and again through remote execution, in a container that holds the toolchain and nothing else
   (`buck2/worker`). An action that uses something it does not declare fails there, or gives another
@@ -131,7 +132,7 @@ rules for them come from the root `.clang-tidy` only; other checks follow the so
 
 ## Where build time goes
 
-Every pull request gets a comment comparing its build with its base: a clean build with an empty and
+A pull request that can change build times gets a comment comparing its build with its base: a clean build with an empty and
 a full cache, a build with nothing changed, and a change to a header everything includes. It shows
 the slowest actions and the longest chain of dependent ones, which more cores cannot shorten. The `build-profile` artifact has the raw material; open it in
 [Perfetto](https://ui.perfetto.dev):
