@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <map>
 #include <set>
 
 #include "core/rng.hpp"
@@ -31,9 +32,19 @@ SimStats simulate(std::uint64_t seed) {
   return Cluster(faulty(seed)).run();
 }
 
+// The tests below look at the same seeds, so each is run once for all of them.
+const SimStats& first_run(std::uint64_t seed) {
+  static std::map<std::uint64_t, SimStats> runs;
+  const auto [run, added] = runs.try_emplace(seed);
+  if (added) {
+    run->second = simulate(seed);
+  }
+  return run->second;
+}
+
 TEST(DeterminismTest, SameSeedYieldsSameTrace) {
   for (std::uint64_t seed = 1; seed <= 8; ++seed) {
-    const SimStats first = simulate(seed);
+    const SimStats& first = first_run(seed);
     const SimStats second = simulate(seed);
     EXPECT_EQ(first.trace_hash, second.trace_hash) << "seed " << seed;
     EXPECT_EQ(first.delivered, second.delivered) << "seed " << seed;
@@ -46,20 +57,20 @@ TEST(DeterminismTest, DifferentSeedsYieldDifferentHashes) {
   constexpr std::uint64_t kSeeds = 32;
   std::set<std::uint64_t> hashes;
   for (std::uint64_t seed = 1; seed <= kSeeds; ++seed) {
-    hashes.insert(simulate(seed).trace_hash);
+    hashes.insert(first_run(seed).trace_hash);
   }
   EXPECT_EQ(hashes.size(), kSeeds);
 }
 
 TEST(DeterminismTest, FaultySeedsKeepEverySafetyInvariant) {
   for (std::uint64_t seed = 1; seed <= 64; ++seed) {
-    const SimStats stats = simulate(seed);
+    const SimStats& stats = first_run(seed);
     EXPECT_TRUE(stats.violations.empty()) << "seed " << seed << ": " << stats.violations.front();
   }
 }
 
 TEST(DeterminismTest, TraceCoversFaultsCrashesAndCommits) {
-  const SimStats stats = simulate(1);
+  const SimStats& stats = first_run(1);
   EXPECT_GT(stats.delivered, 10000U);
   EXPECT_GT(stats.applied, 1000U);
   EXPECT_GE(stats.crashes, 2U);
