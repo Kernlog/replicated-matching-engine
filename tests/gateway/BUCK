@@ -3,6 +3,8 @@ load("//buck2:cxx.bzl", "rme_cxx_tests")
 rme_cxx_tests(
     srcs = glob(["*_test.cpp"]),
     deterministic = False,
+    pch = "//tests:asio_test_pch",
+    shards = {"gateway_test": 3},
     deps = [
         "//gateway:gateway",
         "//testing:testing",

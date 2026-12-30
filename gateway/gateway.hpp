@@ -29,6 +29,10 @@ struct GatewayLimits {
   // Replies that clients have not taken yet, over all of them. Past it, clients that are owed more
   // than kPauseUnsentBytes are closed, those that take theirs slowest first.
   std::size_t unsent_bytes = std::size_t{256} << 20U;
+  // How long a client may take nothing it is sent, or be gone without a word, before its connection
+  // is closed. Half of what Client keeps trying for, so that one shut out by its own dead
+  // connections gets back in. The kernel counts in thirds of it, in whole seconds.
+  std::chrono::seconds silent_timeout{15};
 };
 
 // Client-facing TCP endpoint of a node, on its own Asio thread. Submissions go to the node's core;
@@ -47,10 +51,6 @@ class Gateway {
   // Sessions and pending registrations of one connection, which is closed past that many. Any
   // number is taken for a session, so without a limit one client could name millions.
   static constexpr std::size_t kMaxSessions = 8192;
-  // How long a client may take nothing it is sent, or be gone without a word, before its connection
-  // is closed. Half of what Client keeps trying for, so that one shut out by its own dead
-  // connections gets back in.
-  static constexpr std::chrono::seconds kSilentTimeout{15};
 
   Gateway(const std::string& host, std::uint16_t port, GatewayLimits limits = {});
   Gateway(const Gateway&) = delete;

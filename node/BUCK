@@ -2,6 +2,7 @@ load("//buck2:cxx.bzl", "rme_cxx_binary", "rme_cxx_library")
 
 rme_cxx_library(
     name = "node",
+    pch = "//third_party:asio_pch",
     srcs = ["node.cpp"],
     exported_headers = ["node.hpp"],
     deps = ["//third_party:spdlog"],
@@ -30,6 +31,7 @@ rme_cxx_library(
 
 rme_cxx_binary(
     name = "rme_node",
+    pch = "//third_party:asio_pch",
     srcs = ["main.cpp"],
     deps = [
         ":node",
