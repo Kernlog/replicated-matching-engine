@@ -19,6 +19,8 @@ class Storage {
 
   void submit(consensus::Write write) { queued_.push_back(std::move(write)); }
   [[nodiscard]] std::uint64_t synced() const noexcept { return synced_; }
+  // Writes that the sync now running does not take.
+  [[nodiscard]] std::size_t waiting() const noexcept { return queued_.size(); }
 
   // Takes a random number of queued writes, since the thread may wake between two submits. False
   // when nothing is queued or a sync is still running.

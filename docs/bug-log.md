@@ -226,6 +226,13 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Fix: a snapshot leaves at once, like AppendEntries. It holds only committed entries, and the leader's term was durable before it won, so nothing in it depends on what the disk has yet to write
 - Regression: `ReadyQueueTest.AFollowerGetsOneSnapshotWhileTheLeadersDiskHangs`, `ReadyQueueTest.AnInstalledSnapshotIsDurableBeforeTheNodeAsksForVotes`
 
+## B-033: a leader whose disk hangs answers nobody and keeps the others from taking over
+- Found by: holding back one disk of three in a test
+- Symptom: with a healthy majority, no client is answered for as long as the leader's disk stalls, and a client gives up after its 30 seconds (4 of 4). The same stall on a follower costs 5 ms
+- Root cause: heartbeats do not wait for the leader's disk, so the followers stay loyal and commit what it sends, but it applies and answers a committed entry only after everything it wrote before is on its own disk. Under load it was worse: with 1,024 writes waiting, the core thread waited for the disk as well. The heartbeats stopped and another node took over, but the old leader never heard of it and sent no client there
+- Fix: once its disk has finished nothing for 10 election timeouts while a committed entry waits, the leader steps down, if enough of the others answer and hold everything it has committed, and so can go on without it. What waits can be an entry it has synced itself, behind a snapshot that hangs, so this goes by what is held back and not by how far the log is synced. The core no longer waits for room: Raft keeps its next writes and messages until there is some, and goes on ticking and listening
+- Regression: `Client.IsServedWhileTheLeadersDiskHangs`, `Gateway.RedirectsWhileTheLeadersDiskHangsUnderLoad`, `StalledDiskTest.*`, `ClusterTest.ALeaderWhoseDiskHangsHandsOver`; the simulator hangs one disk at a time in a quarter of its seeds, half of those with room for few writes, and counts the leaders that hand over
+
 ## B-034: a gateway cannot stop while its node takes no commands
 - Found by: holding back the disk of a single node in a test
 - Symptom: with the disk held and 12,000 commands sent, `Gateway::stop` had not returned after 5 seconds (3 of 3), and does not before the disk is back

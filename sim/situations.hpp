@@ -24,9 +24,10 @@ enum class Situation : std::uint8_t {
   kRecoveredDuringPartition,
   kSessionForgotten,
   kResultDropped,
+  kStalledLeaderHandedOver,
 };
 
-inline constexpr std::array<std::string_view, 13> kSituations{
+inline constexpr std::array<std::string_view, 14> kSituations{
     "two_leaders_at_once",
     "leader_crashed_with_uncommitted_entries",
     "leader_wiped",
@@ -40,6 +41,7 @@ inline constexpr std::array<std::string_view, 13> kSituations{
     "recovered_during_partition",
     "session_forgotten",
     "result_dropped",
+    "stalled_leader_handed_over",
 };
 
 using SituationCounts = std::array<std::uint64_t, kSituations.size()>;

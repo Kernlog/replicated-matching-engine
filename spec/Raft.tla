@@ -140,6 +140,15 @@ AdvanceCommit(s, i) ==
          {[index |-> j, entry |-> log[s][j], term |-> currentTerm[s]] : j \in 1..i}
     /\ UNCHANGED <<currentTerm, role, votedFor, log, votes, matchIndex, msgs, elected>>
 
+\* A leader without a quorum, or one whose disk hangs, gives up its place but keeps its term, its
+\* vote and what it knows to be committed.
+StepDown(s) ==
+    /\ role[s] = "Leader"
+    /\ role' = [role EXCEPT ![s] = "Follower"]
+    /\ votes' = [votes EXCEPT ![s] = {}]
+    /\ matchIndex' = [matchIndex EXCEPT ![s] = [t \in Servers |-> 0]]
+    /\ UNCHANGED <<currentTerm, votedFor, log, commitIndex, msgs, elected, committed>>
+
 -----------------------------------------------------------------------------
 (* Faults *)
 
@@ -156,7 +165,7 @@ Drop(m) ==
                    committed>>
 
 Next ==
-    \/ \E s \in Servers : Timeout(s) \/ BecomeLeader(s) \/ Restart(s)
+    \/ \E s \in Servers : Timeout(s) \/ BecomeLeader(s) \/ StepDown(s) \/ Restart(s)
     \/ \E s \in Servers, i \in 1..MaxLogLen : AdvanceCommit(s, i)
     \/ \E s \in Servers, v \in Values : ClientRequest(s, v)
     \/ \E s, t \in Servers, prev \in 0..MaxLogLen, n \in 0..1 : SendAppend(s, t, prev, n)

@@ -44,6 +44,8 @@ class StorageThread {
 
   // Core thread only. seq must increase with every call.
   void submit(StorageWork&& work) noexcept;
+  // Core thread only. Whether submit would wait for the disk.
+  [[nodiscard]] bool full() noexcept { return queue_.full(); }
   // Every work with a sequence number at or below this is durable.
   [[nodiscard]] std::uint64_t synced() const noexcept {
     return synced_.load(std::memory_order_acquire);

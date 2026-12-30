@@ -3,8 +3,12 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <map>
+#include <thread>
 #include <vector>
 
 #include "testing/command_stream.hpp"
@@ -56,6 +60,57 @@ TEST(Client, FollowsRedirectsAndSurvivesLeaderLossWithEachSeqAppliedOnce) {
   EXPECT_GT(client.stats().reconnects, 1U);
   for (const auto& [seq, count] : applied) {
     EXPECT_EQ(count, 1) << seq;
+  }
+}
+
+// The leader's disk hangs with a command in flight. The others have it on disk, so they take over
+// and answer, though the old leader is as alive as before and its disk never comes back meanwhile.
+TEST(Client, IsServedWhileTheLeadersDiskHangs) {
+  std::array<std::atomic<bool>, 3> held{};
+  LocalCluster cluster(3, [&](std::uint32_t id, node::Node& node, Gateway&) {
+    node.before_sync([&disk = held.at(id - 1)] { disk.wait(true); });
+  });
+  ASSERT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
+  const std::uint32_t stalled = cluster.leader().value_or(1);
+  ClientOptions opts = options(cluster, 13);
+  opts.first = stalled - 1;
+  opts.give_up_after = std::chrono::seconds(120);
+  Client client(opts);
+  client.open();
+  client.submit(engine::Cancel{OrderId(1)});
+  ASSERT_EQ(client.target(), stalled - 1);
+  auto& disk = held.at(stalled - 1);
+  disk.store(true);
+  std::atomic<int> answered{0};
+  std::jthread submits([&] {
+    for (int i = 0; i < 50; ++i) {
+      client.submit(engine::Cancel{OrderId(1)});
+      ++answered;
+    }
+  });
+  EXPECT_TRUE(
+      LocalCluster::eventually([&] { return answered.load() == 50; }, std::chrono::seconds(60)));
+  EXPECT_NE(cluster.node(stalled).status().role, consensus::Role::kLeader);
+  disk.store(false);
+  disk.notify_all();
+  submits.join();
+  EXPECT_NE(client.target(), stalled - 1);
+  for (std::uint32_t id = 1; id <= 3; ++id) {
+    std::map<std::uint64_t, int> applied;
+    EXPECT_TRUE(LocalCluster::eventually([&] {
+      applied.clear();
+      for (const node::Recorded& recorded : cluster.outcomes(id)) {
+        if (recorded.outcome.client == client.session() &&
+            recorded.outcome.result == engine::SessionResult::kApplied) {
+          ++applied[recorded.outcome.seq];
+        }
+      }
+      return applied.size() == 51;
+    })) << "node "
+        << id;
+    for (const auto& [seq, count] : applied) {
+      EXPECT_EQ(count, 1) << "node " << id << " seq " << seq;
+    }
   }
 }
 
