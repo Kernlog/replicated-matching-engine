@@ -14,13 +14,12 @@ runs:
     # No packages: the runner's image has all that tools/llvm.py lists, and the package server can take
     # half an hour. The image's C and C++ libraries are part of the cache's keys, so a new image that
     # brings others builds everything once.
-    # The compiler comes while the caches do. tools/buck2 waits for it, and tries again if this fails.
+    # Buck2 and the compiler come while the cache does. tools/buck2 waits for the compiler, and fetches
+    # again what is missing.
     - shell: bash
-      run: nohup tools/llvm.py > "$RUNNER_TEMP/llvm.log" 2>&1 &
-    - uses: actions/cache@v6
-      with:
-        path: ~/.cache/rme-buck2
-        key: buck2-${{ runner.os }}-${{ hashFiles('tools/buck2') }}
+      run: |
+        nohup tools/llvm.py > "$RUNNER_TEMP/llvm.log" 2>&1 &
+        nohup tools/buck2 --version > "$RUNNER_TEMP/buck2.log" 2>&1 &
     # Ubuntu denies user namespaces to unprivileged programs, and tools/buck2 needs one to take the
     # network away from build actions. Failing here keeps it from building without.
     - shell: bash
