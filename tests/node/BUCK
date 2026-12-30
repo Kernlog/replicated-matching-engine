@@ -1,4 +1,4 @@
-load("//buck2:cxx.bzl", "rme_cxx_library", "rme_cxx_tests", "rme_script_test")
+load("//buck2:cxx.bzl", "rme_cxx_library", "rme_cxx_tests")
 
 rme_cxx_library(
     name = "cluster",
@@ -23,12 +23,18 @@ rme_cxx_tests(
     ],
 )
 
-rme_script_test(
+sh_test(
     name = "sigterm_test",
+    test = "sigterm_test.sh",
     args = ["$(exe_target //node:rme_node)"],
+    labels = ["real_io"],
+    supports_test_execution_caching = False,
 )
 
-rme_script_test(
+sh_test(
     name = "cli_test",
+    test = "cli_test.sh",
     args = ["$(exe_target //node:rme_node)"],
+    labels = ["real_io"],
+    supports_test_execution_caching = False,
 )

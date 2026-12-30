@@ -144,15 +144,3 @@ def rme_cxx_tests(srcs, deps, deterministic, **kwargs):
             deterministic = deterministic,
             labels = ["deterministic" if deterministic else "real_io"],
         )
-
-def rme_script_test(name, **kwargs):
-    """Runs NAME.sh, which starts the node, as a real-IO test."""
-    native.sh_test(
-        name = name,
-        env = {"RME_TOOLCHAIN_ID": read_config("rme", "toolchain_id", "")},
-        # Relative paths, or Buck2 takes the run for one that only fits this machine and never looks it up.
-        labels = ["buck2_run_from_project_root", "real_io"],
-        supports_test_execution_caching = _REUSE_PASSES,
-        test = name + ".sh",
-        **kwargs
-    )
