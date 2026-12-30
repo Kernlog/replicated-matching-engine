@@ -2,6 +2,21 @@ name: build-profile
 
 on:
   pull_request:
+    # What can change how long a build takes.
+    paths:
+      - "**.cpp"
+      - "**.hpp"
+      - "**.bzl"
+      - "**BUCK"
+      - .buckconfig
+      - buck2/**
+      - third_party/**
+      - tools/buck2
+      - tools/build_*
+      - tools/llvm.py
+      - tools/toolchain.sh
+      - .github/actions/buck2/**
+      - .github/workflows/build-profile.yml
 
 permissions:
   contents: read

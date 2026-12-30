@@ -12,9 +12,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  VCPKG_COMMIT: 93ad765c7b66ab9ce97469ec23a90b15c3a14ee5
-  VCPKG_ROOT: ${{ github.workspace }}/vcpkg
-  VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-cache
   BASE_SHA: ${{ github.event.pull_request.base.sha }}
   HEAD_SHA: ${{ github.event.pull_request.head.sha }}
 
@@ -22,50 +19,50 @@ jobs:
   bench:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      CXX: clang++-18
-      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: ./.github/actions/setup
+      - uses: ./.github/actions/buck2
         with:
-          cache-key: clang-bench
-      - name: build base and head
+          cache-key: build-cache-lto
+      - name: build base and head the way they ship
         run: |
           git worktree add "$RUNNER_TEMP/base" "$BASE_SHA"
-          for src in "$RUNNER_TEMP/base" "$GITHUB_WORKSPACE"; do
-            # Not the preset's -march=native: runners differ in CPU, and so would the code, the
-            # cache entries and the warnings.
-            (cd "$src" && cmake --preset bench -DRME_ARCH=x86-64-v3 && cmake --build --preset bench)
+          for side in base head; do
+            cd "$([ "$side" = base ] && echo "$RUNNER_TEMP/base" || echo "$GITHUB_WORKSPACE")"
+            mkdir -p "$RUNNER_TEMP/bin/$side" "$RUNNER_TEMP/out/$side"
+            for target in bench:engine_bench bench:queue_bench bench:io_bench tools:replay; do
+              bin="$RUNNER_TEMP/bin/$side/${target#*:}"
+              tools/buck2 build --target-platforms //buck2:lto "//$target" --out "$bin"
+              # Symbols and the build ID change with every line that moves, and take no time to run.
+              chmod u+w "$bin" && objcopy --strip-all --remove-section=.note.gnu.build-id "$bin"
+            done
+            tools/buck2 kill
           done
-      - name: run alternated
+      # The same bytes take the same time, so most changes have little or nothing to measure.
+      - name: run what differs, alternated
         run: |
-          mkdir -p "$RUNNER_TEMP/out/base" "$RUNNER_TEMP/out/head"
+          cd "$RUNNER_TEMP"
           for round in 1 2 3; do
             for side in base head; do
-              src=$([ "$side" = base ] && echo "$RUNNER_TEMP/base" || echo "$GITHUB_WORKSPACE")
               for spec in engine_bench:1 queue_bench:1,2 io_bench:1,2; do
-                bin="$src/build/bench/bench/${spec%%:*}"
-                [ -x "$bin" ] || continue
-                taskset -c "${spec#*:}" "$bin" --benchmark_repetitions=3 --benchmark_format=json \
-                  --benchmark_out="$RUNNER_TEMP/out/$side/${spec%%:*}-$round.json" >/dev/null
+                name=${spec%%:*}
+                cmp -s "bin/base/$name" "bin/head/$name" && continue
+                taskset -c "${spec#*:}" "bin/$side/$name" --benchmark_repetitions=3 --benchmark_format=json \
+                  --benchmark_out="out/$side/$name-$round.json" > /dev/null
               done
             done
           done
-          for side in base head; do
-            src=$([ "$side" = base ] && echo "$RUNNER_TEMP/base" || echo "$GITHUB_WORKSPACE")
-            bin="$src/build/bench/tools/replay"
-            [ -f "$bin" ] || continue
-            text=$(size -B "$bin" | awk 'NR == 2 { print $1 }')
-            file=$(stat -c %s "$bin")
-            printf '{"replay text": %s, "replay file": %s}\n' "$text" "$file" > "$RUNNER_TEMP/out/$side/sizes.json"
+          cmp -s bin/base/replay bin/head/replay || for side in base head; do
+            printf '{"replay text": %s, "replay file": %s}\n' "$(size -B "bin/$side/replay" | awk 'NR == 2 { print $1 }')" \
+              "$(stat -c %s "bin/$side/replay")" > "out/$side/sizes.json"
           done
       - uses: actions/upload-artifact@v7
         with:
           name: bench-results
           path: ${{ runner.temp }}/out
+          if-no-files-found: ignore
       - name: comment
         env:
           GH_TOKEN: ${{ github.token }}
