@@ -1,8 +1,12 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <span>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -49,11 +53,36 @@ struct HardState {
   friend bool operator==(const HardState&, const HardState&) = default;
 };
 
+// Copies share the bytes: the disk and the network may still read an image when the next replaces
+// it.
+class Image {
+ public:
+  Image() = default;
+  Image(std::vector<std::byte> bytes)
+      : bytes_(std::make_shared<const std::vector<std::byte>>(std::move(bytes))) {}
+
+  [[nodiscard]] const std::byte* data() const noexcept { return all().data(); }
+  [[nodiscard]] std::size_t size() const noexcept { return all().size(); }
+  [[nodiscard]] auto begin() const noexcept { return all().begin(); }
+  [[nodiscard]] auto end() const noexcept { return all().end(); }
+
+  friend bool operator==(const Image& a, const Image& b) noexcept {
+    return std::ranges::equal(a, b);
+  }
+
+ private:
+  [[nodiscard]] std::span<const std::byte> all() const noexcept {
+    return bytes_ ? std::span<const std::byte>(*bytes_) : std::span<const std::byte>();
+  }
+
+  std::shared_ptr<const std::vector<std::byte>> bytes_;
+};
+
 // State machine image at index (term is the log term there); the log keeps only what follows.
 struct Snapshot {
   Index index;
   Term term;
-  std::vector<std::byte> data;
+  Image data;
 
   friend bool operator==(const Snapshot&, const Snapshot&) = default;
 };

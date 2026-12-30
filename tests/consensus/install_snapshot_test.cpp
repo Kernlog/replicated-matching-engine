@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -46,9 +47,42 @@ TEST(InstallSnapshotTest, LogDropsSuffixThatConflictsWithTheSnapshot) {
   EXPECT_EQ(shorter.last_index(), Index(9));
 }
 
+TEST(InstallSnapshotTest, ANodeSharesTheBytesOfASnapshotItMakesOrInstalls) {
+  Cluster cluster(3);
+  ASSERT_TRUE(cluster.run_until([&] { return cluster.leader_id() != 0; }));
+  cluster.tick_all();
+  std::vector<std::byte> image(100, std::byte{7});
+  const std::byte* const bytes = image.data();
+  const Snapshot made = cluster.node(cluster.leader_id()).compact(std::move(image));
+  EXPECT_EQ(made.data.size(), 100U);
+  EXPECT_EQ(made.data.data(), bytes);
+
+  Raft follower = follower_with({});
+  follower.step({NodeId(1), NodeId(2), Term(5), InstallSnapshot{made, Incarnation(0)}});
+  const Ready ready = follower.ready();
+  EXPECT_EQ(ready.snapshot.value_or(Snapshot{}).data.data(), bytes);
+}
+
+TEST(InstallSnapshotTest, ALeaderSendsTheBytesOfTheSnapshotItKeeps) {
+  const Snapshot snapshot{Index(10), Term(4), std::vector{std::byte{7}}};
+  Raft leader(RaftConfig{.id = NodeId(1), .members = {NodeId(1), NodeId(2)}, .pre_vote = false},
+              HardState{Term(4), std::nullopt}, {}, snapshot);
+  while (leader.role() != Role::kCandidate) {
+    leader.tick();
+  }
+  leader.step({NodeId(2), NodeId(1), leader.term(), VoteResponse{true, false, Incarnation(0)}});
+  static_cast<void>(leader.ready());
+  leader.step(
+      {NodeId(2), NodeId(1), leader.term(), AppendResponse{false, Index(10), Index(1), Term(0)}});
+  const Ready ready = leader.ready();
+  ASSERT_EQ(ready.messages.size(), 1U);
+  const auto& install = std::get<InstallSnapshot>(ready.messages[0].body);
+  EXPECT_EQ(install.snapshot.data.data(), snapshot.data.data());
+}
+
 TEST(InstallSnapshotTest, FollowerInstallsAndHandsTheSnapshotToTheStateMachine) {
   Raft raft = follower_with({1, 1});
-  const Snapshot snapshot{Index(10), Term(4), {std::byte{7}}};
+  const Snapshot snapshot{Index(10), Term(4), std::vector{std::byte{7}}};
   raft.step({NodeId(1), NodeId(2), Term(5), InstallSnapshot{snapshot, Incarnation(0)}});
   EXPECT_EQ(raft.commit(), Index(10));
   EXPECT_EQ(raft.applied(), Index(10));
