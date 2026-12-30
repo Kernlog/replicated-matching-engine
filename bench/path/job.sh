@@ -17,7 +17,18 @@ stages() { # build rate name [measure flags]
 lscpu | grep -E 'Model name|^CPU\(s\)|Thread' | tee "$out/machine.txt"
 grep -n -A12 '_S_for(const void' /usr/include/c++/13/bits/atomic_wait.h > "$out/libstdcxx.txt"
 case $3 in
-  cost) for round in 1 2 3 4; do for rate in 10000 50000; do for label in y yp; do
+  cost) cat > /tmp/mark.cpp <<'END'
+#include <cstdio>
+#include "probe.hpp"
+int main() {
+  const auto t = rme::probe::now();
+  for (int i = 0; i < 4000000; ++i) rme::probe::mark(rme::probe::kSent, i);
+  std::printf("ns per mark %.1f\n", double(rme::probe::now() - t) / 4e6);
+}
+END
+    mkdir -p /tmp/marks; sed -n "/^+++ b\/core\/probe.hpp/,/^diff/p" "$here/probes.patch" | grep "^+[^+]\|^+$" | cut -c2- > /tmp/probe.hpp
+    g++ -std=c++20 -O2 -I/tmp -o /tmp/mark /tmp/mark.cpp && RME_PROBE=/tmp/marks /tmp/mark | tee "$out/mark.txt"; /tmp/mark | tee -a "$out/mark.txt"
+    for round in 1 2 3 4 5; do for rate in 10000 50000; do for label in y yp; do
       run "$bin/$label" $rate --seconds 5 $([ $label = yp ] && echo --probe /dev/shm/probe)
     done; done; done ;;
   stages)
@@ -40,10 +51,16 @@ case $3 in
       run "$bin/y" $rate --seconds 4 --nodes $nodes --loads $loads --preload "$bin/names.so"
     done; done; done; done ;;
   slow) export RME_SYNC_US=2000
-    for round in 1 2 3 4; do for rate in 5000 20000; do for label in ys yshold; do
-      run "$bin/$label" $rate --seconds 4 --preload "$bin/names.so"
-    done; done; done
-    for rate in 5000 20000; do stages ysp $rate slow-$rate; done ;;
+    for round in 1 2 3 4 5; do for rate in 5000 20000; do for label in s shold; do
+      run "$bin/$label" $rate --seconds 4
+    done; done; done ;;
+  hold) for round in 1 2 3 4 5 6 7 8; do for label in y yhold; do
+      run "$bin/$label" 10000 --seconds 5
+    done; done ;;
+  disk) mkdir -p "$HOME/data"; df "$HOME/data"
+    for round in 1 2 3 4 5; do for rate in 1000 5000; do for label in y yhold; do
+      run "$bin/$label" $rate --seconds 5 --data-root "$HOME/data" --flags "--election-ticks 100"
+    done; done; done ;;
   cpu) for round in 1 2 3 4 5 6; do for label in y yquiet; do
       run "$bin/$label" 50000 --seconds 4 --nodes 2 --preload "$bin/names.so"
     done; done
