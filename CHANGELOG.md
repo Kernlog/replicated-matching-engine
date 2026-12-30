@@ -2,6 +2,21 @@
 
 Versions follow [SemVer](https://semver.org); [docs/release.md](docs/release.md) says what they cover.
 
+## 0.1.1
+
+Fixes for a node whose disk stops answering. Neither what nodes send each
+other nor the files in the data directory changed, so nodes can be upgraded one at a time.
+
+- **A leader whose disk hangs hands over.** It kept its followers but answered no client for as long as
+  the disk hung. It now steps down after ten election timeouts, a second by default, if enough of
+  the other nodes answer and hold everything it committed.
+- **A follower gets its snapshot while the leader's disk hangs.** Before, it got none, and the leader kept
+  one more copy in memory every eight election timeouts, without a limit.
+- **A gateway stops even while its node has no room for commands.** Before, it waited for the disk.
+
+Known limit: a node keeps what it cannot answer while its disk hangs, so its memory still grows slowly,
+by tens of MB an hour.
+
 ## 0.1.0
 
 The first release: a limit order book replicated over three nodes with Raft.
