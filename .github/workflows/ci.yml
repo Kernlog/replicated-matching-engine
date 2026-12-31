@@ -130,8 +130,9 @@ jobs:
         with:
           name: buck2-replay
           path: replay-buck2.txt
-      # Only main saves, so a pull request reads what main built and can never change it.
-      - if: github.ref == 'refs/heads/main'
+      # Only main can change what main and every pull request read. What a pull request saves is for its own
+      # later runs, after a failure too.
+      - if: ${{ github.event.pull_request.head.repo.full_name == github.repository && !cancelled() || github.ref == 'refs/heads/main' && success() }}
         uses: ./.github/actions/buck2-save
         with:
           cache-key: build-cache-${{ matrix.mode }}
@@ -148,7 +149,7 @@ jobs:
         with:
           cache-key: build-cache-tidy
       - run: tools/buck2 tidy
-      - if: github.ref == 'refs/heads/main'
+      - if: ${{ github.event.pull_request.head.repo.full_name == github.repository && !cancelled() || github.ref == 'refs/heads/main' && success() }}
         uses: ./.github/actions/buck2-save
         with:
           cache-key: build-cache-tidy
