@@ -33,6 +33,19 @@ flowchart LR
 | gateway | client sockets, ack routing | apply or propose itself |
 | md | UDP socket, packing | wait for subscribers |
 
+The core spins for a while after its last work, then looks for more every 50 us, and a command on a quiet
+cluster meets several such waits. `--busy-poll` never sleeps. It is for clusters that see up to a few hundred
+commands a second and care about the median, on machines with a CPU to spare: a node then keeps one busy even
+when idle, instead of 0.15 to 0.4 of one at up to 100/s. Median latency with two nodes and WALs on a real disk,
+on three 4-vCPU machines:
+
+| Offered rate | default | `--busy-poll` |
+|---|---|---|
+| 100/s | 0.9, 1.8, 1.8 ms | 0.5, 0.5, 0.5 ms |
+| 500/s | 0.8, 1.3, 2.5 ms | 0.4, 0.5, 0.6 ms |
+
+It does not help p99, which the disk sets, and at 10k/s with WALs in memory it makes no difference.
+
 The gateway stops reading a client that is behind on its acks and lets TCP push back, so a client has
 to read while it sends. One that is owed too much even so is disconnected, and can reconnect and resend.
 
