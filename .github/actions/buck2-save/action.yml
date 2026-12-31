@@ -1,0 +1,26 @@
+name: buck2-save
+description: Save this runner's build cache if what the builds here used is not what it started with
+inputs:
+  cache-key:
+    description: As given to the buck2 action
+    required: true
+  restored:
+    description: That action's output
+    required: true
+runs:
+  using: composite
+  steps:
+    # Every job downloads all of it, so it keeps nothing that only older commits used.
+    - id: trim
+      shell: bash
+      env:
+        CACHE: ${{ runner.temp }}/build-cache
+        KEY: ${{ inputs.cache-key }}
+      run: |
+        id=$(tools/trim_cache.py "$CACHE" "$CACHE.log")
+        echo "key=$KEY-$id" >> "$GITHUB_OUTPUT"
+    - if: ${{ !startsWith(inputs.restored, steps.trim.outputs.key) }}
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ runner.temp }}/build-cache
+        key: ${{ steps.trim.outputs.key }}-${{ github.sha }}
