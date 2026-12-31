@@ -11,7 +11,8 @@ dir=$(mktemp -d -p "${DATA_ROOT:-/tmp}")
 pids=()
 trap 'kill "${pids[@]}" 2>/dev/null; wait 2>/dev/null; rm -rf "$dir"' EXIT
 read -r -a cpus <<< "${CPUS:-}"
-base=$(( 21000 + RANDOM % 20000 ))
+# Below 32768, where Linux starts handing out ports for outgoing connections.
+base=$(( 12000 + RANDOM % 20000 ))
 members=()
 for i in 1 2 3; do members+=(--member "127.0.0.1:$((base + i))"); done
 for i in 1 2 3; do

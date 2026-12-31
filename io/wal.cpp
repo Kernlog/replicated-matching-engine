@@ -21,6 +21,8 @@ namespace {
 
 constexpr std::size_t kMaxStaged = 512;
 constexpr std::array<std::byte, 8> kZeros{};
+constexpr std::uint64_t kBlock = 4096;
+constexpr std::array<std::byte, std::size_t{256} << 10U> kAhead{};
 constexpr std::string_view kSuffix = ".wal";
 
 std::uint32_t record_crc(RecordHeader header, std::span<const std::byte> body) noexcept {
@@ -237,6 +239,7 @@ void Wal::replay() {
     synced_ = offset_;
     current_.emplace(paths.back(), O_RDWR);
     capacity_ = std::filesystem::file_size(paths.back());
+    written_ = capacity_;
     if (capacity_ < options_.segment_bytes) {
       capacity_ = options_.segment_bytes;
       preallocate(current_->fd(), capacity_);
@@ -357,6 +360,25 @@ void Wal::flush() {
   staged_bytes_ = 0;
   headers_.clear();
   iov_.clear();
+  write_ahead();
+}
+
+// The first write to a preallocated block changes metadata, so the sync after it also waits for the
+// filesystem's journal. Zeros, which is what such a block reads as anyway, get that over with for
+// many syncs at once.
+void Wal::write_ahead() {
+  if (offset_ <= written_) {
+    return;
+  }
+  const std::uint64_t from = std::min((offset_ + kBlock - 1) / kBlock * kBlock, capacity_);
+  const std::uint64_t bytes = std::min<std::uint64_t>(kAhead.size(), capacity_ - from);
+  written_ = from + bytes;
+  if (bytes != 0) {
+    std::array<iovec, 1> iov{{{const_cast<std::byte*>(kAhead.data()),  // NOLINT(*-const-cast)
+                               bytes}}};
+    pwritev_all(current().fd(), iov, static_cast<off_t>(from));
+    ++stats_.writes_ahead;
+  }
 }
 
 // The full segment is synced before the next one exists, so a power loss can never keep records of
@@ -379,6 +401,7 @@ void Wal::roll() {
   sync_file(current().fd());
   sync_dir(dir_);
   offset_ = 0;
+  written_ = 0;
   synced_ = 0;
 }
 
