@@ -163,4 +163,7 @@ class Raft {
   std::vector<std::optional<Term>> peer_terms_;
 };
 
+
+[[gnu::used]] inline constexpr int kTrial2 = 2;
+
 }  // namespace rme::consensus
