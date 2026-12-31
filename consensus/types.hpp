@@ -33,6 +33,9 @@ using Incarnation = Strong<std::uint64_t, IncarnationTag>;
 
 enum class EntryType : std::uint8_t { kNoop, kCommand };
 
+// The most a leader packs into one entry.
+inline constexpr std::size_t kMaxEntryBytes = std::size_t{64} << 10U;
+
 struct Entry {
   Term term;
   Index index;
