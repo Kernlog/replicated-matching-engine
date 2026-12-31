@@ -48,6 +48,8 @@ struct WalStats {
   std::uint64_t syncs = 0;
   std::uint64_t bytes = 0;
   std::uint64_t segments_removed = 0;
+  // Writes of zeros past the end of the log.
+  std::uint64_t writes_ahead = 0;
 };
 
 // Write-ahead log of Raft entries in preallocated segment files. A record whose index is at or
@@ -85,6 +87,7 @@ class Wal {
   void apply(const RecordHeader& header, std::span<const std::byte> body);
   void stage(const RecordHeader& header, std::span<const std::byte> body);
   void flush();
+  void write_ahead();
   void roll();
   void release();
   log::File& current() noexcept;
@@ -106,6 +109,8 @@ class Wal {
   bool released_ = false;
   std::uint64_t offset_ = 0;
   std::uint64_t capacity_ = 0;
+  // The segment's blocks before this were written, not only preallocated.
+  std::uint64_t written_ = 0;
   std::uint64_t synced_ = 0;
   std::uint64_t staged_bytes_ = 0;
   std::vector<RecordHeader> headers_;
