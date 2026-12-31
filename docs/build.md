@@ -137,9 +137,9 @@ A finding fails the build and is never cached. Buck2's own C++ rules can run cla
 their key leaves out `.clang-tidy`, so a pass would outlive a stricter configuration;
 `tools/tidy.bxl` runs their wrapper with their compile command and adds the missing inputs.
 
-Two limits. A header is an input of every file that may include it, not only of those that do, so a
-change to one in `core` checks everything again. And headers are read through `buck-out`, so naming
-rules for them come from the root `.clang-tidy` only; other checks follow the source file.
+As with compiles, a check also stores which headers it read, and a pull request takes its pass if those
+are unchanged. One limit: headers are read through `buck-out`, so naming rules for them come from the
+root `.clang-tidy` only; other checks follow the source file.
 
 ## Where build time goes
 
