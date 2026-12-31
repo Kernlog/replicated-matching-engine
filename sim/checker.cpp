@@ -178,10 +178,9 @@ void Checker::on_send(const consensus::Message& message, const consensus::Raft& 
   }
 }
 
-void Checker::on_visible(consensus::NodeId node, consensus::Index index, consensus::Term term,
-                         const Disk& disk) {
-  if (!disk.holds(index, term)) {
-    fail("durability order: " + node_name(node) + " applied an entry its disk does not hold" +
+void Checker::on_restored(consensus::NodeId node, consensus::Index index, consensus::Term term) {
+  if (index.value() > ledger_.size() || ledger_[index.value() - 1].term != term) {
+    fail("state machine safety: " + node_name(node) + " restored a snapshot nobody committed" +
          at(index));
   }
 }

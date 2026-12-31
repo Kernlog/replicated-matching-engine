@@ -140,8 +140,8 @@ AdvanceCommit(s, i) ==
          {[index |-> j, entry |-> log[s][j], term |-> currentTerm[s]] : j \in 1..i}
     /\ UNCHANGED <<currentTerm, role, votedFor, log, votes, matchIndex, msgs, elected>>
 
-\* A leader without a quorum, or one whose disk hangs, gives up its place but keeps its term, its
-\* vote and what it knows to be committed.
+\* A leader without a quorum gives up its place but keeps its term, its vote and what it knows to be
+\* committed.
 StepDown(s) ==
     /\ role[s] = "Leader"
     /\ role' = [role EXCEPT ![s] = "Follower"]

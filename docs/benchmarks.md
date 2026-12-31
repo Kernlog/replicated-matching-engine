@@ -52,8 +52,8 @@ WALs in memory (the software path):
 
 ![Latency by percentile, WALs in memory](bench/latency-memory.svg)
 
-WALs on the shared virtual disk (every ack waits for the leader's and one follower's
-`fdatasync`, all three nodes contending for the same device):
+WALs on the shared virtual disk (every ack waits for the `fdatasync` of two nodes, all three contending
+for the same device). Measured when an ack also waited for all the leader had written since:
 
 | Offered rate | p50 | p99 | p99.9 | max |
 |---|---|---|---|---|

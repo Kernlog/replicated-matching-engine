@@ -1,16 +1,22 @@
 #include "node/node.hpp"
 
 #include <gtest/gtest.h>
+#include <spdlog/sinks/callback_sink.h>
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "codec/client_record.hpp"
@@ -281,23 +287,121 @@ TEST(Node, DownFollowerHoldsTheCutBackOneIntervalAtMost) {
   submit_commands(cluster, leader, session, 91, 900, stream);
   ASSERT_TRUE(
       LocalCluster::eventually([&] { return cluster.node(leader).status().applied >= 990; }));
-  const NodeStatus status = cluster.node(leader).status();
-  EXPECT_LT(status.applied, status.snapshot_index + 2 * kEvery);
+  // A cut also waits for the snapshot of the last one to be on disk.
+  EXPECT_TRUE(LocalCluster::eventually([&] {
+    const NodeStatus status = cluster.node(leader).status();
+    return status.applied < status.snapshot_index + 2 * kEvery;
+  }));
 }
 
-// Raft's log jumps to an installed snapshot at once, the replica only after it is durable. In
-// between the replica is behind the log's snapshot point and there is nothing to compact.
-TEST(Node, DoesNotCompactWhileAnInstalledSnapshotIsHeld) {
+using std::chrono::milliseconds;
+
+TEST(StallWatch, TellsOfADiskThatFinishesNothingAndOnceWhenItIsBack) {
+  const StallWatch::Time start{};
+  StallWatch watch;
+  std::vector<std::pair<std::int64_t, StallWatch::News>> told;
+  for (milliseconds at{0}; at < milliseconds(12'000); at += milliseconds(10)) {
+    const bool back = at >= milliseconds(7000);
+    const StallWatch::News news = watch.check(start + at, back ? 2 : 1, !back);
+    if (news != StallWatch::News::kNone) {
+      told.emplace_back(at.count(), news);
+    }
+  }
+  EXPECT_EQ(told, (std::vector<std::pair<std::int64_t, StallWatch::News>>{
+                      {1000, StallWatch::News::kStalled},
+                      {6000, StallWatch::News::kStalled},
+                      {7000, StallWatch::News::kBack}}));
+}
+
+TEST(StallWatch, IsQuietAboutASlowDiskAndAnIdleNode) {
+  const StallWatch::Time start{};
+  StallWatch slow;
+  StallWatch idle;
+  for (milliseconds at{0}; at < milliseconds(20'000); at += milliseconds(10)) {
+    const auto finished = static_cast<std::uint64_t>(at / milliseconds(900));
+    EXPECT_EQ(slow.check(start + at, finished, true), StallWatch::News::kNone) << at.count();
+    // A write that takes half a second, after a long time without one.
+    const bool writes = at >= milliseconds(10'000) && at < milliseconds(10'500);
+    EXPECT_EQ(idle.check(start + at, 7, writes), StallWatch::News::kNone) << at.count();
+  }
+}
+
+TEST(StallWatch, IsQuietAboutTheFirstWriteOfANode) {
+  StallWatch watch;
+  const StallWatch::Time up = StallWatch::Time{} + std::chrono::hours(1);
+  EXPECT_EQ(watch.check(up, 0, true), StallWatch::News::kNone);
+  EXPECT_EQ(watch.check(up + milliseconds(990), 0, true), StallWatch::News::kNone);
+  EXPECT_EQ(watch.check(up + milliseconds(1000), 0, true), StallWatch::News::kStalled);
+}
+
+// What the nodes log while it is there.
+class Logged {
+ public:
+  Logged() : before_(spdlog::default_logger()) {
+    spdlog::set_default_logger(std::make_shared<spdlog::logger>(
+        "test", std::make_shared<spdlog::sinks::callback_sink_mt>(
+                    [this](const spdlog::details::log_msg& message) {
+                      const std::scoped_lock lock(mutex_);
+                      lines_.emplace_back(message.payload.data(), message.payload.size());
+                    })));
+  }
+  Logged(const Logged&) = delete;
+  Logged& operator=(const Logged&) = delete;
+  Logged(Logged&&) = delete;
+  Logged& operator=(Logged&&) = delete;
+  ~Logged() { spdlog::set_default_logger(before_); }
+
+  [[nodiscard]] std::ptrdiff_t count(const std::string& text) {
+    const std::scoped_lock lock(mutex_);
+    return std::ranges::count_if(
+        lines_, [&](const std::string& line) { return line.find(text) != std::string::npos; });
+  }
+
+ private:
+  std::shared_ptr<spdlog::logger> before_;
+  std::mutex mutex_;
+  std::vector<std::string> lines_;
+};
+
+TEST(Node, SaysThatItsDiskHangsWhetherItLeadsOrFollows) {
+  Logged logged;
+  std::array<std::atomic<bool>, 3> held{};
+  LocalCluster cluster(3, [&](std::uint32_t id, Node& node, gateway::Gateway&) {
+    node.before_sync([&disk = held.at(id - 1)] { disk.wait(true); });
+  });
+  ASSERT_TRUE(LocalCluster::eventually([&] { return cluster.leader().has_value(); }));
+  const std::uint32_t leader = cluster.leader().value_or(1);
+  const std::uint64_t session = register_client(cluster, leader, 31);
+  testing::CommandStream stream(31);
+  std::uint64_t seq = 0;
+  for (const std::uint32_t id : {leader, leader % 3 + 1}) {
+    const std::string name = "node " + std::to_string(id) + ": its disk ";
+    auto& disk = held.at(id - 1);
+    const std::ptrdiff_t hung = logged.count(name + "hangs");
+    disk.store(true);
+    submit_commands(cluster, leader, session, ++seq, 1, stream);
+    EXPECT_TRUE(LocalCluster::eventually([&] { return logged.count(name + "hangs") > hung; }));
+    const std::ptrdiff_t back = logged.count(name + "is back");
+    disk.store(false);
+    disk.notify_all();
+    EXPECT_TRUE(LocalCluster::eventually([&] { return logged.count(name + "is back") > back; }));
+  }
+}
+
+// While its disk hangs, a node restores a snapshot, applies what follows and cuts its log behind
+// that. What it stored must open to the same state.
+TEST(Node, StoresACutItMadeAheadOfItsDisk) {
   constexpr std::uint64_t kInstalled = 100;
+  constexpr std::uint64_t kCut = kInstalled + 8;
   const io::TempDir dir;
   ScriptedLeader leader;
   std::atomic<bool> disk_runs{false};
   NodeConfig config = leader.follower(dir.path());
-  config.snapshot_every = 8;
-  Node node(config);
-  node.before_sync([&disk_runs] { disk_runs.wait(false); });
-  node.start();
-  leader.connect(node);
+  config.snapshot_every = kCut - kInstalled;
+  auto node = std::make_unique<Node>(config);
+  node->before_sync([&disk_runs] { disk_runs.wait(false); });
+  node->start();
+  leader.connect(*node);
   engine::Replica replica;
   std::vector<engine::Outcome> outcomes;
   replica.apply(kInstalled, {}, outcomes);
@@ -307,13 +411,25 @@ TEST(Node, DoesNotCompactWhileAnInstalledSnapshotIsHeld) {
         consensus::InstallSnapshot{consensus::Snapshot{consensus::Index(kInstalled),
                                                        ScriptedLeader::kTerm, replica.snapshot()},
                                    ScriptedLeader::kRun});
-    return node.status().commit == kInstalled;
+    return node->status().applied == kInstalled;
   }));
-  EXPECT_EQ(node.status().applied, 0U);
-  EXPECT_EQ(node.status().snapshot_index, kInstalled);
+  for (std::uint64_t index = kInstalled + 1; index <= kCut; ++index) {
+    EXPECT_TRUE(LocalCluster::eventually([&] {
+      leader.append(index, index);
+      return node->status().applied == index;
+    }));
+  }
+  EXPECT_TRUE(LocalCluster::eventually([&] { return node->status().snapshot_index == kCut; }));
   disk_runs.store(true);
   disk_runs.notify_all();
-  EXPECT_TRUE(LocalCluster::eventually([&] { return node.status().applied == kInstalled; }));
+  node->stop();
+  node.reset();
+  const io::Durable durable = io::DiskStorage(dir.path()).take_recovered();
+  const consensus::Snapshot snapshot = durable.snapshot.value_or(consensus::Snapshot{});
+  EXPECT_EQ(snapshot.index.value(), kCut);
+  EXPECT_TRUE(durable.log.empty());
+  const std::optional<engine::Replica> image = engine::Replica::restore(snapshot.data);
+  EXPECT_EQ(image ? image->applied_index() : 0, kCut);
 }
 
 // A follower that misses more than a snapshot interval restarts from its own snapshot and WAL,

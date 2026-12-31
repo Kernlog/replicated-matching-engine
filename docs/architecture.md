@@ -92,16 +92,17 @@ log, or stop a node with a message no member would send.
 
 ## Ordering rules
 
-1. A Ready's hard state and entries go to the storage thread with a sequence number. Every reply
-   in that Ready, and every committed entry it carries, is held until storage reports that number
-   synced (Raft thesis 10.2.1: a vote or an acknowledged entry is durable before anything that
-   depends on it leaves).
+1. A Ready's hard state and entries go to the storage thread with a sequence number. Every reply in
+   that Ready is held until storage reports that number synced (Raft thesis 10.2.1: a vote or an
+   acknowledged entry is durable before anything that depends on it leaves).
 2. The leader's AppendEntries leave immediately; its own vote toward commit counts only after its
    fsync (`Raft::persisted`). A batch whose entries were replaced in the meantime reports nothing,
    checked by Log Matching on its last index and term.
 3. Within one sync the hard state file is replaced before any entry is written, so a crash never
    keeps an entry from a term the node had not durably entered.
-4. An ack leaves only after the command's entry is applied on the leader. Retries carry the same
+4. An ack leaves only after the command's entry is applied on the leader. A committed entry is applied
+   at once: a majority has it on disk, whether or not this node is one of them. A node that crashes
+   first comes back without it and is sent it again, as is one that was away. Retries carry the same
    (session, seq); the replica answers a duplicate from the session cache with the original events.
    A session keeps only its last result. A client that is cut off with several commands in flight and
    resends them still has each applied once, but of those applied before the resend only the last
@@ -153,11 +154,11 @@ the simulator over a fake disk whose syncs take time, cover several writes and c
 - Hard state and snapshot files are replaced with write, fsync, rename, fsync directory.
 - Every `--snapshot-every` applied entries (default 100,000), or sooner once they hold
   `--snapshot-every-bytes` (default 64 MB), the core snapshots the replica and compacts the log
-  behind it. The cut is the replica's applied index, which trails Raft's while
-  applies are held for storage, so compaction keeps up under continuous load and drops only entries
-  that are already durable. A leader that has yet to send some follower those entries waits for up
-  to one more interval, so while a node is down the log holds at most twice as much. That is 128 MB
-  by default, plus what is not applied yet, in memory and to replay after a restart; the WAL takes
+  behind it. The entries it drops may still wait for this node's disk, but their writes are queued
+  before the snapshot, so a crash finds them or the snapshot in their place. The next cut waits until
+  that snapshot is on disk, so one image at most waits for a disk that hangs. A leader that has yet to
+  send some follower those entries waits for up to one more interval, so while a node is down the log
+  holds at most twice as much. That is 128 MB by default, in memory and to replay after a restart; the WAL takes
   up to two 64 MB segments more on disk. `--snapshot-every 0` turns both limits off. Closed WAL
   segments whose entries all sit below the latest snapshot mark are deleted after the next sync, and
   synced segments are dropped from the page cache.
@@ -168,26 +169,22 @@ the simulator over a fake disk whose syncs take time, cover several writes and c
 
 ## A slow disk
 
-A command counts as committed once two of the three nodes have it on disk, so a slow disk under a follower
-holds nothing up unless the third node is gone. One under the leader does, since it answers a command only
-once everything it wrote before is on its own disk. Its heartbeats do not wait for that, so the others
-would stay loyal for as long as the disk hangs. After 10 election timeouts in which its disk finishes
-nothing, 1 s by default, it hands over: it steps down if the others answer and hold everything it has
-committed, so that they can go on without it. Clients then waited 1.2 s in all, however long the disk hung.
-Under load it goes sooner. Once 1,024 writes wait for the disk it takes on no more and sends nothing,
-heartbeats included, so the others elect a leader without being asked.
+A command counts as committed once two of the three nodes have it on disk, and it is applied and acked
+without waiting for the third. So one slow disk holds no command up, the leader's included, unless another
+node is gone. A node whose disk has finished nothing for a second says so in its log, since the cluster then
+has one node less to lose and nothing else shows it.
 
-A shorter stall costs clients its own length, so handing over sooner would gain little and move the lead for
-a disk that is merely slow, as when it writes a snapshot of up to 38 MB. By design, a disk that finishes
-something within every 10 timeouts keeps the lead, however slow that makes it. A node whose disk hangs
-cannot ask for votes, so it does not take the lead back until the disk answers. A single node never steps
-down.
+A slow disk can still cost the leader its place. One sync takes at most 256 writes and 1,024 more may wait.
+Once they do, because the disk hangs or cannot keep up with the load, the leader takes on no more and sends
+nothing, heartbeats included, so the others elect another and it redirects its clients once it hears of
+that. At 5,000 commands/s and syncs that take 150 ms longer, clients then waited 0.1 to 0.3 s. A node whose
+disk hangs cannot ask for votes, so it does not take the lead back until the disk answers.
 
 If the disks of two nodes stall for longer than an election takes, 100 to 200 ms by default, the leader
 hears nothing in time and steps down. Votes have to be on disk as well, so elections repeat until the
 disks are fast again. No acked command is lost, and the cluster goes on by itself: after 8 forced stalls
 it took commands again on the first try. Where disks stall more often, `--election-ticks` waits longer,
-10 ms for each tick. A dead leader is then replaced, and one whose disk hangs hands over, that much later.
+10 ms for each tick. A dead leader is then replaced that much later.
 `compose.yaml` sets 50, because its three nodes share a disk.
 
 ## Losing a disk

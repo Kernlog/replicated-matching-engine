@@ -48,11 +48,10 @@ struct Host {
 
   std::vector<Message> run() {
     while (raft.has_ready()) {
-      queue.take(raft, storage, outbox);
-      queue.release(raft, storage, outbox, applied);
+      queue.take(raft, storage, outbox, applied);
+      queue.release(raft, storage, outbox);
     }
-    queue.compact(raft, storage, applied.index, every,
-                  [&] { return std::vector<std::byte>(image_bytes); });
+    queue.compact(raft, storage, every, [&] { return std::vector<std::byte>(image_bytes); });
     return std::exchange(outbox.messages, {});
   }
 };

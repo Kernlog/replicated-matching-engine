@@ -38,15 +38,15 @@ concept AsyncStorage = requires(S& storage, const S& reader, Write write) {
 };
 
 // Carries what Raft hands out through storage that completes later. A vote or an acknowledged entry
-// must be durable before any message that depends on it leaves, so everything in a Ready is held
-// until its writes and all earlier ones are. Only what a leader replicates depends on neither,
-// since its term was durable before it won. AppendEntries leave at once, and the write overlaps the
-// network round trip (Raft thesis 10.2.1). So do snapshots: they hold only committed entries, which
-// a majority has on disk whether or not the leader's snapshot file is written yet.
+// must be durable before any message that depends on it leaves, so replies are held until the
+// writes of their Ready and all earlier ones are. Nothing else depends on this node's disk. What a
+// leader replicates does not, since its term was durable before it won, so the write overlaps the
+// network round trip (Raft thesis 10.2.1). Nor does what is committed: a majority has it on disk,
+// and the state machine is in memory, to be built again from the log after a restart.
 class ReadyQueue {
  public:
-  template <AsyncStorage S, Transport T>
-  void take(Raft& raft, S& storage, T& transport) {
+  template <AsyncStorage S, Transport T, StateMachine M>
+  void take(Raft& raft, S& storage, T& transport, M& machine) {
     Ready ready = raft.ready();
     Held held;
     for (Message& message : ready.messages) {
@@ -66,15 +66,23 @@ class ReadyQueue {
     if (!raft.recovering() && !recovery_seq_) {
       recovery_seq_ = seq_;
     }
-    held.seq = seq_;
-    held.snapshot = std::move(ready.snapshot);
-    held.committed = std::move(ready.committed);
-    held_.push_back(std::move(held));
+    if (held.last || !held.replies.empty()) {
+      held.seq = seq_;
+      held_.push_back(std::move(held));
+    }
+    if (ready.snapshot) {
+      machine.restore(*ready.snapshot);
+      bytes_ = 0;
+    }
+    for (const Entry& entry : ready.committed) {
+      machine.apply(entry);
+      bytes_ += sizeof(Entry) + entry.data.size();
+    }
   }
 
   // Lets go of everything whose writes are durable by now; false if there was nothing.
-  template <AsyncStorage S, Transport T, StateMachine M>
-  bool release(Raft& raft, const S& storage, T& transport, M& machine) {
+  template <AsyncStorage S, Transport T>
+  bool release(Raft& raft, const S& storage, T& transport) {
     const std::uint64_t synced = storage.synced();
     bool released = false;
     while (!held_.empty() && held_.front().seq <= synced) {
@@ -87,53 +95,37 @@ class ReadyQueue {
       for (Message& message : held.replies) {
         transport.send(std::move(message));
       }
-      if (held.snapshot) {
-        machine.restore(*held.snapshot);
-        bytes_ = 0;
-      }
-      for (const Entry& entry : held.committed) {
-        machine.apply(entry);
-        bytes_ += sizeof(Entry) + entry.data.size();
-      }
       held_.pop_front();
-      stalled_ticks_ = 0;
       released = true;
     }
     return released;
   }
 
-  // Call after every Raft::tick. A leader's heartbeats do not wait for its disk, so the others stay
-  // loyal while a stalled one keeps every client waiting for what they have long committed. Once
-  // nothing was let go for this long, it leaves the lead to them. True if it did.
-  bool tick(Raft& raft) {
-    const bool waiting =
-        std::ranges::any_of(held_, [](const Held& held) { return !held.committed.empty(); });
-    stalled_ticks_ = waiting ? stalled_ticks_ + 1 : 0;
-    return stalled_ticks_ >= kStalledTimeouts * raft.election_ticks() && raft.hand_over();
-  }
-
-  // Raft counts an entry as applied once it is handed out, but the machine applies it only when
-  // storage has synced everything before it. Under load something is always held, so the log is cut
-  // where the machine is: its image matches that index, and every entry dropped is already durable.
-  // Until the snapshot is durable too, a restart replays the log it replaces.
+  // Cuts the log behind the state machine. The entries it drops may still wait for the disk, but
+  // their writes are queued before the snapshot, so a crash finds them or what replaces them.
   template <AsyncStorage S, typename Image>
-  bool compact(Raft& raft, S& storage, Index applied, SnapshotEvery every, Image image) {
-    const Index compacted = raft.log().snapshot_index();
-    // The machine is behind the log's snapshot point while an installed snapshot is held.
-    if (every.entries == 0 || applied <= compacted) {
+  bool compact(Raft& raft, S& storage, SnapshotEvery every, Image image) {
+    // Nothing to cut, though bytes_ still counts what an installed snapshot replaces until it is
+    // taken.
+    if (every.entries == 0 || raft.applied() == raft.log().snapshot_index()) {
       return false;
     }
-    const std::uint64_t entries = (applied - compacted).value();
+    // Behind a disk that hangs, images of up to 38 MB would pile up.
+    if (storage.synced() < snapshot_seq_) {
+      return false;
+    }
+    const std::uint64_t entries = (raft.applied() - raft.log().snapshot_index()).value();
     const auto due = [&](std::uint64_t intervals) {
       return entries >= intervals * every.entries ||
              (every.bytes != 0 && bytes_ >= intervals * every.bytes);
     };
     // Cutting entries a live follower is about to be sent would cost it a snapshot; one that is
     // down or slow holds the cut back for one more interval at most.
-    if (!due(1) || (!raft.sent_to_all(applied) && !due(2))) {
+    if (!due(1) || (!raft.sent_to_all(raft.applied()) && !due(2))) {
       return false;
     }
-    storage.submit(Write{++seq_, std::nullopt, raft.compact(applied, image()), {}});
+    snapshot_seq_ = ++seq_;
+    storage.submit(Write{seq_, std::nullopt, raft.compact(image()), {}});
     bytes_ = 0;
     return true;
   }
@@ -146,25 +138,27 @@ class ReadyQueue {
     return recovery_seq_ && storage.synced() >= *recovery_seq_;
   }
 
+  // Whether something handed to storage is not durable yet.
+  template <AsyncStorage S>
+  [[nodiscard]] bool writing(const S& storage) const {
+    return storage.synced() < seq_;
+  }
+
   // Size of the entries applied since the last cut.
   [[nodiscard]] std::uint64_t applied_bytes() const { return bytes_; }
 
  private:
-  // In election timeouts.
-  static constexpr std::uint32_t kStalledTimeouts = 10;
-
   struct Held {
     std::uint64_t seq = 0;
     std::optional<std::pair<Index, Term>> last;
     std::vector<Message> replies;
-    std::optional<Snapshot> snapshot;
-    std::vector<Entry> committed;
   };
 
   std::deque<Held> held_;
   std::uint64_t seq_ = 0;
+  // The last cut's.
+  std::uint64_t snapshot_seq_ = 0;
   std::uint64_t bytes_ = 0;
-  std::uint32_t stalled_ticks_ = 0;
   // The last write recovery depended on, once what ended it was taken.
   std::optional<std::uint64_t> recovery_seq_;
 };

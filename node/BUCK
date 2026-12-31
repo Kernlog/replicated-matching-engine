@@ -4,7 +4,10 @@ rme_cxx_library(
     name = "node",
     pch = "//third_party:asio_pch",
     srcs = ["node.cpp"],
-    exported_headers = ["node.hpp"],
+    exported_headers = [
+        "node.hpp",
+        "stall_watch.hpp",
+    ],
     deps = ["//third_party:spdlog"],
     exported_deps = [
         "//consensus:consensus",

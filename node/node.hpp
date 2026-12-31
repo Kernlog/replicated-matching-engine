@@ -20,6 +20,7 @@
 #include "io/disk_storage.hpp"
 #include "io/storage_thread.hpp"
 #include "io/transport.hpp"
+#include "node/stall_watch.hpp"
 
 namespace rme::node {
 
@@ -66,8 +67,8 @@ struct NodeStatus {
 
 // One replica: a network thread (Asio), a core thread that owns Raft and the engine, and a storage
 // thread that group-commits. The core never blocks on disk or network: it hands writes to the
-// storage thread while that has room and holds every message and apply that depends on them until
-// they are durable. The one exception is a node that lost its disk, which removes its marker, and
+// storage thread while that has room and holds every message that depends on them until they are
+// durable. The one exception is a node that lost its disk, which removes its marker, and
 // waits for that, once it has recovered.
 class Node {
  public:
@@ -125,12 +126,12 @@ class Node {
   };
 
   void run(const std::stop_token& stop);
-  void tick();
   bool propose_commands();
   bool serve_snapshot(std::chrono::steady_clock::time_point begun);
   void finish_recovery();
   void apply(const consensus::Entry& entry);
   void report_refused_matches(std::chrono::steady_clock::time_point now);
+  void report_disk(std::chrono::steady_clock::time_point now);
   void publish();
   io::StorageThread& storage_thread() noexcept;
 
@@ -156,6 +157,7 @@ class Node {
   std::chrono::steady_clock::time_point next_snapshot_;
   std::uint64_t reported_refusals_ = 0;
   std::chrono::steady_clock::time_point next_report_;
+  StallWatch disk_watch_;
   struct alignas(kFalseSharingRange) Published {
     std::atomic<consensus::Role> role{consensus::Role::kFollower};
     std::atomic<std::uint32_t> leader{0};

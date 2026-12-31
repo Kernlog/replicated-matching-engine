@@ -244,15 +244,16 @@ TEST(CheckerTest, AckOfAnEntryTheDiskHoldsAtAnotherTerm) {
   expect_violation(checker, "entries it acknowledges");
 }
 
-TEST(CheckerTest, EntryAppliedBeforeTheDiskHoldsIt) {
-  Checker checker(3);
-  Disk disk(1);
-  disk.append(std::vector{entry(1, 2)});
-  disk.sync();
-  checker.on_visible(NodeId(1), Index(1), Term(2), disk);
-  EXPECT_TRUE(checker.ok());
-  checker.on_visible(NodeId(1), Index(1), Term(3), disk);
-  expect_violation(checker, "durability order");
+TEST(CheckerTest, RestoredSnapshotIsNotCommitted) {
+  for (const auto& [index, term] : {std::pair{2U, 2U}, std::pair{1U, 3U}}) {
+    Checker checker(3);
+    const RaftLog log({entry(1, 2)}, Index(0), Term(0));
+    checker.on_leader_commit(Term(2), Index(1), log);
+    checker.on_restored(NodeId(1), Index(1), Term(2));
+    EXPECT_TRUE(checker.ok());
+    checker.on_restored(NodeId(1), Index(index), Term(term));
+    expect_violation(checker, "state machine safety");
+  }
 }
 
 TEST(CheckerTest, CommitWithoutAMajorityOfHolders) {

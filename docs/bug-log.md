@@ -28,7 +28,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: `match` became `0 - 1`, and the leader tried to send a snapshot for an index below its log
 - Root cause: a rejection without a conflict hint (`conflict_index == 0`) went through the hint path and computed `hint - 1`
 - Fix: a rejection without a hint leaves progress alone; the next heartbeat probes again
-- Regression: `RecoveryTest.HintlessRejectionLeavesProgressAlone`; seed 29 in the sim suite, and seed 2136, which gets stuck when only the guard is removed from today's code
+- Regression: `RecoveryTest.HintlessRejectionLeavesProgressAlone`; seed 29 in the sim suite, and seed 7961, which gets stuck when only the guard is removed from today's code
 
 ## B-005: a recovered node helps elect a leader missing committed entries
 - Found by: 10,000 swarm seeds with wipes: 36 leader-completeness violations
@@ -56,7 +56,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: node 1 applied a different entry at index 3079 than the committed one, and 15 client commands took effect twice, at 3079 and at 3081
 - Root cause: a leader cut off in term 72 kept replicating. Nodes 2 and 3 committed term 73 entries at 3079-3082; then node 3's disk was wiped and node 2 crashed. Recovering node 3 could not vote, but it still acknowledged node 1's conflicting term-72 entries, and node 1 counted those acks toward a majority and committed over term 73's entries
 - Fix: a recovering node marks its AppendEntries acks as recovering; the leader keeps replicating to it but leaves its match out of the commit quorum until recovery ends
-- Regression: `RecoveryTest.StaleLeaderCannotCommitThroughARecoveringFollower` (commit index reaches 6 without the fix, stays at 4 with it), `RecoveryTest.RecoveringFollowerMarksItsAcks`; seeds 43, 251 and 291 in the sim suite reach the bug. Since snapshots leave at once seed 97276 no longer does
+- Regression: `RecoveryTest.StaleLeaderCannotCommitThroughARecoveringFollower` (commit index reaches 6 without the fix, stays at 4 with it), `RecoveryTest.RecoveringFollowerMarksItsAcks`; seeds 43, 251, 291 and 97276 in the sim suite reach the bug
 
 ## B-009: node shutdown hangs once the gateway stops draining acks
 - Found by: TSan on #103; `Node.WipedFollowerRecoversAndClearsItsMarker` ran into the 1,500 s CTest timeout
@@ -231,7 +231,8 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: with a healthy majority, no client is answered for as long as the leader's disk stalls, and a client gives up after its 30 seconds (4 of 4). The same stall on a follower costs 5 ms
 - Root cause: heartbeats do not wait for the leader's disk, so the followers stay loyal and commit what it sends, but it applies and answers a committed entry only after everything it wrote before is on its own disk. Under load it was worse: with 1,024 writes waiting, the core thread waited for the disk as well. The heartbeats stopped and another node took over, but the old leader never heard of it and sent no client there
 - Fix: once its disk has finished nothing for 10 election timeouts while a committed entry waits, the leader steps down, if enough of the others answer and hold everything it has committed, and so can go on without it. What waits can be an entry it has synced itself, behind a snapshot that hangs, so this goes by what is held back and not by how far the log is synced. The core no longer waits for room: Raft keeps its next writes and messages until there is some, and goes on ticking and listening
-- Regression: `Client.IsServedWhileTheLeadersDiskHangs`, `Gateway.RedirectsWhileTheLeadersDiskHangsUnderLoad`, `StalledDiskTest.*`, `ClusterTest.ALeaderWhoseDiskHangsHandsOver`; the simulator hangs one disk at a time in a quarter of its seeds, half of those with room for few writes, and counts the leaders that hand over
+- Since then: a leader applies what is committed without its own disk, so it answers while that hangs and has nothing to hand over. Only the last part of the fix is still needed
+- Regression: `Client.IsServedWhileTheLeadersDiskHangs`, `Gateway.RedirectsWhileTheLeadersDiskHangsUnderLoad`, `ReadyQueueTest.ALeaderAppliesWhatOthersCommittedWhileItsOwnDiskHangs`, `ClusterTest.ALeaderAnswersWhileItsOwnDiskHangs`; the simulator hangs one disk at a time in a quarter of its seeds, half of those with room for few writes, and counts the leaders that answer ahead of their disk
 
 ## B-034: a gateway cannot stop while its node takes no commands
 - Found by: holding back the disk of a single node in a test

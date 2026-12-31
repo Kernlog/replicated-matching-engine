@@ -155,20 +155,21 @@ void Node::run(const std::stop_token& stop) {
       busy = serve_snapshot(now) || busy;
     }
     if (now >= next_tick) {
-      tick();
+      raft_.tick();
       next_tick = std::max(next_tick + config_.tick, now);
       report_refused_matches(now);
+      report_disk(now);
       busy = true;
     }
     // Under load a disk that hangs soon has no room for another write. Raft then keeps what it has
     // to say, heartbeats too, but still ticks and listens, so it learns that it no longer leads.
     if (raft_.has_ready() && !storage_thread().full()) {
-      readies_.take(raft_, disk, wire);
+      readies_.take(raft_, disk, wire, machine);
       busy = true;
     }
-    busy = readies_.release(raft_, disk, wire, machine) || busy;
+    busy = readies_.release(raft_, disk, wire) || busy;
     if (!storage_thread().full()) {
-      readies_.compact(raft_, disk, consensus::Index(replica_.applied_index()),
+      readies_.compact(raft_, disk,
                        {.entries = config_.snapshot_every, .bytes = config_.snapshot_every_bytes},
                        [this] { return replica_.snapshot(); });
     }
@@ -187,13 +188,6 @@ void Node::run(const std::stop_token& stop) {
     } else {
       std::this_thread::sleep_for(kIdleSleep);
     }
-  }
-}
-
-void Node::tick() {
-  raft_.tick();
-  if (readies_.tick(raft_)) {
-    spdlog::warn("node {} gave up the lead: its disk has stalled", config_.id.value());
   }
 }
 
@@ -291,6 +285,17 @@ void Node::report_refused_matches(std::chrono::steady_clock::time_point now) {
                 config_.id.value(), refused);
   reported_refusals_ = refused;
   next_report_ = now + kReportEvery;
+}
+
+void Node::report_disk(std::chrono::steady_clock::time_point now) {
+  const Disk disk{this};
+  const StallWatch::News news = disk_watch_.check(now, disk.synced(), readies_.writing(disk));
+  if (news == StallWatch::News::kStalled) {
+    spdlog::warn("node {}: its disk hangs; the cluster can lose one node less until it is back",
+                 config_.id.value());
+  } else if (news == StallWatch::News::kBack) {
+    spdlog::info("node {}: its disk is back", config_.id.value());
+  }
 }
 
 void Node::publish() {
