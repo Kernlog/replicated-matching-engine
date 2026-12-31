@@ -1,0 +1,3 @@
+native.cxx_binary(name = "simprobe", srcs = ["simprobe.cpp"], deps = ["//sim:sim"])
+native.cxx_binary(name = "crashprobe", srcs = ["crashprobe.cpp"], deps = ["//consensus:consensus", "//io:io", "//tests/io:crash_points", "//tests/io:temp_dir"])
+native.cxx_binary(name = "hangbench", srcs = ["hangbench.cpp"], deps = ["//gateway:gateway", "//third_party:asio"])
