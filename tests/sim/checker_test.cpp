@@ -247,7 +247,7 @@ TEST(CheckerTest, AckOfAnEntryTheDiskHoldsAtAnotherTerm) {
 TEST(CheckerTest, RestoredSnapshotIsNotCommitted) {
   for (const auto& [index, term] : {std::pair{2U, 2U}, std::pair{1U, 3U}}) {
     Checker checker(3);
-    RaftLog log({entry(1, 2)}, Index(0), Term(0));
+    const RaftLog log({entry(1, 2)}, Index(0), Term(0));
     checker.on_leader_commit(Term(2), Index(1), log);
     checker.on_restored(NodeId(1), Index(1), Term(2));
     EXPECT_TRUE(checker.ok());
