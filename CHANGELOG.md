@@ -2,6 +2,22 @@
 
 Versions follow [SemVer](https://semver.org); [docs/release.md](docs/release.md) says what they cover.
 
+## 0.2.0
+
+Answers sooner. **Before upgrading, take `--max-entry-bytes` out of the command line and the config file:** the option is
+gone, and a node refuses to start with it on the command line. Neither what nodes send each other nor the files in the
+data directory changed, so nodes can be upgraded one at a time.
+
+- **A command is answered once two of three nodes have it on disk,** whichever two those are. Before, the leader also
+  waited for its own disk and for everything it had written since. With a leader whose disk is slow or hangs, clients
+  are now served by it or by the next leader within about 0.3 s, if the other two nodes are well.
+- **Fewer waits for the filesystem's journal:** the log is filled with zeros a little ahead of its end. This writes
+  38 to 77% more bytes at 20,000 commands a second.
+- **No more pauses of 4 to 8 ms every 100,000 entries,** when a node cuts its log, and no copies of a snapshot, which
+  held up a node with a large state for up to 64 ms.
+- **A node says in its log when its disk hangs.** The cluster goes on without it and can then lose one node less.
+- `--max-entry-bytes` is removed. It made no difference to speed, and high values weakened the log's check for damage.
+
 ## 0.1.1
 
 Fixes for a node whose disk stops answering. Neither what nodes send each
