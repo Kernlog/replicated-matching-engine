@@ -1,0 +1,22 @@
+name: trial
+on:
+  push:
+    branches: ["ab/review-apply-*"]
+permissions:
+  contents: read
+jobs:
+  trial:
+    name: ${{ matrix.run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        run: ["probes.sh crash", "hang.sh 100", "probes.sh sim", "plants.sh 0", "plants.sh 1", "hang.sh 5000", "hang.sh 50000", "hang.sh slow"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/buck2
+        with:
+          cache-key: ${{ contains(matrix.run, 'hang.sh') && 'build-cache-lto' || 'build-cache-release' }}
+      - run: trial/${{ matrix.run }}
