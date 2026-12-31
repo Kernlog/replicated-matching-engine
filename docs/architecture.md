@@ -105,6 +105,9 @@ the simulator over a fake disk whose syncs take time, cover several writes and c
 
 - WAL segments are preallocated, written with one `pwritev` per batch and made durable with
   `fdatasync`; truncation is an append of a lower index, compaction an append of a snapshot mark.
+- Reserved blocks let a node go on to the end of its segment, and open again, on a full disk. But ext4 and XFS
+  journal the first write to each, and the next sync waits for that too. So zeros, which is what such a block
+  reads as, are written up to 256 KB ahead of the log's end, and one sync in many pays for all of those blocks.
 - A full segment is synced before the next one is created, and segments are removed from the front
   one at a time, each removal synced, so a crash can only damage the end of the last segment. There
   a record with an all-zero sector is a torn write: the log ends at it and the tail is zeroed.
