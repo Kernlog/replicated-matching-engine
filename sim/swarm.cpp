@@ -85,8 +85,8 @@ SimConfig swarm(std::uint64_t seed) {
     config.replica.max_sessions = 1 + limits.below(24);
     config.replica.max_result_events = 1 + limits.below(24);
   }
-  // Likewise. Long enough for a leader to hand over, and short enough to end well inside the heal
-  // window.
+  // Likewise. Long enough for a leader to run out of room for writes, and short enough to end well
+  // inside the heal window.
   Rng hang(seed ^ 0x001B001B001B001BULL);
   if (hang.chance(1, 4)) {
     const std::uint64_t election = config.raft.election_ticks * config.tick_interval.value();

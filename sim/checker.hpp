@@ -39,10 +39,10 @@ class Checker {
   void on_cut(const consensus::Raft& raft, consensus::Index applied, std::uint64_t counted);
   // A commit needs a majority of voters holding the entry, however the acks for it were counted.
   void on_quorum(consensus::Index commit, std::size_t holders);
-  // Whatever a message or an apply tells the outside world must be on the node's disk by then.
+  // Whatever a message says a node did must be on its disk by then.
   void on_send(const consensus::Message& message, const consensus::Raft& raft, const Disk& disk);
-  void on_visible(consensus::NodeId node, consensus::Index index, consensus::Term term,
-                  const Disk& disk);
+  // A snapshot replaces the state at once, so like an applied entry it has to be committed.
+  void on_restored(consensus::NodeId node, consensus::Index index, consensus::Term term);
   void on_applied(consensus::NodeId node, const consensus::Entry& entry, std::uint64_t state_hash);
   void check_log_matching(const std::vector<const consensus::RaftLog*>& logs);
   // Exactly-once (I7): a (session, seq) takes effect at one log index only, on every replica.

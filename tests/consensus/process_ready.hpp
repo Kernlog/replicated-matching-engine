@@ -34,8 +34,8 @@ void process_ready(Raft& raft, S& storage, T& transport, M& machine) {
   }
   SyncAtOnce disk{&storage};
   ReadyQueue queue;
-  queue.take(raft, disk, transport);
-  queue.release(raft, disk, transport, machine);
+  queue.take(raft, disk, transport, machine);
+  queue.release(raft, disk, transport);
 }
 
 }  // namespace rme::consensus

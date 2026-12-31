@@ -121,7 +121,7 @@ TEST(CompactionTest, IdleLeaderSendsTheSnapshotOnceTheLogIsCutPastNext) {
     from(2, AppendResponse{true, Index(index), Index(0), Term(0)});
   }
   raft.ready();
-  raft.compact(raft.applied(), {});
+  raft.compact({});
   ASSERT_EQ(raft.log().snapshot_index(), Index(6));
   raft.tick();
   int snapshots = 0;

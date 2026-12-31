@@ -134,7 +134,6 @@ class Cluster {
 
   struct Applier {
     EngineMachine* machine = nullptr;
-    const Disk* disk = nullptr;
     Checker* checker = nullptr;
     Clients* clients = nullptr;
     consensus::NodeId node;

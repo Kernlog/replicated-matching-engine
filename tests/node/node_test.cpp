@@ -285,19 +285,20 @@ TEST(Node, DownFollowerHoldsTheCutBackOneIntervalAtMost) {
   EXPECT_LT(status.applied, status.snapshot_index + 2 * kEvery);
 }
 
-// Raft's log jumps to an installed snapshot at once, the replica only after it is durable. In
-// between the replica is behind the log's snapshot point and there is nothing to compact.
-TEST(Node, DoesNotCompactWhileAnInstalledSnapshotIsHeld) {
+// While its disk hangs, a node restores a snapshot, applies what follows and cuts its log behind
+// that. What it stored must open to the same state.
+TEST(Node, StoresACutItMadeAheadOfItsDisk) {
   constexpr std::uint64_t kInstalled = 100;
+  constexpr std::uint64_t kCut = kInstalled + 8;
   const io::TempDir dir;
   ScriptedLeader leader;
   std::atomic<bool> disk_runs{false};
   NodeConfig config = leader.follower(dir.path());
-  config.snapshot_every = 8;
-  Node node(config);
-  node.before_sync([&disk_runs] { disk_runs.wait(false); });
-  node.start();
-  leader.connect(node);
+  config.snapshot_every = kCut - kInstalled;
+  auto node = std::make_unique<Node>(config);
+  node->before_sync([&disk_runs] { disk_runs.wait(false); });
+  node->start();
+  leader.connect(*node);
   engine::Replica replica;
   std::vector<engine::Outcome> outcomes;
   replica.apply(kInstalled, {}, outcomes);
@@ -307,13 +308,25 @@ TEST(Node, DoesNotCompactWhileAnInstalledSnapshotIsHeld) {
         consensus::InstallSnapshot{consensus::Snapshot{consensus::Index(kInstalled),
                                                        ScriptedLeader::kTerm, replica.snapshot()},
                                    ScriptedLeader::kRun});
-    return node.status().commit == kInstalled;
+    return node->status().applied == kInstalled;
   }));
-  EXPECT_EQ(node.status().applied, 0U);
-  EXPECT_EQ(node.status().snapshot_index, kInstalled);
+  for (std::uint64_t index = kInstalled + 1; index <= kCut; ++index) {
+    EXPECT_TRUE(LocalCluster::eventually([&] {
+      leader.append(index, index);
+      return node->status().applied == index;
+    }));
+  }
+  EXPECT_TRUE(LocalCluster::eventually([&] { return node->status().snapshot_index == kCut; }));
   disk_runs.store(true);
   disk_runs.notify_all();
-  EXPECT_TRUE(LocalCluster::eventually([&] { return node.status().applied == kInstalled; }));
+  node->stop();
+  node.reset();
+  const io::Durable durable = io::DiskStorage(dir.path()).take_recovered();
+  const consensus::Snapshot snapshot = durable.snapshot.value_or(consensus::Snapshot{});
+  EXPECT_EQ(snapshot.index.value(), kCut);
+  EXPECT_TRUE(durable.log.empty());
+  const std::optional<engine::Replica> image = engine::Replica::restore(snapshot.data);
+  EXPECT_EQ(image ? image->applied_index() : 0, kCut);
 }
 
 // A follower that misses more than a snapshot interval restarts from its own snapshot and WAL,

@@ -63,8 +63,7 @@ TEST(Client, FollowsRedirectsAndSurvivesLeaderLossWithEachSeqAppliedOnce) {
   }
 }
 
-// The leader's disk hangs with a command in flight. The others have it on disk, so they take over
-// and answer, though the old leader is as alive as before and its disk never comes back meanwhile.
+// The others have on disk what the leader sends, so it goes on answering with its own disk hung.
 TEST(Client, IsServedWhileTheLeadersDiskHangs) {
   std::array<std::atomic<bool>, 3> held{};
   LocalCluster cluster(3, [&](std::uint32_t id, node::Node& node, Gateway&) {
@@ -90,11 +89,10 @@ TEST(Client, IsServedWhileTheLeadersDiskHangs) {
   });
   EXPECT_TRUE(
       LocalCluster::eventually([&] { return answered.load() == 50; }, std::chrono::seconds(60)));
-  EXPECT_NE(cluster.node(stalled).status().role, consensus::Role::kLeader);
+  EXPECT_EQ(client.target(), stalled - 1);
   disk.store(false);
   disk.notify_all();
   submits.join();
-  EXPECT_NE(client.target(), stalled - 1);
   for (std::uint32_t id = 1; id <= 3; ++id) {
     std::map<std::uint64_t, int> applied;
     EXPECT_TRUE(LocalCluster::eventually([&] {

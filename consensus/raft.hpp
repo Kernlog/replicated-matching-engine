@@ -55,22 +55,13 @@ class Raft {
   void persisted(Index index);
   // Replaces the applied prefix of the log with the state machine image taken at applied().
   // The caller persists the returned snapshot.
-  const Snapshot& compact(std::vector<std::byte> data) {
-    return compact(applied_, std::move(data));
-  }
-  // The same at an earlier index, for a state machine that trails applied().
-  const Snapshot& compact(Index index, std::vector<std::byte> data);
+  const Snapshot& compact(std::vector<std::byte> data);
   // False on a leader that still has to send some member the entry at index, or does not know yet.
   [[nodiscard]] bool sent_to_all(Index index) const noexcept;
-  // Steps down if the others can go on without this leader: enough for a majority without it have
-  // answered since the last quorum check, can vote and hold everything it committed. False if not,
-  // which may only mean that this check was just now, or if it does not lead.
-  bool hand_over();
 
   [[nodiscard]] NodeId id() const noexcept { return config_.id; }
   [[nodiscard]] Role role() const noexcept { return role_; }
   [[nodiscard]] Term term() const noexcept { return term_; }
-  [[nodiscard]] std::uint32_t election_ticks() const noexcept { return config_.election_ticks; }
   [[nodiscard]] std::optional<NodeId> leader() const noexcept { return leader_; }
   [[nodiscard]] const RaftLog& log() const noexcept { return log_; }
   [[nodiscard]] Index commit() const noexcept { return commit_; }

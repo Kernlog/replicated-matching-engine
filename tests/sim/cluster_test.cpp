@@ -191,10 +191,8 @@ TEST(ClusterTest, ReplicasAgreeOnWhatTheyForgetAtTheirLimits) {
   EXPECT_GT(dropped, 100U);
 }
 
-// How often depends on the seeds. When a leader must hand over, and when not, is in
-// StalledDiskTest; this shows that it happens among real elections and breaks no invariant.
-TEST(ClusterTest, ALeaderWhoseDiskHangsHandsOver) {
-  std::uint64_t handed_over = 0;
+TEST(ClusterTest, ALeaderAnswersWhileItsOwnDiskHangs) {
+  std::uint64_t ahead = 0;
   for (std::uint64_t seed = 1; seed <= 10; ++seed) {
     SimConfig config;
     config.seed = seed;
@@ -204,9 +202,9 @@ TEST(ClusterTest, ALeaderWhoseDiskHangsHandsOver) {
     config.storage.max_hang = Time(5000);
     const SimStats stats = Cluster(config).run();
     EXPECT_TRUE(stats.violations.empty()) << "seed " << seed << ": " << stats.violations.front();
-    handed_over += stats.reached.at(static_cast<std::size_t>(Situation::kStalledLeaderHandedOver));
+    ahead += stats.reached.at(static_cast<std::size_t>(Situation::kLeaderAnsweredAheadOfItsDisk));
   }
-  EXPECT_GT(handed_over, 0U);
+  EXPECT_GT(ahead, 0U);
 }
 
 TEST(ClusterTest, ClientsRetryThroughLeaderChanges) {

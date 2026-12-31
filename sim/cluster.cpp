@@ -31,7 +31,6 @@ void Cluster::Wire::send(consensus::Message&& message) const {
 }
 
 void Cluster::Applier::apply(const consensus::Entry& entry) const {
-  checker->on_visible(node, entry.index, entry.term, *disk);
   machine->apply(entry);
   checker->on_applied(node, entry, machine->state_hash());
   checker->on_outcomes(entry.index, machine->last_outcomes());
@@ -43,7 +42,7 @@ void Cluster::Applier::apply(const consensus::Entry& entry) const {
 }
 
 void Cluster::Applier::restore(const consensus::Snapshot& snapshot) const {
-  checker->on_visible(node, snapshot.index, snapshot.term, *disk);
+  checker->on_restored(node, snapshot.index, snapshot.term);
   machine->restore(snapshot);
 }
 
@@ -225,9 +224,6 @@ void Cluster::on_tick(const Tick& tick) {
     return;
   }
   nodes_[i].tick();
-  if (queues_[i].tick(nodes_[i])) {
-    note(Situation::kStalledLeaderHandedOver);
-  }
   if (nodes_[i].role() == consensus::Role::kLeader) {
     if (healed_) {
       // Load stops once all have caught up: a follower that replicates no faster than the leader
@@ -309,15 +305,18 @@ void Cluster::process(std::size_t i) {
   const std::uint64_t forgotten = machines_[i].forgotten();
   const std::uint64_t without_result = machines_[i].without_result();
   Wire wire{&network_, &storage.disk(), &checker_, &raft};
-  Applier applier{&machines_[i], &storage.disk(), &checker_,
-                  &clients_,     raft.id(),       raft.role() == consensus::Role::kLeader};
+  Applier applier{&machines_[i], &checker_, &clients_, raft.id(),
+                  raft.role() == consensus::Role::kLeader};
   if (has_room(i) && raft.has_ready()) {
-    queues_[i].take(raft, storage, wire);
+    queues_[i].take(raft, storage, wire, applier);
+    if (applier.leader && machines_[i].applied() > storage.disk().last_index()) {
+      note(Situation::kLeaderAnsweredAheadOfItsDisk);
+    }
   }
   if (!sync(i)) {
     return;
   }
-  queues_[i].release(raft, storage, wire, applier);
+  queues_[i].release(raft, storage, wire);
   stats_.applied += machines_[i].applied().value() - before;
   if (machines_[i].forgotten() != forgotten) {
     note(Situation::kSessionForgotten);
@@ -336,7 +335,7 @@ void Cluster::process(std::size_t i) {
     }
     checker_.on_unmarked(raft.id(), storage.disk());
   }
-  if (has_room(i) && queues_[i].compact(raft, storage, machines_[i].applied(),
+  if (has_room(i) && queues_[i].compact(raft, storage,
                                         {.entries = config_.workload.snapshot_every,
                                          .bytes = config_.workload.snapshot_every_bytes},
                                         [&] {
