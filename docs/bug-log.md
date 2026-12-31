@@ -28,7 +28,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: `match` became `0 - 1`, and the leader tried to send a snapshot for an index below its log
 - Root cause: a rejection without a conflict hint (`conflict_index == 0`) went through the hint path and computed `hint - 1`
 - Fix: a rejection without a hint leaves progress alone; the next heartbeat probes again
-- Regression: `RecoveryTest.HintlessRejectionLeavesProgressAlone`; seed 29 in the sim suite, and seed 2136, which gets stuck when only the guard is removed from today's code
+- Regression: `RecoveryTest.HintlessRejectionLeavesProgressAlone`; seed 29 in the sim suite, and seed 7961, which gets stuck when only the guard is removed from today's code
 
 ## B-005: a recovered node helps elect a leader missing committed entries
 - Found by: 10,000 swarm seeds with wipes: 36 leader-completeness violations
@@ -56,7 +56,7 @@ Every bug found by fuzzing, the simulator or chaos runs, with the seed that foun
 - Symptom: node 1 applied a different entry at index 3079 than the committed one, and 15 client commands took effect twice, at 3079 and at 3081
 - Root cause: a leader cut off in term 72 kept replicating. Nodes 2 and 3 committed term 73 entries at 3079-3082; then node 3's disk was wiped and node 2 crashed. Recovering node 3 could not vote, but it still acknowledged node 1's conflicting term-72 entries, and node 1 counted those acks toward a majority and committed over term 73's entries
 - Fix: a recovering node marks its AppendEntries acks as recovering; the leader keeps replicating to it but leaves its match out of the commit quorum until recovery ends
-- Regression: `RecoveryTest.StaleLeaderCannotCommitThroughARecoveringFollower` (commit index reaches 6 without the fix, stays at 4 with it), `RecoveryTest.RecoveringFollowerMarksItsAcks`; seeds 43, 251 and 291 in the sim suite reach the bug. Since snapshots leave at once seed 97276 no longer does
+- Regression: `RecoveryTest.StaleLeaderCannotCommitThroughARecoveringFollower` (commit index reaches 6 without the fix, stays at 4 with it), `RecoveryTest.RecoveringFollowerMarksItsAcks`; seeds 43, 251, 291 and 97276 in the sim suite reach the bug
 
 ## B-009: node shutdown hangs once the gateway stops draining acks
 - Found by: TSan on #103; `Node.WipedFollowerRecoversAndClearsItsMarker` ran into the 1,500 s CTest timeout
