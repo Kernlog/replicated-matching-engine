@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
+#include <utility>
 #include <variant>
 
 namespace rme::io {
@@ -181,8 +182,13 @@ bool decode_body(Reader& reader, AppendResponse& body) {
 }
 
 bool decode_body(Reader& reader, InstallSnapshot& body) {
-  return reader.get_strong(body.snapshot.index) && reader.get_strong(body.snapshot.term) &&
-         reader.get_bytes(body.snapshot.data) && reader.get_strong(body.to);
+  std::vector<std::byte> image;
+  if (!reader.get_strong(body.snapshot.index) || !reader.get_strong(body.snapshot.term) ||
+      !reader.get_bytes(image) || !reader.get_strong(body.to)) {
+    return false;
+  }
+  body.snapshot.data = std::move(image);
+  return true;
 }
 
 template <std::size_t I = 0>
