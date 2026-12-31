@@ -51,4 +51,7 @@ class Strong {
   T value_{};
 };
 
+
+[[gnu::used]] inline constexpr int kTrial2 = 2;
+
 }  // namespace rme
