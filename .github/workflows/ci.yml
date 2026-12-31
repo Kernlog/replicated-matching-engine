@@ -92,7 +92,8 @@ jobs:
       PLATFORM: //buck2:${{ matrix.mode }}
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/buck2
+      - id: cache
+        uses: ./.github/actions/buck2
         with:
           cache-key: build-cache-${{ matrix.mode }}
       - run: tools/buck2 build --target-platforms "$PLATFORM" //...
@@ -130,10 +131,10 @@ jobs:
           path: replay-buck2.txt
       # Only main saves, so a pull request reads what main built and can never change it.
       - if: github.ref == 'refs/heads/main'
-        uses: actions/cache/save@v6
+        uses: ./.github/actions/buck2-save
         with:
-          path: ${{ runner.temp }}/build-cache
-          key: build-cache-${{ matrix.mode }}-${{ github.sha }}
+          cache-key: build-cache-${{ matrix.mode }}
+          restored: ${{ steps.cache.outputs.restored }}
 
   # Only the files a change can affect run again.
   buck2-tidy:
@@ -141,15 +142,16 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/buck2
+      - id: cache
+        uses: ./.github/actions/buck2
         with:
           cache-key: build-cache-tidy
       - run: tools/buck2 tidy
       - if: github.ref == 'refs/heads/main'
-        uses: actions/cache/save@v6
+        uses: ./.github/actions/buck2-save
         with:
-          path: ${{ runner.temp }}/build-cache
-          key: build-cache-tidy-${{ github.sha }}
+          cache-key: build-cache-tidy
+          restored: ${{ steps.cache.outputs.restored }}
 
   sim:
     runs-on: ubuntu-24.04
