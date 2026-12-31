@@ -158,6 +158,8 @@ the simulator over a fake disk whose syncs take time, cover several writes and c
   up to two 64 MB segments more on disk. `--snapshot-every 0` turns both limits off. Closed WAL
   segments whose entries all sit below the latest snapshot mark are deleted after the next sync, and
   synced segments are dropped from the page cache.
+- Freeing 100,000 entries at once would hold the core for 4 to 8 ms, so what a cut drops is freed as new entries
+  arrive, at least twice as fast. On a node that gets none it stays in memory, on top of the limit above.
 - The replica counts sequenced records and its snapshot carries the count, so market data seqs
   continue across restarts and installed snapshots.
 
