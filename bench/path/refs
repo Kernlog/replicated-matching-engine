@@ -1,5 +1,2 @@
 # name, commit, patches from this folder to put on it
 main 5251f31
-y 5251f31 yield.patch
-yp 5251f31 yield.patch probes.patch
-yhold 5251f31 yield.patch hold.patch

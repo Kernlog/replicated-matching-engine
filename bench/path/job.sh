@@ -67,6 +67,30 @@ END
       label=y run "$bin/y" 10000 --seconds 4
       label=y-2-nodes run "$bin/y" 10000 --seconds 4 --nodes 2
     done ;;
+  pin-*) lscpu -e | tee -a "$out/machine.txt"; mkdir -p "$HOME/data"
+    # The core on CPU 0 with storage and network beside it on CPU 1, or all of the node kept to both, or free.
+    pinned() { # label rate more
+      label=$1-free run "$bin/main" "$2" "${@:3}"
+      label=$1-cpus run "$bin/main" "$2" "${@:3}" --pins 0,1,1
+      label=$1-taskset run "$bin/main" "$2" "${@:3}" --node-cpus 0,1
+    }
+    for round in 1 2 3 4 5 6; do for rate in 5000 50000; do
+      common=(--nodes 1 --seconds 5 --load-cpus 2,3 --data-root "$HOME/data")
+      pinned quiet $rate "${common[@]}"
+      hogs=(); for i in 1 2; do sh -c 'while :; do :; done' & hogs+=($!); done
+      pinned rivals-anywhere $rate "${common[@]}"
+      for hog in "${hogs[@]}"; do taskset -cp 3 "$hog" > /dev/null; done
+      pinned rivals-on-3 $rate "${common[@]}"
+      kill "${hogs[@]}"; wait "${hogs[@]}" 2> /dev/null
+    done; done ;;
+  poll-*) lscpu -e | tee -a "$out/machine.txt"; mkdir -p "$HOME/data"
+    for round in 1 2 3 4 5; do for nodes in 1 2; do for spec in 10:30 100:12 500:6; do
+      for label in sleeps busy-poll; do
+        kept=$label; label=$nodes-nodes-$label
+        run "$bin/main" "${spec%:*}" --seconds "${spec#*:}" --nodes $nodes --data-root "$HOME/data" \
+          --flags="--election-ticks 100 $([ $kept = busy-poll ] && echo --busy-poll)"
+      done
+    done; done; done ;;
   settings) for round in 1 2 3 4 5; do for rate in 100 500 2000 10000; do
       label=sleeps run "$bin/y" $rate --seconds 5 --nodes 2
       label=busy-poll run "$bin/y" $rate --seconds 5 --nodes 2 --flags=--busy-poll

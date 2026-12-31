@@ -86,6 +86,9 @@ def main():
     parser.add_argument("--loads", type=int, default=1, help="load generators to split the rate over")
     parser.add_argument("--flags", default="", help="more flags for every node")
     parser.add_argument("--data-root", default="/dev/shm")
+    parser.add_argument("--pins", default="", help="--cpus of each node, as 0,1,1;2,3,3")
+    parser.add_argument("--node-cpus", default="", help="taskset of all nodes")
+    parser.add_argument("--load-cpus", default="", help="taskset of the load generator")
     parser.add_argument("--preload")
     parser.add_argument("--probe", help="directory for the events of a build with probes.patch")
     parser.add_argument("--perf", choices=["cpu", "graph", "calls", "sched"])
@@ -109,12 +112,13 @@ def main():
     try:
         for i in range(1, args.nodes + 1):
             log = open(home / f"node{i}.log", "w")
+            pin = ["--cpus", *args.pins.split(";")[i - 1].split(",")] if args.pins else []
             nodes.append(subprocess.Popen(
-                [args.bin / "rme_node", "--id", str(i), "--data-dir", home / str(i), "--listen", "127.0.0.1",
-                 "--client-port", str(base + 10 + i), *members, *args.flags.split()], env=env, stdout=log, stderr=log))
+                [*(["taskset", "-c", args.node_cpus] if args.node_cpus else []), args.bin / "rme_node", "--id", str(i), "--data-dir", home / str(i), "--listen", "127.0.0.1",
+                 "--client-port", str(base + 10 + i), *members, *pin, *args.flags.split()], env=env, stdout=log, stderr=log))
         time.sleep(2)
         gateways = [w for i in range(1, args.nodes + 1) for w in ("--member", f"127.0.0.1:{base + 10 + i}")]
-        command = [args.bin / "loadgen", *gateways, "--rate", str(args.rate // args.loads), "--seconds", str(args.seconds),
+        command = [*(["taskset", "-c", args.load_cpus] if args.load_cpus else []), args.bin / "loadgen", *gateways, "--rate", str(args.rate // args.loads), "--seconds", str(args.seconds),
                                  "--warmup", str(WARMUP), "--connections", str(args.connections)]
         for _ in range(args.loads):
             loads.append(subprocess.Popen(command,

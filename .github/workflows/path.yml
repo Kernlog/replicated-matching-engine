@@ -24,12 +24,12 @@ jobs:
   measure:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 3
       matrix:
-        job: [stages, hold]
+        job: [pin-1, pin-2, pin-3, poll-1, poll-2, poll-3]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
