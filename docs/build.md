@@ -143,22 +143,10 @@ rules for them come from the root `.clang-tidy` only; other checks follow the so
 
 ## Where build time goes
 
-A pull request that can change build times gets a comment comparing its build with its base: a clean build with an empty and
-a full cache, a build with nothing changed, and a change to a header everything includes. It shows
-the slowest actions and the longest chain of dependent ones, which more cores cannot shorten. The `build-profile` artifact has the raw material; open it in
-[Perfetto](https://ui.perfetto.dev):
-
-- `*.trace.json.gz`: the timeline of each build
-- `*.compile.trace.json`: a flame graph of each of the slowest compiles, by header and template
-
-The same locally, with a cache running:
-
-```sh
-tools/build_profile.sh /tmp/profile && python3 tools/build_report.py /tmp/profile
-```
-
-For one build, `tools/buck2 log what-ran` lists its commands and `tools/buck2 log critical-path` its
-critical path. Buck2's critical path includes time spent queueing for a core; the report's does not.
+`tools/buck2 log what-ran` lists the commands of the last build and `tools/buck2 log critical-path` the
+longest chain of dependent ones, which more cores cannot shorten. That chain includes time spent queueing
+for a core. For one slow compile, add `-ftime-trace` to its command and open the result in
+[Perfetto](https://ui.perfetto.dev).
 
 ## Falling back to CMake
 
