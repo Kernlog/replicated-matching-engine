@@ -42,6 +42,8 @@ class RaftLog {
   [[nodiscard]] std::span<const Entry> unstable() const noexcept;
   void mark_stable(Index index) noexcept;
   [[nodiscard]] Index stable_index() const noexcept { return stable_; }
+  // Entries dropped from the log whose memory is still to be freed.
+  [[nodiscard]] std::size_t unfreed() const noexcept { return dropped_.size(); }
 
  private:
   void truncate_after(Index index);
