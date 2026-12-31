@@ -121,8 +121,9 @@ jobs:
       - if: matrix.mode == 'release' && github.ref != 'refs/heads/main'
         name: a new header is never missed
         run: tools/check_dep_files.py
-      - if: matrix.mode == 'release'
-        name: fuzz targets still build
+      # The fuzz job builds them too. Here they get into the cache it reads.
+      - if: matrix.mode == 'release' && github.ref == 'refs/heads/main'
+        name: fuzz targets
         run: "tools/buck2 build --target-platforms //buck2:fuzz //fuzz:"
       - if: matrix.mode == 'lto'
         uses: actions/upload-artifact@v7
