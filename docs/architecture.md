@@ -46,6 +46,11 @@ on three 4-vCPU machines:
 
 It does not help p99, which the disk sets, and at 10k/s with WALs in memory it makes no difference.
 
+`--cpus` keeps the core, storage and network threads on CPUs you choose. It is for a node that shares
+its machine with other busy programs. On a quiet machine it makes little difference, and the gateway thread is not
+pinned. One node at 50k/s beside two programs that never sleep, on six 4-vCPU machines: median latency 6.1 to
+16.4 ms without it and 3.6 to 10.6 ms with it, lower on every one, by 27 to 56%.
+
 The gateway stops reading a client that is behind on its acks and lets TCP push back, so a client has
 to read while it sends. One that is owed too much even so is disconnected, and can reconnect and resend.
 
