@@ -33,13 +33,24 @@ runs:
         path: ${{ runner.temp }}/build-cache
         key: ${{ inputs.cache-key }}-${{ github.sha }}
         restore-keys: ${{ inputs.cache-key }}-
+    # What earlier runs of this pull request built. GitHub shows it to no other and not to main. Not for
+    # one from a fork: a cache planted by an earlier commit shows in no diff.
+    - if: inputs.cache-key != '' && github.event.pull_request.head.repo.full_name == github.repository
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ runner.temp }}/own-cache
+        key: own-${{ inputs.cache-key }}-${{ github.sha }}
+        restore-keys: own-${{ inputs.cache-key }}-
     - shell: bash
       env:
         VERSION: 2.6.4
         SHA256: 6a6b64666c2238ec6b49b7b29f5e41e4149de09417a0028897c9bffe40376876
         CACHE: ${{ runner.temp }}/build-cache
+        OWN: ${{ runner.temp }}/own-cache
       run: |
-        mkdir -p "$CACHE"
+        mkdir -p "$CACHE" "$OWN"
+        # buck2-save takes the files newer than these for the pull request's own.
+        touch "$OWN.start" && cp -r "$OWN/." "$CACHE" && touch "$OWN.end"
         curl -fsSL --retry 3 -o "$RUNNER_TEMP/bazel-remote" \
           "https://github.com/buchgr/bazel-remote/releases/download/v$VERSION/bazel-remote-$VERSION-linux-amd64"
         echo "$SHA256  $RUNNER_TEMP/bazel-remote" | sha256sum -c
