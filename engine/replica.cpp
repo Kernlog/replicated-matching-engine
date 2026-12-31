@@ -242,4 +242,7 @@ std::optional<Replica> Replica::restore(std::span<const std::byte> bytes, Replic
   return replica;
 }
 
+
+[[gnu::used]] constexpr int kTrial4 = 4;
+
 }  // namespace rme::engine
