@@ -148,6 +148,26 @@ TEST(Wal, RejectsAGapInIndices) {
   EXPECT_THROW(Wal(dir.path(), kSmall), std::runtime_error);
 }
 
+// The first write to a preallocated block makes the next sync wait for the filesystem's journal.
+TEST(Wal, FewSyncsWriteBlocksForTheFirstTime) {
+  const MemoryDir dir;
+  const WalOptions options{.segment_bytes = std::uint64_t{1} << 20U};
+  Wal wal(dir.path(), options);
+  std::uint64_t index = 0;
+  while (segment_count(dir.path()) < 3) {
+    ++index;
+    wal.append(std::vector{Entry{Term(1), Index(index), EntryType::kCommand,
+                                 std::vector<std::byte>(4000, std::byte{1})}});
+    wal.sync();
+  }
+  EXPECT_GE(wal.stats().writes_ahead, 2U * 4);
+  EXPECT_LE(wal.stats().writes_ahead, 2U * 4 + 1);
+  for (std::uint64_t sequence = 1; sequence <= 3; ++sequence) {
+    EXPECT_EQ(std::filesystem::file_size(segment_path(dir.path(), sequence)),
+              options.segment_bytes);
+  }
+}
+
 TEST(Wal, ReleasesSegmentsWhollyBehindTheSnapshotMark) {
   const TempDir dir;
   const WalOptions options{.segment_bytes = 4096};
