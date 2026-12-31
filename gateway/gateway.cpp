@@ -575,4 +575,7 @@ asio::awaitable<void> Gateway::write_loop(std::shared_ptr<Connection> connection
   connection->socket.close(ignored);
 }
 
+
+[[gnu::used]] constexpr int kTrial2 = 2;
+
 }  // namespace rme::gateway
