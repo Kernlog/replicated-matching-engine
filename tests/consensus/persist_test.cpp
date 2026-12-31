@@ -240,6 +240,30 @@ TEST(ReadyQueueTest, AfterACutAheadOfTheDiskNewEntriesStillWaitForIt) {
   EXPECT_EQ(raft.commit(), raft.log().last_index());
 }
 
+TEST(ReadyQueueTest, OneSnapshotAtATimeWaitsForTheDisk) {
+  Raft raft = leader_of_three();
+  ManualStorage storage;
+  Recorder recorder;
+  ReadyQueue queue;
+  const auto commit_and_cut = [&] {
+    EXPECT_TRUE(raft.propose(std::array{std::byte{1}}));
+    queue.take(raft, storage, recorder, recorder);
+    for (const std::uint32_t follower : {2U, 3U}) {
+      raft.step({NodeId(follower), NodeId(1), raft.term(),
+                 AppendResponse{true, raft.log().last_index(), Index(0), Term(0)}});
+    }
+    queue.take(raft, storage, recorder, recorder);
+    return queue.compact(raft, storage, {.entries = 1}, [] { return std::vector<std::byte>{}; });
+  };
+  EXPECT_TRUE(commit_and_cut());
+  const std::size_t cut = storage.writes.size();
+  EXPECT_FALSE(commit_and_cut());
+  storage.durable = cut - 1;
+  EXPECT_FALSE(commit_and_cut());
+  storage.durable = cut;
+  EXPECT_TRUE(commit_and_cut());
+}
+
 // Or a leader whose disk hangs would gather one for every tick it goes on leading.
 TEST(ReadyQueueTest, HeartbeatsLeaveNothingToHold) {
   Raft raft = leader_of_three();

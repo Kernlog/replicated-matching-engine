@@ -21,6 +21,7 @@ rme_cxx_tests(
         ":cluster",
         "//codec:codec",
         "//testing:testing",
+        "//third_party:spdlog",
     ],
 )
 

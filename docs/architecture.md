@@ -152,10 +152,10 @@ the simulator over a fake disk whose syncs take time, cover several writes and c
 - Every `--snapshot-every` applied entries (default 100,000), or sooner once they hold
   `--snapshot-every-bytes` (default 64 MB), the core snapshots the replica and compacts the log
   behind it. The entries it drops may still wait for this node's disk, but their writes are queued
-  before the snapshot, so a crash finds them or the snapshot in their place. A leader that has yet to
-  send some follower those entries waits for up
-  to one more interval, so while a node is down the log holds at most twice as much. That is 128 MB
-  by default, in memory and to replay after a restart; the WAL takes
+  before the snapshot, so a crash finds them or the snapshot in their place. The next cut waits until
+  that snapshot is on disk, so one image at most waits for a disk that hangs. A leader that has yet to
+  send some follower those entries waits for up to one more interval, so while a node is down the log
+  holds at most twice as much. That is 128 MB by default, in memory and to replay after a restart; the WAL takes
   up to two 64 MB segments more on disk. `--snapshot-every 0` turns both limits off. Closed WAL
   segments whose entries all sit below the latest snapshot mark are deleted after the next sync, and
   synced segments are dropped from the page cache.
@@ -167,11 +167,15 @@ the simulator over a fake disk whose syncs take time, cover several writes and c
 ## A slow disk
 
 A command counts as committed once two of the three nodes have it on disk, and it is applied and acked
-without waiting for the third. So one slow disk holds nothing up, the leader's included, unless another node
-is gone. A leader whose disk hangs goes on answering until 1,024 writes wait for it. It then takes on no
-more and sends nothing, heartbeats included, so the others elect a leader, and it redirects its clients
-once it hears of that. A node whose disk hangs cannot ask for votes, so it does not take the lead back until
-the disk answers.
+without waiting for the third. So one slow disk holds no command up, the leader's included, unless another
+node is gone. A node whose disk has finished nothing for a second says so in its log, since the cluster then
+has one node less to lose and nothing else shows it.
+
+A slow disk can still cost the leader its place. One sync takes at most 256 writes and 1,024 more may wait.
+Once they do, because the disk hangs or cannot keep up with the load, the leader takes on no more and sends
+nothing, heartbeats included, so the others elect another and it redirects its clients once it hears of
+that. At 5,000 commands/s and syncs that take 150 ms longer, clients then waited 0.1 to 0.3 s. A node whose
+disk hangs cannot ask for votes, so it does not take the lead back until the disk answers.
 
 If the disks of two nodes stall for longer than an election takes, 100 to 200 ms by default, the leader
 hears nothing in time and steps down. Votes have to be on disk as well, so elections repeat until the

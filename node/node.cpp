@@ -158,6 +158,7 @@ void Node::run(const std::stop_token& stop) {
       raft_.tick();
       next_tick = std::max(next_tick + config_.tick, now);
       report_refused_matches(now);
+      report_disk(now);
       busy = true;
     }
     // Under load a disk that hangs soon has no room for another write. Raft then keeps what it has
@@ -284,6 +285,17 @@ void Node::report_refused_matches(std::chrono::steady_clock::time_point now) {
                 config_.id.value(), refused);
   reported_refusals_ = refused;
   next_report_ = now + kReportEvery;
+}
+
+void Node::report_disk(std::chrono::steady_clock::time_point now) {
+  const Disk disk{this};
+  const StallWatch::News news = disk_watch_.check(now, disk.synced(), readies_.writing(disk));
+  if (news == StallWatch::News::kStalled) {
+    spdlog::warn("node {}: its disk hangs; the cluster can lose one node less until it is back",
+                 config_.id.value());
+  } else if (news == StallWatch::News::kBack) {
+    spdlog::info("node {}: its disk is back", config_.id.value());
+  }
 }
 
 void Node::publish() {

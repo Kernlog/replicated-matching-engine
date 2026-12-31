@@ -110,6 +110,10 @@ class ReadyQueue {
     if (every.entries == 0 || raft.applied() == raft.log().snapshot_index()) {
       return false;
     }
+    // Behind a disk that hangs, images of up to 38 MB would pile up.
+    if (storage.synced() < snapshot_seq_) {
+      return false;
+    }
     const std::uint64_t entries = (raft.applied() - raft.log().snapshot_index()).value();
     const auto due = [&](std::uint64_t intervals) {
       return entries >= intervals * every.entries ||
@@ -120,7 +124,8 @@ class ReadyQueue {
     if (!due(1) || (!raft.sent_to_all(raft.applied()) && !due(2))) {
       return false;
     }
-    storage.submit(Write{++seq_, std::nullopt, raft.compact(image()), {}});
+    snapshot_seq_ = ++seq_;
+    storage.submit(Write{seq_, std::nullopt, raft.compact(image()), {}});
     bytes_ = 0;
     return true;
   }
@@ -131,6 +136,12 @@ class ReadyQueue {
   template <AsyncStorage S>
   [[nodiscard]] bool recovery_durable(const S& storage) const {
     return recovery_seq_ && storage.synced() >= *recovery_seq_;
+  }
+
+  // Whether something handed to storage is not durable yet.
+  template <AsyncStorage S>
+  [[nodiscard]] bool writing(const S& storage) const {
+    return storage.synced() < seq_;
   }
 
   // Size of the entries applied since the last cut.
@@ -145,6 +156,8 @@ class ReadyQueue {
 
   std::deque<Held> held_;
   std::uint64_t seq_ = 0;
+  // The last cut's.
+  std::uint64_t snapshot_seq_ = 0;
   std::uint64_t bytes_ = 0;
   // The last write recovery depended on, once what ended it was taken.
   std::optional<std::uint64_t> recovery_seq_;
