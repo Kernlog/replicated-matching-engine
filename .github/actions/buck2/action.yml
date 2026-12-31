@@ -38,7 +38,7 @@ runs:
         # Most of a large cache is what older commits built, and every job downloads all of it. So main's
         # checks, which save it, build from nothing once it is large.
         mkdir -p "$CACHE"
-        if [ "$GITHUB_REF $GITHUB_WORKFLOW" = "refs/heads/main ci" ] && [ "$(du -sm "$CACHE" | cut -f1)" -gt 500 ]; then
+        if [ "$GITHUB_REF $GITHUB_WORKFLOW" = "refs/heads/trial/base-old ci" ] && [ "$(du -sm "$CACHE" | cut -f1)" -gt 500 ]; then
           rm -rf "$CACHE"
         fi
         curl -fsSL --retry 3 -o "$RUNNER_TEMP/bazel-remote" \
