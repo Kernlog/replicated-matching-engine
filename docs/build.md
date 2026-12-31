@@ -86,6 +86,11 @@ bazel-remote --dir ~/.cache/rme-build-cache --max_size 5 --grpc_address 127.0.0.
 - **Only `main` writes in CI.** Pull requests read what `main` built. Every job downloads the whole
   cache, so `tools/trim_cache.py` leaves only what `main`'s last build used, and `main` saves it only if
   that changed.
+- **A pull request can deceive only itself.** It also keeps what it built, for its own later runs. GitHub
+  shows that to no other pull request and not to `main`. A false result planted by an earlier commit, such
+  as the pass of a test that fails, would turn a check green, and no diff would show it. So one from a fork
+  keeps nothing, and for the others `main` finds it: it builds and tests whatever it lacks again after the
+  merge. Releases read no cache at all.
 - **Keys are checked every night, in every mode.** `tools/check_reproducible.sh MODE` builds `//...`
   here and again through remote execution, in a container that holds the toolchain and nothing else
   (`buck2/worker`). An action that uses something it does not declare fails there, or gives another
