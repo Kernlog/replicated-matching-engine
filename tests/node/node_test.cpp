@@ -326,6 +326,14 @@ TEST(StallWatch, IsQuietAboutASlowDiskAndAnIdleNode) {
   }
 }
 
+TEST(StallWatch, IsQuietAboutTheFirstWriteOfANode) {
+  StallWatch watch;
+  const StallWatch::Time up = StallWatch::Time{} + std::chrono::hours(1);
+  EXPECT_EQ(watch.check(up, 0, true), StallWatch::News::kNone);
+  EXPECT_EQ(watch.check(up + milliseconds(990), 0, true), StallWatch::News::kNone);
+  EXPECT_EQ(watch.check(up + milliseconds(1000), 0, true), StallWatch::News::kStalled);
+}
+
 // What the nodes log while it is there.
 class Logged {
  public:

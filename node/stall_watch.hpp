@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 namespace rme::node {
@@ -32,7 +33,7 @@ class StallWatch {
   static constexpr auto kStalled = std::chrono::seconds(1);
   static constexpr auto kEvery = std::chrono::seconds(5);
 
-  std::uint64_t synced_ = 0;
+  std::optional<std::uint64_t> synced_;
   Time progress_;
   Time next_;
   bool told_ = false;
