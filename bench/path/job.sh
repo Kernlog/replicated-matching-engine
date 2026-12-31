@@ -83,6 +83,18 @@ END
       pinned rivals-on-3 $rate "${common[@]}"
       kill "${hogs[@]}"; wait "${hogs[@]}" 2> /dev/null
     done; done ;;
+  again-*) lscpu -e | tee -a "$out/machine.txt"; mkdir -p "$HOME/data"
+    both() { # label rate
+      common=(--nodes 1 --seconds 5 --load-cpus 2,3 --data-root "$HOME/data")
+      label=$1-free run "$bin/main" "$2" "${common[@]}"
+      label=$1-cpus run "$bin/main" "$2" "${common[@]}" --pins 0,1,1
+    }
+    for round in 1 2 3 4 5 6; do
+      both quiet 5000
+      hogs=(); for i in 1 2; do sh -c 'while :; do :; done' & hogs+=($!); done
+      both rivals-anywhere 50000
+      kill "${hogs[@]}"; wait "${hogs[@]}" 2> /dev/null
+    done ;;
   poll-*) lscpu -e | tee -a "$out/machine.txt"; mkdir -p "$HOME/data"
     for round in 1 2 3 4 5; do for nodes in 1 2; do for spec in 10:30 100:12 500:6; do
       for label in sleeps busy-poll; do

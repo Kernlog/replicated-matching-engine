@@ -29,7 +29,7 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        job: [pin-1, pin-2, pin-3, poll-1, poll-2, poll-3]
+        job: [again-1, again-2, again-3]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
