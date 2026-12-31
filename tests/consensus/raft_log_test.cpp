@@ -97,6 +97,49 @@ TEST(RaftLogTest, SliceClampsToLogAndLimit) {
   EXPECT_TRUE(log.slice(Index(0), 10).empty());
 }
 
+TEST(RaftLogTest, ACutFreesItsEntriesOverTheAppendsThatFollow) {
+  RaftLog log;
+  for (int cut = 0; cut < 3; ++cut) {
+    for (int i = 0; i < 1000; ++i) {
+      const std::size_t before = log.unfreed();
+      log.append(Term(1), EntryType::kCommand, std::vector<std::byte>(64));
+      EXPECT_EQ(log.unfreed(), before < 2 ? 0 : before - 2);
+    }
+    EXPECT_EQ(log.unfreed(), 0U);
+    const std::uint64_t held = (log.last_index() - log.snapshot_index()).value();
+    log.mark_stable(log.last_index());
+    log.compact(log.last_index() - Index(10));
+    EXPECT_EQ(log.unfreed(), held - 10);
+    EXPECT_EQ(log.slice(log.snapshot_index() + Index(1), 100).size(), 10U);
+  }
+}
+
+// Large entries lie under small ones, so freeing two for each one added would let bytes pile up.
+TEST(RaftLogTest, DroppedEntriesAreFreedFasterThanBytesAreAdded) {
+  RaftLog log;
+  const auto append = [&log](int count, std::size_t bytes) {
+    for (int i = 0; i < count; ++i) {
+      log.append(Term(1), EntryType::kCommand, std::vector<std::byte>(bytes));
+    }
+  };
+  append(100, 64'000);
+  append(6400, 1000);
+  log.mark_stable(log.last_index());
+  log.compact(log.last_index());
+  append(50, 64'000);
+  EXPECT_EQ(log.unfreed(), 100U);
+  append(50, 64'000);
+  EXPECT_EQ(log.unfreed(), 0U);
+}
+
+TEST(RaftLogTest, AFollowersLogFreesWhatACutDropped) {
+  RaftLog log = log_of({1, 1, 1, 1, 1, 1});
+  log.compact(Index(5));
+  EXPECT_EQ(log.unfreed(), 5U);
+  log.merge(Index(6), std::vector<Entry>{entry(7, 1), entry(8, 1)});
+  EXPECT_EQ(log.unfreed(), 1U);
+}
+
 TEST(RaftLogDeathTest, MergeRequiresContiguousEntries) {
   RaftLog log = log_of({1});
   const std::vector<Entry> gap = {entry(3, 1)};

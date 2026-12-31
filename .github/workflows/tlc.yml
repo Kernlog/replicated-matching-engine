@@ -1,13 +1,12 @@
 name: tlc
 
+# TLC visits every state of a small model, so it finds the same in the same specification every time.
 on:
   pull_request:
     paths: [spec/**, .github/workflows/tlc.yml]
   push:
     branches: [main]
     paths: [spec/**, .github/workflows/tlc.yml]
-  schedule:
-    - cron: "17 6 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -21,7 +20,7 @@ env:
 jobs:
   tlc:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ github.event_name == 'schedule' && 300 || 20 }}
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 20 || 300 }}
     defaults:
       run:
         working-directory: spec
@@ -33,4 +32,4 @@ jobs:
       - run: >
           "$JAVA_HOME_21_X64/bin/java" -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC
           -workers auto -deadlock -cleanup
-          -config ${{ github.event_name == 'schedule' && 'RaftNightly.cfg' || 'Raft.cfg' }} Raft.tla
+          -config ${{ github.event_name == 'pull_request' && 'Raft.cfg' || 'RaftFull.cfg' }} Raft.tla
