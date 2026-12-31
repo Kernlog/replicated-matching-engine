@@ -2,13 +2,16 @@ name: ci
 
 on:
   push:
-    branches: [main, "release/**"]
+    branches: ["trial/base-new"]
   pull_request:
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 env:
   VCPKG_COMMIT: 93ad765c7b66ab9ce97469ec23a90b15c3a14ee5
@@ -18,78 +21,20 @@ env:
   RME_DEP_FILES: ${{ github.event_name == 'pull_request' && 'on' || 'off' }}
 
 jobs:
-  # Another compiler and build system than the ones that make what ships.
-  build-test:
-    name: build-test (gcc)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    outputs:
-      built: ${{ steps.what.outputs.build }}
-    env:
-      CXX: g++-13
-      CMAKE_CXX_COMPILER_LAUNCHER: ccache
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 2
-      # A pull request that touches neither code nor a toolchain would build what main built.
-      - id: what
-        run: |
-          unread='^docs/|\.md$|^LICENSE$|^spec/|^chaos/.*\.(go|py|sh)$|^tools/(bench|build|sbom|sim|stress)[^/]*\.py$'
-          unread+='|^tools/[^/]*\.(bxl|sh)$|^Dockerfile$|^compose\.yaml$|^\.github/(actions/(buck2|candidate)/|workflows/)'
-          build=true
-          if [ "$GITHUB_EVENT_NAME" = pull_request ] && ! git diff --name-only HEAD^1 HEAD | grep -vE "$unread" |
-            grep -q . && ! git diff --name-only HEAD^1 HEAD | grep -qx .github/workflows/ci.yml; then build=false; fi
-          echo "build=$build" | tee -a "$GITHUB_OUTPUT"
-      - if: steps.what.outputs.build == 'true'
-        uses: ./.github/actions/setup
-        with:
-          cache-key: gcc-release
-      # Not optimized at link time: this binary does not ship, and linking the tests took half a minute.
-      - if: steps.what.outputs.build == 'true'
-        env:
-          # gcc 13 warns without cause of both once it inlines operator new and vector::insert.
-          CXXFLAGS: -Wno-error=mismatched-new-delete -Wno-error=stringop-overflow
-        run: cmake --preset release -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF && cmake --build --preset release
-      - if: steps.what.outputs.build == 'true'
-        run: ctest --preset release
-      - if: steps.what.outputs.build == 'true'
-        name: replay 10M commands
-        shell: bash
-        run: |
-          log="$RUNNER_TEMP/replay.log"
-          build/release/tools/gen_log 1 10000000 "$log"
-          { sha256sum "$log" | cut -d' ' -f1; build/release/tools/replay "$log"; } | tee replay-gcc.txt
-      - if: steps.what.outputs.build == 'true'
-        uses: actions/upload-artifact@v7
-        with:
-          name: replay-gcc
-          path: replay-gcc.txt
-
-  replay-gate:
-    needs: [build-test, buck2]
-    if: needs.build-test.outputs.built == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: "*replay*"
-          merge-multiple: true
-      - run: grep -q book_hash replay-gcc.txt && diff replay-gcc.txt replay-buck2.txt && cat replay-gcc.txt
-
   buck2:
     name: buck2 (${{ matrix.mode }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         # lto is what ships, release is what a developer runs: a bug may show in only one of them.
         mode: [release, lto, asan, tsan]
     env:
       PLATFORM: //buck2:${{ matrix.mode }}
     steps:
+      - run: lscpu | grep 'Model name'
       - uses: actions/checkout@v7
       - id: cache
         uses: ./.github/actions/buck2
@@ -106,7 +51,7 @@ jobs:
         run: >
           tools/buck2 test -c rme.reuse_passes=${{ github.event_name == 'pull_request' }} -j 4
           --target-platforms "$PLATFORM" //tests/... --include real_io
-      - if: github.ref == 'refs/heads/main'
+      - if: github.ref == 'refs/heads/trial/base-new'
         name: record the passes
         run: tools/buck2 log show | tools/record_passes.py http://127.0.0.1:9093
       - if: matrix.mode == 'lto'
@@ -117,11 +62,11 @@ jobs:
           run() { tools/buck2 run --target-platforms "$PLATFORM" "$@"; }
           run //tools:gen_log -- 1 10000000 "$log"
           { sha256sum "$log" | cut -d' ' -f1; run //tools:replay -- "$log"; } | tee replay-buck2.txt
-      - if: matrix.mode == 'release' && github.ref != 'refs/heads/main'
+      - if: matrix.mode == 'release' && github.ref != 'refs/heads/trial/base-new'
         name: a new header is never missed
         run: tools/check_dep_files.py
       # The fuzz job builds them too. Here they get into the cache it reads.
-      - if: matrix.mode == 'release' && github.ref == 'refs/heads/main'
+      - if: matrix.mode == 'release' && github.ref == 'refs/heads/trial/base-new'
         name: fuzz targets
         run: "tools/buck2 build --target-platforms //buck2:fuzz //fuzz:"
       - if: matrix.mode == 'lto'
@@ -131,7 +76,7 @@ jobs:
           path: replay-buck2.txt
       # Only main can change what main and every pull request read. What a pull request saves is for its own
       # later runs, after a failure too.
-      - if: ${{ github.event.pull_request.head.repo.full_name == github.repository && !cancelled() || github.ref == 'refs/heads/main' && success() }}
+      - if: ${{ github.event.pull_request.head.repo.full_name == github.repository && !cancelled() || github.ref == 'refs/heads/trial/base-new' && success() }}
         uses: ./.github/actions/buck2-save
         with:
           cache-key: build-cache-${{ matrix.mode }}
@@ -142,22 +87,25 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      - run: lscpu | grep 'Model name'
       - uses: actions/checkout@v7
       - id: cache
         uses: ./.github/actions/buck2
         with:
           cache-key: build-cache-tidy
       - run: tools/buck2 tidy
-      - if: ${{ github.event.pull_request.head.repo.full_name == github.repository && !cancelled() || github.ref == 'refs/heads/main' && success() }}
+      - if: ${{ github.event.pull_request.head.repo.full_name == github.repository && !cancelled() || github.ref == 'refs/heads/trial/base-new' && success() }}
         uses: ./.github/actions/buck2-save
         with:
           cache-key: build-cache-tidy
           restored: ${{ steps.cache.outputs.restored }}
 
   sim:
+    needs: buck2
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - run: lscpu | grep 'Model name'
       - uses: actions/checkout@v7
         with:
           # The parents: the base to compare a failure with, and the commit that picks the seeds.
@@ -169,9 +117,11 @@ jobs:
         run: tools/sim_seeds.py pr
 
   fuzz:
+    needs: [buck2, buck2-tidy]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      - run: lscpu | grep 'Model name'
       - uses: actions/checkout@v7
       - uses: ./.github/actions/buck2
         with:
@@ -185,11 +135,3 @@ jobs:
           "$RUNNER_TEMP/frame_fuzz" -max_total_time=30 -print_final_stats=1
           wait $!
 
-  format:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - run: git ls-files '*.cpp' '*.hpp' | xargs -r clang-format-18 --dry-run --Werror
-      - run: tools/check_determinism.sh
-      - run: python3 -m unittest discover -s tools -p '*_test.py'

@@ -28,4 +28,4 @@ runs:
       with:
         key: ccache-${{ inputs.cache-key }}
         # Only main's is of use to anyone else, and all caches together may take 10 GB.
-        save: ${{ github.ref == 'refs/heads/main' }}
+        save: ${{ github.ref == 'refs/heads/trial/base-new' }}
