@@ -20,8 +20,6 @@ namespace rme::io {
 namespace {
 
 constexpr std::size_t kMaxStaged = 512;
-// The most a node packs into one entry by default.
-constexpr std::uint32_t kMaxEntryBytes = 64U << 10U;
 constexpr std::array<std::byte, 8> kZeros{};
 constexpr std::string_view kSuffix = ".wal";
 
@@ -141,13 +139,14 @@ std::optional<Record> record_at(const std::filesystem::path& path, std::span<con
 
 // The tail past end is dropped as a write that a crash tore. That is wrong if a record in it was
 // written after end had been synced: then this is damage, and what it took may have been acted on.
-// Longer records than a node writes are passed over, to bound what a hostile tail can cost.
+// Longer records than a node writes are passed over, to bound what a hostile tail can cost. Up to
+// 0.1.1 an option let entries grow past that, so in a log from then this can miss damage.
 void check_unsynced(const std::filesystem::path& path, std::span<const std::byte> data,
                     std::uint64_t end) {
   for (std::uint64_t at = end; at + sizeof(RecordHeader) <= data.size(); at += kZeros.size()) {
     RecordHeader header;
     std::memcpy(&header, data.subspan(at).data(), sizeof header);
-    if (header.synced <= end || header.synced > at || header.length > kMaxEntryBytes ||
+    if (header.synced <= end || header.synced > at || header.length > consensus::kMaxEntryBytes ||
         record_bytes(header.length) > data.size() - at) {
       continue;
     }
