@@ -318,6 +318,26 @@ TEST(ReadyQueueTest, AnInstalledSnapshotStartsTheByteCountOver) {
   EXPECT_TRUE(append(60));
 }
 
+// The core leaves a Ready with Raft while the disk has no room for it.
+TEST(ReadyQueueTest, NothingIsCutWhileAnInstalledSnapshotWaitsToBeTaken) {
+  constexpr SnapshotEvery kEvery{.entries = 100'000, .bytes = kLargeEntry};
+  Raft raft(RaftConfig{.id = NodeId(1), .members = {NodeId(1), NodeId(2), NodeId(3)}});
+  ManualStorage storage;
+  Recorder recorder;
+  ReadyQueue queue;
+  const std::vector<Entry> one = {
+      Entry{Term(1), Index(1), EntryType::kCommand, std::vector<std::byte>(kLarge)}};
+  raft.step({NodeId(2), NodeId(1), Term(1),
+             AppendRequest{Index(0), Term(0), one, Index(1), Incarnation(0)}});
+  queue.take(raft, storage, recorder, recorder);
+  raft.step({NodeId(2), NodeId(1), Term(1),
+             InstallSnapshot{Snapshot{Index(50), Term(1), {}}, Incarnation(0)}});
+  const auto image = [] { return std::vector<std::byte>{}; };
+  EXPECT_FALSE(queue.compact(raft, storage, kEvery, image));
+  queue.take(raft, storage, recorder, recorder);
+  EXPECT_FALSE(queue.compact(raft, storage, kEvery, image));
+}
+
 TEST(ReadyQueueTest, BothLimitsCanBeTurnedOff) {
   Raft raft(RaftConfig{.id = NodeId(1), .members = {NodeId(1), NodeId(2), NodeId(3)}});
   ManualStorage storage;

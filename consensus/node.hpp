@@ -105,7 +105,9 @@ class ReadyQueue {
   // their writes are queued before the snapshot, so a crash finds them or what replaces them.
   template <AsyncStorage S, typename Image>
   bool compact(Raft& raft, S& storage, SnapshotEvery every, Image image) {
-    if (every.entries == 0) {
+    // Nothing to cut, though bytes_ still counts what an installed snapshot replaces until it is
+    // taken.
+    if (every.entries == 0 || raft.applied() == raft.log().snapshot_index()) {
       return false;
     }
     const std::uint64_t entries = (raft.applied() - raft.log().snapshot_index()).value();
