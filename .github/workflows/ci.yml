@@ -14,6 +14,8 @@ env:
   VCPKG_COMMIT: 93ad765c7b66ab9ce97469ec23a90b15c3a14ee5
   VCPKG_ROOT: ${{ github.workspace }}/vcpkg
   VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-cache
+  # Main builds and checks what changed itself, so a result that is wrong all the same cannot last.
+  RME_DEP_FILES: ${{ github.event_name == 'pull_request' && 'on' || 'off' }}
 
 jobs:
   # Another compiler and build system than the ones that make what ships.
@@ -87,8 +89,6 @@ jobs:
         mode: [release, lto, asan, tsan]
     env:
       PLATFORM: //buck2:${{ matrix.mode }}
-      # Main compiles what changed itself, so an object that is wrong all the same cannot last.
-      RME_DEP_FILES: ${{ github.event_name == 'pull_request' && 'on' || 'off' }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/buck2

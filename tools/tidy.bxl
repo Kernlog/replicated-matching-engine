@@ -19,8 +19,16 @@ def _impl(ctx: bxl.Context):
                 continue
             path = ctx.fs.project_rel_path(src)
             log = actions.declare_output(path + ".log")
+            # The headers it read, as for a compile: a change to any other does not run it again.
+            headers = compile.cxx_compile_cmd.headers_dep_files
+            read = actions.declare_output(path + ".d")
+            dep_file = actions.declare_output(path + ".dep")
             actions.run(
                 [
+                    headers.processor,
+                    headers.dep_tracking_mode.value,
+                    read.as_output(),
+                    headers.tag.tag_artifacts(dep_file.as_output()),
                     info.toolchain.internal_tools.clang_tidy_wrapper,
                     cmd_args(log.as_output(), format = "--output={}"),
                     "--clang-tidy=" + ctx.cli_args.tool,
@@ -29,12 +37,16 @@ def _impl(ctx: bxl.Context):
                     compile.cxx_compile_cmd.base_compile_cmd,
                     compile.cxx_compile_cmd.argsfile.cmd_form,
                     compile.args,
+                    # clang-tidy drops -MD, but not in this spelling.
+                    cmd_args(read.as_output(), format = "-Wp,-MD,{}"),
                     cmd_args(hidden = _configs(ctx, path)),
                 ],
                 category = "clang_tidy",
                 identifier = path,
                 env = {"RME_TIDY_ID": ctx.cli_args.id},
                 allow_cache_upload = True,
+                dep_files = {"headers": headers.tag},
+                allow_dep_file_cache_upload = True,
             )
             ctx.output.ensure(log)
 
