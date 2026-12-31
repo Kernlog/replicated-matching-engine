@@ -61,7 +61,12 @@ if [[ "$("${buck2[@]}" status 2>/dev/null)" != *'"process_info"'* ]]; then
 fi
 
 # Actions run these exact paths, and everything they bring along is part of every key.
-toolchain=$(tools/toolchain.sh "$cxx" "$ar")
+tools=("$cxx" "$ar")
+if [ "$command" = tidy ]; then
+  tidy=$(find_tool "$([ "$(uname -s)" = Linux ] && echo clang-tidy-18 || echo clang-tidy)")
+  tools+=("$tidy")
+fi
+toolchain=$(tools/toolchain.sh "${tools[@]}")
 [ "$command" != toolchain ] || { echo "$toolchain"; exit; }
 id=$(sha256 <<< "$toolchain${RME_SALT:-}" | cut -c1-16)
 args=(-c "rme.cxx=$cxx" -c "rme.ar=$ar" -c "rme.toolchain_id=$id")
@@ -98,8 +103,6 @@ else
 fi
 
 if [ "$command" = tidy ]; then
-  tidy=$(find_tool "$([ "$(uname -s)" = Linux ] && echo clang-tidy-18 || echo clang-tidy)")
-  tidy_id=$(tools/toolchain.sh "$cxx" "$ar" "$tidy" | sha256 | cut -c1-16)
-  exec "${buck2[@]}" bxl "${args[@]}" -c rme.pch=false "$@" //tools/tidy.bxl:tidy -- --tool "$tidy" --id "$tidy_id"
+  exec "${buck2[@]}" bxl "${args[@]}" -c rme.pch=false "$@" //tools/tidy.bxl:tidy -- --tool "$tidy" --id "$id"
 fi
 exec "${buck2[@]}" "$command" "${args[@]}" "$@"
