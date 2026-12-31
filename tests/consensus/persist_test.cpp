@@ -206,8 +206,8 @@ TEST(ReadyQueueTest, AnInstalledSnapshotIsRestoredBeforeTheEntriesAfterIt) {
   EXPECT_EQ(raft.applied(), Index(51));
 }
 
-// The snapshot covers an entry this node has yet to sync, so it says nothing about its own disk.
-TEST(ReadyQueueTest, ACutAheadOfTheDiskDoesNotCountTowardTheLeadersOwnMatch) {
+// The cut drops entries this node has yet to sync, and their writes end later.
+TEST(ReadyQueueTest, AfterACutAheadOfTheDiskNewEntriesStillWaitForIt) {
   Raft raft = leader_of_three();
   ManualStorage storage;
   Recorder recorder;
