@@ -78,7 +78,8 @@ TEST(StorageThread, HardStateAndSnapshotArriveInOrder) {
     thread.submit(std::move(second));
     StorageWork snap;
     snap.seq = 3;
-    snap.snapshot = consensus::Snapshot{.index = Index(2), .term = Term(1), .data = {std::byte{1}}};
+    snap.snapshot =
+        consensus::Snapshot{.index = Index(2), .term = Term(1), .data = std::vector{std::byte{1}}};
     thread.submit(std::move(snap));
     StorageWork last = work(3);
     last.state.reset();

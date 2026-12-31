@@ -66,20 +66,14 @@ WALs on the shared virtual disk (every ack waits for the leader's and one follow
 Group commit is what keeps the disk case flat: at 20k/s the cluster still applies every command
 because each `fdatasync` covers everything that arrived while the previous one ran.
 
-## Batch size
+## Sustained rate
 
-The highest offered rate applied in full with p99 under 10 ms, by how many commands Raft may pack
-into one log entry (`--max-entry-bytes`), WALs in memory, rates tried 25k to 300k:
+The highest offered rate applied in full with p99 under 10 ms, WALs in memory, rates tried 25k to
+300k, one run for each:
 
-| Commands per entry | Sustained rate | p50 | p99 | p99.9 |
-|---|---|---|---|---|
-| 1 | 150k/s | 287 us | 7.6 ms | 17.8 ms |
-| 8 | 150k/s | 658 us | 6.3 ms | 12.6 ms |
-| 64 | 150k/s | 274 us | 3.8 ms | 13.2 ms |
-| 512 | 150k/s | 258 us | 2.6 ms | 12.9 ms |
-| 1365 (64 KiB) | 150k/s | 762 us | 9.3 ms | 16.9 ms |
-
-One run for each rate, so the latencies vary. The rate does not depend on the batch size any more.
+| Sustained rate | p50 | p99 | p99.9 |
+|---|---|---|---|
+| 150k/s | 762 us | 9.3 ms | 16.9 ms |
 
 ## Failover
 
