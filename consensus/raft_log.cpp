@@ -1,6 +1,7 @@
 #include "consensus/raft_log.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <utility>
 
 #include "core/assert.hpp"
@@ -66,6 +67,7 @@ Index RaftLog::append(Term term, EntryType type, std::vector<std::byte> data) {
   RME_ASSERT(term >= last_term());
   const Index index = last_index() + Index(1);
   entries_.push_back(Entry{term, index, type, std::move(data)});
+  free_dropped(entries_.back());
   return index;
 }
 
@@ -78,8 +80,9 @@ Index RaftLog::merge(Index prev_index, std::span<const Entry> entries) {
       continue;
     }
     truncate_after(entry.index - Index(1));
-    entries_.insert(entries_.end(), entries.begin() + static_cast<std::ptrdiff_t>(i),
-                    entries.end());
+    const auto added = entries.subspan(i);
+    entries_.insert(entries_.end(), added.begin(), added.end());
+    std::ranges::for_each(added, [this](const Entry& each) { free_dropped(each); });
     break;
   }
   return prev_index + Index(entries.size());
@@ -91,15 +94,13 @@ void RaftLog::compact(Index index) {
     return;
   }
   snapshot_term_ = at(index).term;
-  entries_.erase(entries_.begin(),
-                 entries_.begin() + static_cast<std::ptrdiff_t>(offset(index) + 1));
+  drop_to(index);
   snapshot_index_ = index;
 }
 
 void RaftLog::install(Index index, Term term) {
   if (index <= last_index() && index > snapshot_index_ && at(index).term == term) {
-    entries_.erase(entries_.begin(),
-                   entries_.begin() + static_cast<std::ptrdiff_t>(offset(index) + 1));
+    drop_to(index);
   } else {
     entries_.clear();
   }
@@ -130,6 +131,25 @@ void RaftLog::truncate_after(Index index) {
   RME_ASSERT(index >= snapshot_index_ && index <= last_index());
   entries_.resize((index - snapshot_index_).value(), Entry{});
   stable_ = std::min(stable_, index);
+}
+
+void RaftLog::drop_to(Index index) {
+  const auto kept = entries_.begin() + static_cast<std::ptrdiff_t>(offset(index) + 1);
+  dropped_.clear();
+  dropped_.reserve(entries_.capacity());
+  dropped_.assign(std::make_move_iterator(kept), std::make_move_iterator(entries_.end()));
+  entries_.erase(kept, entries_.end());
+  entries_.swap(dropped_);
+}
+
+void RaftLog::free_dropped(const Entry& added) noexcept {
+  std::size_t count = 2;
+  std::size_t bytes = 2 * added.data.size();
+  while (!dropped_.empty() && (count != 0 || bytes != 0)) {
+    count -= std::min<std::size_t>(count, 1);
+    bytes -= std::min(bytes, dropped_.back().data.size());
+    dropped_.pop_back();
+  }
 }
 
 }  // namespace rme::consensus

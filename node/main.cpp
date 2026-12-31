@@ -84,8 +84,6 @@ int main(int argc, char** argv) {
       "--snapshot-every-bytes", config.snapshot_every_bytes,
       "Also once the entries since the last snapshot hold this much; 0 for no such limit. "
       "Without effect if --snapshot-every is 0");
-  app.add_option("--max-entry-bytes", config.raft.max_entry_bytes,
-                 "Command bytes packed into one log entry");
   app.add_option("--election-ticks", config.raft.election_ticks, "Ticks before an election")
       ->check(CLI::Range(2U, 1000U));
   app.add_option("--md-target", md_target, "ip:port to publish the sequenced market data feed to");

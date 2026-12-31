@@ -82,7 +82,7 @@ std::optional<consensus::Snapshot> load_snapshot(const std::filesystem::path& pa
   }
   return consensus::Snapshot{.index = consensus::Index(header.index),
                              .term = consensus::Term(header.term),
-                             .data = {body.begin(), body.end()}};
+                             .data = std::vector<std::byte>(body.begin(), body.end())};
 }
 
 consensus::Index index_of(const std::optional<consensus::Snapshot>& snapshot) noexcept {

@@ -2,6 +2,22 @@ name: bench
 
 on:
   pull_request:
+    # What can change the binaries it compares, or the comparison.
+    paths:
+      - "**.cpp"
+      - "**.hpp"
+      - "**.bzl"
+      - "**BUCK"
+      - .buckconfig
+      - buck2/**
+      - third_party/**
+      - tools/buck2
+      - tools/bench_compare.py
+      - tools/llvm.py
+      - tools/pr_comment.sh
+      - tools/toolchain.sh
+      - .github/actions/buck2/**
+      - .github/workflows/bench.yml
 
 permissions:
   contents: read
