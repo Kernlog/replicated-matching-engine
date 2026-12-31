@@ -20,7 +20,7 @@ struct RaftConfig {
   std::uint32_t heartbeat_ticks = 1;
   std::uint64_t seed = 1;
   std::size_t max_entries_per_append = 64;
-  std::size_t max_entry_bytes = std::size_t{64} << 10U;
+  std::size_t max_entry_bytes = kMaxEntryBytes;
   std::uint32_t max_inflight = 8;
   std::uint64_t max_uncommitted_entries = 256;
   bool pre_vote = true;

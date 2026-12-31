@@ -33,6 +33,24 @@ flowchart LR
 | gateway | client sockets, ack routing | apply or propose itself |
 | md | UDP socket, packing | wait for subscribers |
 
+The core spins for a while after its last work, then looks for more every 50 us, and a command on a quiet
+cluster meets several such waits. `--busy-poll` never sleeps. It is for clusters that see up to a few hundred
+commands a second and care about the median, on machines with a CPU to spare: a node then keeps one busy even
+when idle, instead of 0.15 to 0.4 of one at up to 100/s. Median latency with two nodes and WALs on a real disk,
+on three 4-vCPU machines:
+
+| Offered rate | default | `--busy-poll` |
+|---|---|---|
+| 100/s | 0.9, 1.8, 1.8 ms | 0.5, 0.5, 0.5 ms |
+| 500/s | 0.8, 1.3, 2.5 ms | 0.4, 0.5, 0.6 ms |
+
+It does not help p99, which the disk sets, and at 10k/s with WALs in memory it makes no difference.
+
+`--cpus` keeps the core, storage and network threads on CPUs you choose. It is for a node that shares
+its machine with other busy programs. On a quiet machine it makes little difference, and the gateway thread is not
+pinned. One node at 50k/s beside two programs that never sleep, on six 4-vCPU machines: median latency 6.1 to
+16.4 ms without it and 3.6 to 10.6 ms with it, lower on every one, by 27 to 56%.
+
 The gateway stops reading a client that is behind on its acks and lets TCP push back, so a client has
 to read while it sends. One that is owed too much even so is disconnected, and can reconnect and resend.
 
@@ -141,6 +159,8 @@ the simulator over a fake disk whose syncs take time, cover several writes and c
   up to two 64 MB segments more on disk. `--snapshot-every 0` turns both limits off. Closed WAL
   segments whose entries all sit below the latest snapshot mark are deleted after the next sync, and
   synced segments are dropped from the page cache.
+- Freeing 100,000 entries at once would hold the core for 4 to 8 ms, so what a cut drops is freed as new entries
+  arrive, at least twice as fast. On a node that gets none it stays in memory, on top of the limit above.
 - The replica counts sequenced records and its snapshot carries the count, so market data seqs
   continue across restarts and installed snapshots.
 
